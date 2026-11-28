@@ -74,8 +74,8 @@ class ReceiveDsp:
         # Give a genuine MP enough symbols to confirm its CRC before treating
         # repeated loss of known TRN labels as tracking failure.
         if receiver.trn_end is not None:return False
-        mismatch=receiver.mismatch
-        n=len(mismatch)
+        mismatch=[m==1 for m in receiver.mismatch[-129:]]   # observed errors only; an erasure (2) is no evidence
+        n=len(receiver.mismatch)
         if n<512:return False
         if self._gradient_first_error is None:
             if mismatch[-1] and len(mismatch)>=65 and not any(mismatch[-65:-1]):
@@ -195,6 +195,9 @@ class ReceiveDsp:
             gate=''
             if m.get('gate') == 'replaced':
                 gate=f" (gate: fitted velocity {m['gate_fitted_velocity']:.2e} replaced by carrier-derived {m['gate_carrier_velocity']:.2e})"
+            elif m.get('gate') == 'kept':
+                gate=(f" (gate: kept; carrier-derived {m['gate_carrier_velocity']:.2e} validated worse,"
+                      f" {m.get('carrier_validation_mse', float('nan')):.3g} vs {m.get('validation_mse', float('nan')):.3g})")
             log(f"TRN clock fit accepted{detail}; applied at symbol {m.get('applied_at_symbol')}"
                 f" offset {m.get('applied_timing_offset', float('nan')):.3f} velocity {m.get('applied_velocity', float('nan')):.2e}"+gate)
         else:

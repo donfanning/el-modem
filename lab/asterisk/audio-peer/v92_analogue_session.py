@@ -42,18 +42,63 @@ class DownstreamMarkFill:
     response and the first banner frame on every call, the whole banner on two of three. With the inserted ones
     taken out the same recordings decode every frame with a good FCS. A run of ``fb`` to ``fb + 10`` ones (frame
     data contributes at most five on each side) loses ``fb``; longer runs are idle and pass unchanged.
+
+    ``mode="always"`` removes every such run. ``mode="auto"`` (what a profile's ``true`` selects) removes them only
+    once the stream shows the fill signature, because a genuine HDLC abort of exactly ``fb`` ones would otherwise be
+    deleted (review #994). At the start of each data epoch it holds up to ``WINDOW_S`` of bits while counting runs:
+    at least ``ARM_RUNS_PER_S`` exact-``fb`` runs per second, ``EXACT_SHARE`` of all candidates, arms it and the
+    held bits are released filtered (so the XID response at data start is repaired too). Otherwise they are released
+    as received and the stream passes raw, still watched, arming later if the signature appears. A legitimate HDLC
+    stream has essentially no exact-``fb`` runs; Astound's fill shows ~99.5% exact at ~127/s (review #994).
     """
 
     SLACK = 10
+    WINDOW_S = 0.3
+    ARM_RUNS_PER_S = 40.0
+    EXACT_SHARE = 0.9
 
-    def __init__(self) -> None:
+    def __init__(self, mode: str = "always") -> None:
+        if mode not in ("always", "auto"):
+            raise ValueError("mark fill mode must be 'always' or 'auto'")
+        self.mode = mode
+        self.removed = 0
+        # One entry per data epoch (frame width and decoder), for the call metrics.
+        self.epochs: list[dict] = []
+        self._reset_epoch()
+
+    def _reset_epoch(self) -> None:
         self._ones = 0
         self._passing = False
-        self.removed = 0
+        self._fb: int | None = None
+        self._armed = self.mode == "always"
+        self._deciding = self.mode == "auto"
+        self._held_raw: list[int] = []
+        self._held_filtered: list[int] = []
+        self._held_removed = 0
+        self._win_bits = self._win_exact = self._win_candidates = 0
 
-    def push(self, bits, fb: int) -> list[int]:
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    def flush(self) -> list[int]:
+        """End the data epoch: return what is still owed downstream, as received, never reinterpreted."""
+        if self._deciding:
+            out = list(self._held_raw)                    # the raw hold already contains any pending ones
+        elif self._armed:
+            out = [1] * self._ones
+        else:
+            out = []                                      # watching only: everything already went out raw
+        if self.epochs and self.epochs[-1].get("open"):
+            self.epochs[-1]["open"] = False
+        self._reset_epoch()
+        return out
+
+    def _filter(self, bits, fb: int) -> tuple[list[int], int, int, int]:
+        """Run the removal machine: (filtered bits, removals, exact-fb runs, candidate runs)."""
         out: list[int] = []
-        limit = int(fb) + self.SLACK
+        removed = exact = candidates = 0
+        limit = fb + self.SLACK
         for bit in bits:
             if bit:
                 if self._passing:
@@ -66,12 +111,93 @@ class DownstreamMarkFill:
                 continue
             run, self._ones, self._passing = self._ones, 0, False
             if fb <= run <= limit:
+                candidates += 1
+                exact += run == fb
                 run -= fb
-                self.removed += 1
+                removed += 1
             out.extend([1] * run)
             out.append(0)
+        return out, removed, exact, candidates
+
+    def push(self, bits, fb: int) -> list[int]:
+        fb = int(fb)
+        out: list[int] = []
+        if self._fb is not None and fb != self._fb:
+            # A renegotiation changed the frame width mid-run: the pending ones belong to the old epoch
+            # (review #994: 35 ones at fb 42 lost 30 bits when the next zero came at fb 30).
+            out = self.flush()
+        if self._fb is None:
+            self.epochs.append({"fb": fb, "mode": self.mode, "armed": self._armed, "removed": 0, "bits": 0,
+                                "exact_runs": 0, "candidate_runs": 0, "open": True})
+            del self.epochs[:-16]                                     # bounded
+        self._fb = fb
+        epoch = self.epochs[-1]
+        bits = list(bits)
+        epoch["bits"] += len(bits)
+        filtered, removed, exact, candidates = self._filter(bits, fb)
+        epoch["exact_runs"] += exact
+        epoch["candidate_runs"] += candidates
+        if self._armed and not self._deciding:
+            self.removed += removed
+            epoch["removed"] += removed
+            return out + filtered
+        # Deciding (holding) or watching (passing raw): accumulate the arming evidence over a window.
+        self._win_bits += len(bits)
+        self._win_exact += exact
+        self._win_candidates += candidates
+        window_bits = self.WINDOW_S * fb * 8000 / 6
+        signature = (self._win_exact >= self.ARM_RUNS_PER_S * self.WINDOW_S
+                     and self._win_exact >= self.EXACT_SHARE * self._win_candidates)
+        if self._deciding:
+            self._held_raw.extend(bits)
+            self._held_filtered.extend(filtered)
+            self._held_removed += removed
+            if signature:
+                self._armed, self._deciding = True, False
+                epoch["armed"] = True
+                self.removed += self._held_removed
+                epoch["removed"] += self._held_removed
+                out += self._held_filtered
+                self._held_raw, self._held_filtered = [], []
+            elif self._win_bits >= window_bits:
+                self._deciding = False                        # no signature: release untouched, keep watching
+                out += self._held_raw
+                self._held_raw, self._held_filtered = [], []
+                self._win_bits = self._win_exact = self._win_candidates = 0
+            return out
+        out += bits                                               # watching: raw
+        if signature:
+            self._armed = True
+            epoch["armed"] = True
+            # Ones of a run in progress already went out raw: let the rest of that run pass.
+            self._passing = self._passing or self._ones > 0
+            self._ones = 0
+        elif self._win_bits >= window_bits:
+            self._win_bits = self._win_exact = self._win_candidates = 0
         return out
 
+
+
+# TRN2u dither ladder for a rate the digital modem rejects: a doubling search from a small dither, so the next TRN2u
+# is rated just below the rejected rate. Shared by the data-mode retrain (Tone B, v90_analogue_caller_engine) and the
+# renegotiation loop (see _note_renegotiation_round).
+TRN2U_DITHER_LADDER = (0.001, 0.002, 0.004, 0.008, 0.015)
+
+
+def next_trn2u_dither(current: float) -> float | None:
+    """The ladder step above ``current``, or None at the top."""
+    return next((step for step in TRN2U_DITHER_LADDER if step > float(current) + 1e-9), None)
+
+
+def previous_trn2u_dither(current: float) -> float:
+    """The ladder step below ``current`` (0 below the first)."""
+    return max((step for step in TRN2U_DITHER_LADDER if step < float(current) - 1e-9), default=0.0)
+
+
+def _stable_data_seconds() -> float:
+    """How long data must hold to count as stable: the retrain budget's own qualified-delivery period."""
+    from v34_retrain_budget import RetrainBudget
+    return float(RetrainBudget().stable_seconds)
 
 class V92AnalogueSession:
     # V.92 9.5.2.1.10 (zero-length DIL): after Ri we send CPt until R-bar-i acknowledges it. Astound acknowledges
@@ -98,11 +224,21 @@ class V92AnalogueSession:
                  v42bis_compression: tuple[int, int, int] | None = None,
                  v42_compression_recovery: bool = False,
                  trn2u_noise: float = 0.0, pad_aware_upstream: bool = False,
-                 downstream_mark_fill: bool = False):
+                 upstream_landing_margin: float = 0.0,
+                 downstream_mark_fill: bool | str = False):
         self.law = law
-        self.mark_fill = DownstreamMarkFill() if downstream_mark_fill else None
+        # True selects the signature-gated filter; "always" removes every candidate run (review #994).
+        if downstream_mark_fill is True or downstream_mark_fill == "auto":
+            self.mark_fill = DownstreamMarkFill("auto")
+        elif downstream_mark_fill == "always":
+            self.mark_fill = DownstreamMarkFill("always")
+        elif downstream_mark_fill in (False, None):
+            self.mark_fill = None
+        else:
+            raise ValueError("downstream_mark_fill must be true, false, 'auto' or 'always'")
         # Upstream options passed to every Phase 4 side (see p4c.analogue_side).
-        self._upstream_options = {"trn2u_noise": float(trn2u_noise), "pad_aware_upstream": bool(pad_aware_upstream)}
+        self._upstream_options = {"trn2u_noise": float(trn2u_noise), "pad_aware_upstream": bool(pad_aware_upstream),
+                                  "upstream_landing_margin": float(upstream_landing_margin)}
         descriptor = v92_ja.build_ja_descriptor(N=len(dil_ucodes), Ucodes=list(dil_ucodes),
                                                 upstream_rates=(28000.0, 32000.0, 36000.0))
         cpt_bits = v92_cp.build_cpu(kind=v92_cp.CPT, drn=2, constellations=_masks(),
@@ -124,6 +260,11 @@ class V92AnalogueSession:
         self._reneg_probe = bytearray()
         self._reneg_probe_base = 0
         self._reneg_candidate: int | None = None
+        self._rx_samples = 0                       # every downstream sample fed, never reset
+        self._reneg_round_rx_start: int | None = None
+        self._reneg_data_at: int | None = None     # where its data began
+        self._reneg_rates: list = []               # the upstream rate each renegotiation round set
+        self.round_trip_samples: int | None = None # Phase 2's measured round trip, set by the engine
         self._fpe_rx_probe = bytearray()
         self._fpe_rx_base = 0
         self._fpe_rx_total = 0
@@ -180,6 +321,7 @@ class V92AnalogueSession:
         # What arrives is the digital modem's codewords already decoded by the caller of ``feed``; re-encoding the
         # decoded value returns the same codeword.
         self._down.extend(codes)
+        self._rx_samples += len(codes)
         if not self._p4_rx_attached:
             self._p3.feed(x)
             p3 = self._p3
@@ -204,6 +346,16 @@ class V92AnalogueSession:
             if self._p4 is not None and self._ri_flip is not None:
                 self._attach_phase4_rx()
         elif self._p4 is not None:
+            if self.stage in ("phase4", "data", "renegotiating") and self._tone_b_heard(x):
+                # V.92 9.6.2.2 / 9.7.2.2: Tone B for > 50 ms in Phase 4 or data is the digital modem's retrain
+                # (9.7.1.1); answer it. Only Phase 3 used to be watched, so Astound's retrain after rejecting our
+                # 44,000 B1u went unanswered and the call died (2026-11-20 h/1, review #996).
+                previous = self.stage
+                self.stage = "failed"
+                self.retrain_requested = True
+                self.retrain_reason = f"V.92 digital modem sent Tone B during {previous} (digital-initiated retrain)"
+                self.events.append(("v92-phase4-tone-b", {"stage": previous, "blocks": self._tone_b_run}))
+                return
             if self._reneg is not None and self._reneg.get("fpe"):
                 self._feed_fpe_response_probe(x, bytes(codes))
             elif self._reneg is not None and self._reneg.get("rx_started"):
@@ -297,6 +449,8 @@ class V92AnalogueSession:
         if self.stage == "phase4" and p4.connected and p4.data_rx.qualified:
             self.stage = "data"
             self.events.append(("data", None))
+            if self._reneg is None:                       # the first data: its hold counts like a round's
+                self._reneg_data_at = self._rx_samples
             if self._enable_fpe and self._reneg is None:
                 self._arm_fpe_listener(p4)
             if self._reneg is not None and self._reneg.get("round_started"):
@@ -304,6 +458,9 @@ class V92AnalogueSession:
                 self._drn_down = rate
                 if self.lapm is not None and p4.peer_cp is not None and p4.peer_cp.get("rate"):
                     self.lapm.set_v42_rate(int(p4.peer_cp["rate"]))
+                if not self._reneg.get("fpe") and self._reneg_round_rx_start is not None:
+                    self._reneg_data_at = self._rx_samples
+                    self._reneg_rates.append(None if p4.peer_cp is None else p4.peer_cp.get("rate"))
                 if self._reneg.get("fpe"):
                     self.events.append(("v92-fpe-complete", {
                         "peer_rate": None if p4.peer_cp is None else p4.peer_cp.get("rate")}))
@@ -319,6 +476,12 @@ class V92AnalogueSession:
         if self.lapm is not None:
             bits = p4.data_rx.take_bits()
             fb = getattr(p4.data_rx, "fb", None)
+            if self.mark_fill is not None and p4.data_rx is not getattr(self, "_mark_fill_rx", None):
+                # A new data decoder (renegotiation, retrain) starts a new epoch even at the same width.
+                pending = self.mark_fill.flush()
+                self._mark_fill_rx = p4.data_rx
+                if pending and self.lapm is not None:
+                    self.lapm.feed_line_bits(pending)
             if bits and self.mark_fill is not None and fb:
                 bits = self.mark_fill.push(bits, fb)
             if bits:
@@ -458,6 +621,56 @@ class V92AnalogueSession:
         if not isinstance(drn_down, int) or not 1 <= drn_down <= 22:
             raise ValueError("drn_down must be an integer in 1..22; zero is the CPu cleardown value")
         self._next_drn_down = drn_down
+
+    def _note_renegotiation_round(self) -> None:
+        """At a digital-initiated renegotiation: if the last two rounds set the same rate and data at it ended within
+        two measured round trips, the digital modem is re-requesting a rate it rejects, so this round's TRN2u carries
+        the next dither step and is rated below it.
+
+        Astound renegotiated to 44,000 six times in a row until the call ended (2026-11-27). A rejection is the
+        digital modem seeing our first data and answering at once: data held 0.30 s on a 0.45 s round trip. It also
+        renegotiates to re-measure or probe, seconds into data: 38,667 held 2.06 / 2.14 / 3.00 s on 0.45-0.67 s round
+        trips, and stepping there (the previous yardstick, the ~3 s round itself) dropped calls to 30,667-32,000
+        (2026-11-28). Twelve calls' round trips were 0.37-0.72 s. Without a measured round trip it does not step."""
+        rates = self._reneg_rates
+        repeated = len(rates) >= 2 and rates[-1] is not None and rates[-1] == rates[-2]
+        rtt = self.round_trip_samples
+        held = None if self._reneg_data_at is None else self._rx_samples - self._reneg_data_at
+        current = self._upstream_options["trn2u_noise"]
+        if repeated and rtt and held is not None and held < 2 * rtt:
+            step = next_trn2u_dither(current)
+            if step is not None:
+                self._upstream_options["trn2u_noise"] = step
+                self.events.append(("v92-reneg-dither", {
+                    "held_samples": held, "round_trip_samples": rtt, "rate": rates[-1],
+                    "trn2u_noise_from": current, "trn2u_noise_to": step}))
+        elif held is not None and current > 0 and held >= _stable_data_seconds() * 8000:
+            # The rate held through a stable stretch (the retrain budget's period): give the digital modem the chance
+            # to rate us higher again; a quick rejection steps back up. Without this a rung, once climbed, stayed
+            # for the rest of the call (40,000 held 17-19 s between Astound's probes, 2026-11-27).
+            step = previous_trn2u_dither(current)
+            self._upstream_options["trn2u_noise"] = step
+            self.events.append(("v92-reneg-dither-down", {
+                "held_samples": held, "rate": rates[-1] if rates else None,
+                "trn2u_noise_from": current, "trn2u_noise_to": step}))
+        self._reneg_round_rx_start = self._rx_samples
+        self._reneg_data_at = None
+
+    def link_report(self) -> dict:
+        """Rates and downstream-filter activity for the call metrics (they recorded neither, 2026-11-21)."""
+        p4 = getattr(self, "_p4", None)
+        peer_cp = None if p4 is None else getattr(p4, "peer_cp", None)
+        drn = int(self._drn_down)
+        return {
+            "stage": self.stage,
+            "downstream_drn": drn,
+            "downstream_bps": round((drn + 20) * 8000 / 6),
+            "upstream_bps": None if not peer_cp else peer_cp.get("rate"),
+            "rate_renegotiations": sum(1 for name, _ in self.events if name == "v92-rate-renegotiated"),
+            "mark_fill": None if self.mark_fill is None else {
+                "removed": self.mark_fill.removed,
+                "epochs": [{k: v for k, v in e.items() if k != "open"} for e in self.mark_fill.epochs]},
+        }
 
     def request_rate_renegotiation(self, *, drn_down: int, silent_period: bool = False) -> None:
         """Initiate V.92 §9.8.2 renegotiation at the next PCM upstream frame boundary."""
@@ -669,6 +882,7 @@ class V92AnalogueSession:
                     receive_side.receive(bytes(self._reneg_probe[:candidate_offset]))
                     self._pump()
                 drn_down = self._next_drn_down if self._next_drn_down is not None else self._drn_down
+                self._note_renegotiation_round()
                 # A renegotiation's TRN2u differential encoder starts, like Phase 4's, from E1u's last sign
                 # (8.7.6). From 0 every TRN2u sign was inverted when E1u ended on 1, and Astound's CPd prefilter
                 # main tap flipped with it (+0.84 against -0.84 before; call 2, 2026-11-19).
@@ -755,11 +969,19 @@ class V92AnalogueSession:
             # bearer. CPt is a training profile and does not describe this data rate.
             peer_rate = self._p4.peer_cp.get("rate") if self._p4.peer_cp is not None else None
             rate = int(round(float(peer_rate if peer_rate else self.profile["rate"])))
-            self.lapm = V90LapmLink(
-                rate=rate, calling_party=True,
-                detect=self._lapm_detect,
-                compression=self._v42bis_compression,
-                compression_recovery=self._v42_compression_recovery)
+            inherited = getattr(self, "inherited_lapm", None)
+            if inherited is not None:
+                # A physical retrain keeps the V.42 link (V.42 continues across it): resume the same LAPM state at the
+                # new rate instead of negotiating a fresh link mid-call.
+                self.lapm, self.inherited_lapm = inherited, None
+                self.lapm.set_v42_rate(rate)
+                self.events.append(("v92-lapm-resumed-after-retrain", {"rate": rate}))
+            else:
+                self.lapm = V90LapmLink(
+                    rate=rate, calling_party=True,
+                    detect=self._lapm_detect,
+                    compression=self._v42bis_compression,
+                    compression_recovery=self._v42_compression_recovery)
             if self._queued:
                 self.lapm.feed_bytes(bytes(self._queued))
                 self._queued.clear()

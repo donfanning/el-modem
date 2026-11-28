@@ -164,6 +164,32 @@ class V90DigitalPhase4Transmitter:
         self.state = self.DATA_READY
         return ed + b1d
 
+    def start_rate_renegotiation(self, max_a2d_drn: int) -> bytes:
+        """Digital-initiated rate renegotiation from data (V.90 9.6.1.1.1, 8.6.4).
+
+        Rd for 384T (signal R, +++---, on the highest-power PCM codeword of each interval's data constellation),
+        R-bar-d for 24T, then TRN2d through a reset CPt mapper, and MP sequences offering ``max_a2d_drn`` (the
+        upstream ceiling). The CP/MP-prime/Ed/B1d exchange then runs as in Phase 4.
+        """
+        if self.state != self.DATA_READY or self.cp_profile is None or self.cpt_profile is None:
+            raise RuntimeError("rate renegotiation starts from data mode")
+        if type(max_a2d_drn) is not int or not 2 <= max_a2d_drn <= 14:
+            raise ValueError("MP maximum analogue-to-digital DRN must be 2..14")
+        from v90_dil import g711_ucode_codewords
+        table = g711_ucode_codewords(self.law)
+        maps = self.cp_profile.get("codec_constellations") or self.cp_profile["constellations"]
+        highs = [max(int(u) for u in maps[int(sel)]) for sel in self.cp_profile["interval_constellations"]]
+        plus = [int(table[u]) for u in highs]
+        minus = [code ^ 0x80 for code in plus]
+        rd = bytes(plus[:3] + minus[3:]) * 64
+        rbar = bytes(minus[:3] + plus[3:]) * 4
+        self._mp_fields = {**self._mp_fields, "max_a2d_drn": max_a2d_drn}
+        self.encoder = V90DigitalPhase4Encoder(self.cpt_profile, self.law)
+        self.state = self.WAIT_CP
+        self.mp_frames_sent = self.mp_prime_frames_sent = 0
+        self._end_signal = None
+        return rd + rbar + self.encoder.trn2d(2040)
+
     def encode_data_bits(self, bits) -> bytes:
         """Map post-B1d user bits with the continuing data-mode encoder state."""
         if self.state != self.DATA_READY or self.data_encoder is None:

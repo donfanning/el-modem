@@ -117,16 +117,24 @@ def final_mp(frames):
     return (acknowledged or messages)[-1] if messages else None
 
 
+MP_ACK_MIN_FRAMES = 2
+"""MP' frames sent before E. 11.4 lets the frame in progress finish and then E, which can be a single MP' when the
+peer's MP' follows its MP closely; peers want more: Astound over our SIP trunk (2026-11-24) kept repeating MP' for 3 s after
+our one MP' and E, never sending its own E, and our caller missed our answerer's single MP' the same way."""
+
+
 def tolerate_post_e_mp_update() -> bool:
-    """Opt in to retaining the negotiated profile after a post-E MP update.
+    """Retain the negotiated profile after a post-E MP update that changes only the precoder.
 
     V.34 10.1.3.9 says MP/MP' sequences sent as a group should contain
-    identical modulation parameters. A recorded interop peer changed only its
-    precoder coefficients in later MP' frames after the local modem had sent
-    E. Keep strict rejection as the default; this opt-in permits only that
-    precoder-only variation while retaining the negotiated data profile.
+    identical modulation parameters. Real peers do not always: a recorded interop
+    peer, and Astound over our SIP trunk (2026-11-24, its h1 and h3 swapped in the MP'
+    frames after our E), changed only the precoder coefficients after E. Ending
+    the call over that loses a link whose B1 would tell us if it mattered, so the
+    profile agreed before E is kept; any other change after E still fails.
+    V34_TOLERATE_POST_E_MP_UPDATE=0 restores strict rejection.
     """
-    return os.environ.get("V34_TOLERATE_POST_E_MP_UPDATE") == "1"
+    return os.environ.get("V34_TOLERATE_POST_E_MP_UPDATE", "1") != "0"
 
 
 def is_precoder_only_mp_update(current: dict, selected: dict) -> bool:

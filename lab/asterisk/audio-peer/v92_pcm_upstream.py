@@ -76,16 +76,16 @@ class PcmUpstreamProfile:
             points = 2 * len(self.constellations[s])
             if m < 1 or (m > points if i % TRELLIS_FRAME < 3 else 2 * m > points):
                 raise ValueError(f"modulus M{i}={m} does not fit its constellation")
-        if prod(self.moduli) < 2:
+        if self.total_modulus < 2:
             raise ValueError("M must be at least 2")
-        if self.bits < 0 or (self.bits and 1 << self.bits > prod(self.moduli)):
+        if self.bits < 0 or (self.bits and 1 << self.bits > self.total_modulus):
             raise ValueError("K must satisfy 2**K <= M")
         if self.gain <= 0:
             raise ValueError("gain must be positive")
 
     @property
     def total_modulus(self) -> int:
-        return prod(self.moduli)
+        return prod(int(m) for m in self.moduli)       # Python int: M passes 2**63 above 41,333 bit/s
 
     @property
     def bits_per_frame(self) -> int:
@@ -117,10 +117,13 @@ def modulus_encode(bits, moduli, total, sign_state: int):
 
 def modulus_decode(ks, moduli, total, sign_state: int, count: int):
     """Inverse of :func:`modulus_encode`: (K0..K11) -> (bits, new sign state)."""
+    # Python integers throughout: K reaches 72 bits (48,000 bit/s) and the labels arrive as numpy int64 from the
+    # Viterbi arrays, whose fixed-width product wrapped from K = 64 (42,667 bit/s up): 99 of 200 frames decoded
+    # wrong, so B1u failed with 0 trellis violations and the paired gate stopped at 41,333 (2026-11-27).
     r0, scale = 0, 1
     for k, m in zip(ks, moduli):
-        r0 += k * scale
-        scale *= m
+        r0 += int(k) * scale
+        scale *= int(m)
     if r0 >= total:
         raise ValueError("received label exceeds the modulus")
     r = r0 if sign_state == 0 else total - 1 - r0
@@ -139,7 +142,11 @@ def _trellis_step(conv, etas) -> None:
 class PcmUpstreamTransmitter:
     """Analogue modem side. One call to :meth:`encode_frame` per data frame."""
 
-    def __init__(self, profile: PcmUpstreamProfile, *, record: bool = False):
+    def __init__(self, profile: PcmUpstreamProfile, *, record: bool = False,
+                 landing=None, landing_margin: float = 0.0):
+        """``landing`` maps an output sample to the value the far side will slice it as, in the same units; with it,
+        a class member whose predicted landing error exceeds ``landing_margin`` of half its distance to the nearest
+        other point loses to one that doesn't, before the smallest |x| decides (see :meth:`_lands_badly`)."""
         self.profile = profile
         self.conv = convolutional_encoder(profile.trellis)
         self._sign = 0
@@ -147,6 +154,17 @@ class PcmUpstreamTransmitter:
         self._u: list[float] = []
         self._x: list[float] = []
         self._v: list[float] = []
+        if not 0.0 <= float(landing_margin) <= 1.0:
+            raise ValueError("landing_margin is a fraction of half the point spacing in 0..1")
+        self._landing, self._landing_margin = landing, float(landing_margin)
+        z2 = profile.prefilter_z2
+        self._main_tap = int(np.argmax(np.abs(z2)))
+        # Half the distance from each point a(eta), -L <= eta < L, to its nearest neighbour, per constellation set.
+        self._half = []
+        for levels in profile.constellations:
+            signed = np.array([-v for v in reversed(levels)] + list(levels), dtype=float)
+            gaps = np.diff(signed)
+            self._half.append(np.minimum(np.append(gaps, np.inf), np.insert(gaps, 0, np.inf)) / 2)
 
     def _candidates(self, interval: int, k_value: int, parity_source: list[int]):
         profile = self.profile
@@ -171,6 +189,25 @@ class PcmUpstreamTransmitter:
         # zip stops at the shorter of coefficients and history, which is the "only once k samples exist" rule.
         x = u + sum(h * c for h, c in zip(reversed(self._u), p.precoder_z1))
         return x + sum(h * c for h, c in zip(reversed(self._x), p.precoder_p1))
+
+    def _lands_badly(self, interval: int, eta: int, x: float) -> bool:
+        """Whether x, once out of the prefilter, is predicted to land too far from its point on the far side.
+
+        The prefilter's main tap carries x out ``_main_tap`` samples from now, together with its later taps on the x
+        already sent; the earlier taps act on x not yet chosen and are left out, as is any p2 feedback. A digital path
+        gain between us and the far modem makes some of its G.711 values unreachable from ours (Astound's +1.5 dB
+        leaves 6 of the 60 levels of its 44,000 constellation, 2026-11-19), and at every class member there is a
+        choice of two points the far side reads the same; aiming at a reachable one keeps the data."""
+        if self._landing is None:
+            return False
+        p = self.profile
+        z2 = p.prefilter_z2
+        main = z2[self._main_tap]
+        v = main * x + sum(c * h for c, h in zip(z2[self._main_tap + 1:], reversed(self._x)))
+        sample = p.gain * v
+        error = abs(self._landing(sample) - sample) / abs(p.gain * main)
+        n = len(p.constellations[p.interval_set[interval]])
+        return error > self._landing_margin * self._half[p.interval_set[interval]][eta + n]
 
     def _prefilter(self, x: float) -> float:
         p = self.profile
@@ -206,8 +243,9 @@ class PcmUpstreamTransmitter:
             scored = []
             for eta in options:
                 u = profile.level(i, eta)
-                scored.append((abs(self._precode(u)), abs(u), eta, u))
-            _, _, eta, u = min(scored)
+                x = self._precode(u)
+                scored.append((self._lands_badly(i, eta, x), abs(x), abs(u), eta, u))
+            *_, eta, u = min(scored)
             x = self._precode(u)
             v = self._prefilter(x)
             if self.levels is not None:

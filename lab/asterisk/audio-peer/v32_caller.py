@@ -68,6 +68,17 @@ GPC = 18   # caller's scrambler tap (1 + x^-18 + x^-23)
 GPA = 5    # answerer's scrambler tap (1 + x^-5 + x^-23)
 
 
+def is_e_word(word, rate: int) -> bool:
+    """An E sequence for ``rate``: a rate word with B0-B3 set (V.32bis 5.4), carrying that rate's bit.
+
+    Match the structure, not our own word: the bits outside the sync pattern are the sender's. A Patton gateway
+    sent R3 0x0591 for 4800 (B4 clear, where our rate words set it), so its E was not our 0xF000 | R3 and an exact
+    compare never matched (a Patton dial-in pool, 2026-11-27: connected only through the lost-E deadline, 1.65 s
+    late)."""
+    # B13/B14 are clear in every rate word (ours, the Patton's): that keeps the all-ones that follow E (0xFFFF) out.
+    return word is not None and (word & 0xF117) == 0xF111 and bool(word & RATE_BITS[rate])
+
+
 def rate_word(*bps: int) -> int:
     word = RATE_WORD_BASE
     for rate in bps:

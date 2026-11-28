@@ -183,6 +183,47 @@ class V90AnaloguePhase4EncoderTests(unittest.TestCase):
                 constellation=4, baud=3428.5714285714,
                 carrier=1959.1836734694, data_fault_hold_frames=-1)
 
+    def test_a_sustained_fault_rate_ends_data_but_a_held_burst_does_not(self):
+        # 2026-11-22: ~47% faulty frames for 45 s, each run short enough to hold, masked a dead link.
+        class Receiver:
+            def __init__(self):
+                self._pending = []
+
+            def decode_codewords(self, frame):
+                self._pending.extend(frame)
+                if bytes(frame) == b"\xff" * 6:
+                    raise ValueError("Ucode 0 is not legal in its CP interval")
+                self._pending.clear()
+                return [1] * 27
+
+        good, bad = b"\x10" * 6, b"\xff" * 6
+
+        def controller(hold):
+            c = V90AnaloguePhase4Controller(
+                cpt_fields=self.fields("cpt"), cp_fields=self.fields("cp", ack=0), law="pcmu",
+                constellation=4, baud=3428.5714285714, carrier=1959.1836734694,
+                data_fault_hold_frames=hold)
+            c.start()
+            c.state, c._awaiting_trn2d, c._receiver = c.DATA, False, Receiver()
+            return c
+
+        burst = controller(20)                       # one full-length held burst within clean data
+        burst.feed_downstream(good * 200 + bad * 20 + good * 200)
+        self.assertEqual(burst.state, burst.DATA)
+        steady = controller(20)                      # alternating good/bad: 50% of frames, every run short
+        steady.feed_downstream((good + bad) * 120)
+        self.assertEqual(steady.state, steady.FAILED)
+        self.assertIn("sustained", steady._failure_reason)
+
+    def test_ed_wait_follows_the_measured_round_trip(self):
+        controller = V90AnaloguePhase4Controller(
+            cpt_fields=self.fields("cpt"), cp_fields=self.fields("cp", ack=0), law="pcmu",
+            constellation=4, baud=3428.5714285714, carrier=1959.1836734694)
+        self.assertEqual(controller._ed_wait_limit_frames, 4000)                 # nothing measured: 3 s
+        controller.round_trip_samples, controller.round_trip_measured = 10400, True   # a 1.3 s round trip
+        # V.90 9.6.2: 5000 ms plus two round trips, on the 6-codeword frame clock
+        self.assertEqual(controller._ed_wait_limit_frames, (5 * 8000 + 2 * 10400 + 5) // 6)
+
     def test_ed_wait_is_bounded_on_the_g711_frame_clock(self):
         controllers = [
             V90AnaloguePhase4Controller(
@@ -491,6 +532,379 @@ class V90AnaloguePhase4EncoderTests(unittest.TestCase):
                     bytearray(ri_codewords(90, law, duration_symbols=192)),
                     reference))
 
+    def _paired_caller_at_mp(self, law="pcmu"):
+        baud, carrier = 2400.0 * 10 / 7, 1959.1836734694
+        caller = V90AnaloguePhase4Controller(
+            cpt_fields=self.fields("cpt", law=law),
+            cp_fields=self.fields("cp", law=law, ack=0, drn=5, analog_rate_mask=0x1FFF),
+            law=law, constellation=4, baud=baud, carrier=carrier)
+        media = V90AnaloguePhase4MediaTx(caller, baud=baud, carrier=carrier, rms=0.1)
+        answerer = V90DigitalAnswererPhase4Session(
+            uinfo=90, law=law, constellation=4, mp=answerer_mp_profile(baud))
+        answerer.start()
+        initial_ri = answerer.read_g711(160, law) + answerer.read_g711(32, law)
+        cpt_symbols = media.start()
+        media.feed_downstream(initial_ri)
+        media.feed_downstream(answerer.read_g711(160, law))
+        answerer.feed_symbols(cpt_symbols)
+        return caller, media, answerer
+
+    def test_an_rtp_gap_while_waiting_for_mp_is_erased_not_fatal(self):
+        # A Patton 3120 call that had finished Phase 3 died on one lost 20 ms
+        # packet while waiting for MP (2026-11-21). MP repeats with a CRC, so
+        # erasing the frames the gap touched costs at most one copy.
+        # Inside TRN2d, and straddling TRN2d into the first MP copy (which is lost).
+        for drop_at in (24 + 500, 24 + 1950, 24 + 2040 - 5):
+            with self.subTest(drop_at=drop_at):
+                caller, media, answerer = self._paired_caller_at_mp()
+                media.feed_downstream(answerer.read_g711(drop_at, "pcmu"))
+                self.assertEqual(caller.state, caller.WAIT_MP)
+                lost = answerer.read_g711(160, "pcmu")          # never arrives
+                self.assertEqual(len(lost), 160)
+                self.assertTrue(caller.conceal_downstream(160))
+                cp_symbols = []
+                for _ in range(60):
+                    cp_symbols.extend(media.feed_downstream(answerer.read_g711(160, "pcmu")))
+                    if cp_symbols:
+                        break
+                self.assertTrue(cp_symbols)
+                self.assertEqual(caller.state, caller.WAIT_MP_PRIME)
+                self.assertEqual(caller.concealed_codewords, 160)
+                self.assertIn("downstream-erasure", [e[0] for e in caller.events])
+                profiles = answerer.feed_symbols(cp_symbols)
+                self.assertEqual([p["kind"] for p in profiles], ["cp"])
+
+    def test_an_rtp_gap_in_ed_or_b1d_still_reaches_aligned_data(self):
+        # 2026-11-22: concealment extended past the MP waits. One lost 20 ms packet
+        # at each point from MP-prime through Ed and B1d must still reach DATA with
+        # the mapper frames aligned: proven by an exact LAPM exchange both ways.
+        law, constellation, drn = "pcmu", 4, 22
+        baud, carrier = 2400.0 * 10 / 7, 1959.1836734694
+        outcomes = []
+        for lead in range(1, 420, 17):
+            with self.subTest(lead=lead):
+                cp_fields = self.fields("cp", law=law, ack=0, drn=drn, analog_rate_mask=0x1FFF)
+                cp_fields["tx_masks"] = (tuple(range(128)),) * 3
+                caller = V90AnaloguePhase4Controller(
+                    cpt_fields=self.fields("cpt", law=law), cp_fields=cp_fields, law=law,
+                    constellation=constellation, baud=baud, carrier=carrier)
+                media = V90AnaloguePhase4MediaTx(caller, baud=baud, carrier=carrier, rms=0.1)
+                answerer = V90DigitalAnswererPhase4Session(
+                    uinfo=90, law=law, constellation=constellation, mp=answerer_mp_profile(baud))
+                answerer.start()
+                initial_ri = answerer.read_g711(160, law) + answerer.read_g711(32, law)
+                cpt_symbols = media.start()
+                media.feed_downstream(initial_ri)
+                media.feed_downstream(answerer.read_g711(160, law))
+                answerer.feed_symbols(cpt_symbols)
+                cp_symbols, remaining = [], 24 + 2040 + 36
+                while remaining and not cp_symbols:
+                    packet = answerer.read_g711(min(160, remaining), law)
+                    remaining -= len(packet)
+                    cp_symbols.extend(media.feed_downstream(packet))
+                answerer.feed_symbols(cp_symbols)
+                for _ in range(200):                              # to MP-prime/CP-prime
+                    if caller.state == caller.WAIT_ED:
+                        break
+                    response = media.feed_downstream(answerer.read_g711(160, law))
+                    if response:
+                        answerer.feed_symbols(response)
+                dropped_in = None
+                media.feed_downstream(answerer.read_g711(lead, law))
+                if caller.state != caller.DATA:
+                    dropped_in = caller.state
+                    answerer.read_g711(160, law, data_bit_source=lambda n: [1] * n)   # lost
+                    self.assertTrue(caller.conceal_downstream(160), dropped_in)
+                for _ in range(300):
+                    if caller.state in (caller.DATA, caller.FAILED):
+                        break
+                    media.read_pcm(160)                           # lets E and upstream B1 play out
+                    # After B1d a real answerer streams data: mark idle before LAPM.
+                    media.feed_downstream(answerer.read_g711(
+                        160, law, data_bit_source=lambda n: [1] * n))
+                for _ in range(10):
+                    if media.upstream_b1_symbols is not None:
+                        break
+                    media.read_pcm(160)
+                self.assertEqual(caller.state, caller.DATA, msg=(dropped_in, caller._failure_reason,
+                                 [e[0] for e in caller.events[-12:]],
+                                 caller._b1d_frames_seen, caller._b1d_resync_frames, caller._b1d_slack_frames,
+                                 caller._erasure_discard, len(caller._downstream_pending), caller.events[-6:]))
+                outcomes.append(dropped_in)
+                self.assertTrue(caller.upstream_transmitter is not None and caller.upstream_transmitter.b1_sent,
+                                msg=(dropped_in, caller.state, caller.lapm is None, caller.upstream_transmitter,
+                                     media.upstream_b1_symbols is None, [e[0] for e in caller.events][-8:]))
+                upstream = V90UpstreamDataReceiver(caller.upstream_profile, remote_role="answer")
+                upstream.start_b1(0)
+                for index, symbol in enumerate(media.upstream_b1_symbols):
+                    upstream.feed_symbol(index, symbol)
+                answerer_lapm = V90LapmLink(rate=int(round(caller.cp_profile["rate"])),
+                                            calling_party=False)
+                caller_payload = bytes((i * 29 + 7) & 0xFF for i in range(96))
+                answer_payload = bytes((i * 53 + 11) & 0xFF for i in range(96))
+                caller.feed_bytes(caller_payload)
+                answerer_lapm.feed_bytes(answer_payload)
+                up_bits = 3 * caller.upstream_transmitter.bits_per_data_frame
+                frame_bits = round(caller.cp_profile["rate"] * 6 / 8000)
+                down_octets = int(round(up_bits * caller.cp_profile["rate"]
+                                        / caller.upstream_profile.rate)) // frame_bits * 6
+                got_caller, got_answerer = bytearray(), bytearray()
+                for _ in range(100):
+                    self.assertNotEqual(caller.state, caller.FAILED,
+                                        msg=(dropped_in, caller._failure_reason,
+                                             [e for e in caller.events if e[0] in (
+                                                 "downstream-erasure", "b1d-qualified", "ed-latched-after-erasure",
+                                                 "b1d-resync-frame")][:6]))
+                    for _ in range(3):
+                        decoded = []
+                        for offset, symbol in enumerate(media.queue_next_upstream_frame(),
+                                                        start=upstream.next_symbol):
+                            decoded.extend(upstream.feed_symbol(offset, symbol))
+                        if decoded:
+                            answerer_lapm.feed_line_bits(decoded)
+                    got_answerer.extend(answerer_lapm.take_received())
+                    media.feed_downstream(answerer.read_g711(
+                        down_octets, law, data_bit_source=answerer_lapm.read_tx_bits))
+                    got_caller.extend(caller.take_received())
+                    if bytes(got_caller) == answer_payload and bytes(got_answerer) == caller_payload:
+                        break
+                self.assertEqual((bytes(got_caller), bytes(got_answerer)),
+                                 (answer_payload, caller_payload), msg=dropped_in)
+        # The sweep must actually have exercised both new states.
+        self.assertIn(V90AnaloguePhase4Controller.WAIT_ED, outcomes)
+        self.assertIn(V90AnaloguePhase4Controller.WAIT_B1D, outcomes)
+
+    def test_digital_rate_renegotiation_in_data_keeps_lapm_and_steps_upstream_down(self):
+        self._exercise_rate_renegotiation(answerer_mp_profile(2400.0 * 10 / 7))
+
+    def test_patton_style_rate_renegotiation_28800_to_26400_with_nonlinear_and_shaping(self):
+        self._exercise_rate_renegotiation({"mp_type": 0, "max_a2d_drn": 12, "trellis": 0, "nonlinear": 1,
+                                           "shaping": 1, "rate_mask": 2047})
+
+    def _reneg_harness(self, mp_profile):
+        """A caller and digital answerer paired into DATA with LAPM; returns (caller, media, answerer, pump, exchange)."""
+        law, constellation, drn = "pcmu", 4, 22
+        baud, carrier = 2400.0 * 10 / 7, 1959.1836734694
+        cp_fields = self.fields("cp", law=law, ack=0, drn=drn, analog_rate_mask=0x1FFF)
+        cp_fields["tx_masks"] = (tuple(range(1, 128)),) * 3
+        caller = V90AnaloguePhase4Controller(
+            cpt_fields=self.fields("cpt", law=law), cp_fields=cp_fields, law=law,
+            constellation=constellation, baud=baud, carrier=carrier, data_fault_hold_frames=200)
+        media = V90AnaloguePhase4MediaTx(caller, baud=baud, carrier=carrier, rms=0.1)
+        answerer = V90DigitalAnswererPhase4Session(
+            uinfo=90, law=law, constellation=constellation, mp=mp_profile)
+        answerer.start()
+        initial_ri = answerer.read_g711(160, law) + answerer.read_g711(32, law)
+        cpt = media.start()
+        media.feed_downstream(initial_ri)
+        media.feed_downstream(answerer.read_g711(160, law))
+        answerer.feed_symbols(cpt)
+        answer_lapm = V90LapmLink(rate=int(round(caller.cp_profile["rate"])), calling_party=False)
+        upstream = {"rx": None, "b1": None}
+        # Every CPt/CP/CP-prime repeat the caller renders reaches the answerer, as on a line.
+        for name in ("repeat_cpt", "repeat_cp", "repeat_cp_prime"):
+            def forwarded(original=getattr(caller, name)):
+                decisions = original()
+                answerer.feed_symbols(decisions)
+                return decisions
+            setattr(caller, name, forwarded)
+
+        def source(n):
+            return answer_lapm.read_tx_bits(n) if answerer.state == answerer.transmitter.DATA_READY else [1] * n
+
+        def pump(packets, *, until=None):
+            for _ in range(packets):
+                if until is not None and until():
+                    return True
+                media.read_pcm(160)
+                response = media.feed_downstream(answerer.read_g711(160, law, data_bit_source=source))
+                if response:
+                    answerer.feed_symbols(response)
+                if media.upstream_b1_symbols is not None and media.upstream_b1_symbols is not upstream["b1"]:
+                    upstream["b1"] = media.upstream_b1_symbols          # a new B1: the upstream (re)starts here
+                    rx = V90UpstreamDataReceiver(caller.upstream_profile, remote_role="answer")
+                    rx.start_b1(0)
+                    for i, sym in enumerate(media.upstream_b1_symbols):
+                        rx.feed_symbol(i, sym)
+                    upstream["rx"] = rx
+                if (caller.state == caller.DATA and upstream["rx"] is not None
+                        and upstream["b1"] is media.upstream_b1_symbols):
+                    for _ in range(3):
+                        decoded = []
+                        for off, sym in enumerate(media.queue_next_upstream_frame(), start=upstream["rx"].next_symbol):
+                            decoded.extend(upstream["rx"].feed_symbol(off, sym))
+                        if decoded:
+                            answer_lapm.feed_line_bits(decoded)
+            return until is not None and until()
+
+        def exchange(tag):
+            up = bytes((i * 29 + tag) & 0xFF for i in range(96))
+            down = bytes((i * 53 + tag) & 0xFF for i in range(96))
+            caller.feed_bytes(up)
+            answer_lapm.feed_bytes(down)
+            got_up, got_down = bytearray(), bytearray()
+
+            def done():
+                got_up.extend(answer_lapm.take_received())
+                got_down.extend(caller.take_received())
+                return bytes(got_up) == up and bytes(got_down) == down
+            self.assertTrue(pump(600, until=done), (tag, len(got_up), len(got_down), caller.state))
+
+        self.assertTrue(pump(400, until=lambda: caller.state == caller.DATA),
+                        (caller.state, caller._failure_reason, answerer.state, [n for n, _ in caller.events][-6:]))
+        return caller, media, answerer, pump, exchange
+
+    def _exercise_rate_renegotiation(self, mp_profile):
+        # 2026-11-22: a Patton 3120 sent Rd and MP asking our 28800 upstream down to 26400 on three calls; we never
+        # answered (review #1005). The caller must answer (9.6.2.2), keep its LAPM link and carry data at the new rate.
+        law, constellation, drn = "pcmu", 4, 22
+        baud, carrier = 2400.0 * 10 / 7, 1959.1836734694
+        cp_fields = self.fields("cp", law=law, ack=0, drn=drn, analog_rate_mask=0x1FFF)
+        cp_fields["tx_masks"] = (tuple(range(1, 128)),) * 3
+        caller = V90AnaloguePhase4Controller(
+            cpt_fields=self.fields("cpt", law=law), cp_fields=cp_fields, law=law,
+            constellation=constellation, baud=baud, carrier=carrier, data_fault_hold_frames=200)
+        media = V90AnaloguePhase4MediaTx(caller, baud=baud, carrier=carrier, rms=0.1)
+        answerer = V90DigitalAnswererPhase4Session(
+            uinfo=90, law=law, constellation=constellation, mp=mp_profile)
+        answerer.start()
+        initial_ri = answerer.read_g711(160, law) + answerer.read_g711(32, law)
+        cpt = media.start()
+        media.feed_downstream(initial_ri)
+        media.feed_downstream(answerer.read_g711(160, law))
+        answerer.feed_symbols(cpt)
+        answer_lapm = V90LapmLink(rate=int(round(caller.cp_profile["rate"])), calling_party=False)
+        upstream = {"rx": None, "b1": None}
+        # Every CPt/CP/CP-prime repeat the caller renders reaches the answerer, as on a line.
+        for name in ("repeat_cpt", "repeat_cp", "repeat_cp_prime"):
+            def forwarded(original=getattr(caller, name)):
+                decisions = original()
+                answerer.feed_symbols(decisions)
+                return decisions
+            setattr(caller, name, forwarded)
+
+        def source(n):
+            return answer_lapm.read_tx_bits(n) if answerer.state == answerer.transmitter.DATA_READY else [1] * n
+
+        def pump(packets, *, until=None):
+            for _ in range(packets):
+                if until is not None and until():
+                    return True
+                media.read_pcm(160)
+                response = media.feed_downstream(answerer.read_g711(160, law, data_bit_source=source))
+                if response:
+                    answerer.feed_symbols(response)
+                if media.upstream_b1_symbols is not None and media.upstream_b1_symbols is not upstream["b1"]:
+                    upstream["b1"] = media.upstream_b1_symbols          # a new B1: the upstream (re)starts here
+                    rx = V90UpstreamDataReceiver(caller.upstream_profile, remote_role="answer")
+                    rx.start_b1(0)
+                    for i, sym in enumerate(media.upstream_b1_symbols):
+                        rx.feed_symbol(i, sym)
+                    upstream["rx"] = rx
+                if (caller.state == caller.DATA and upstream["rx"] is not None
+                        and upstream["b1"] is media.upstream_b1_symbols):
+                    for _ in range(3):
+                        decoded = []
+                        for off, sym in enumerate(media.queue_next_upstream_frame(), start=upstream["rx"].next_symbol):
+                            decoded.extend(upstream["rx"].feed_symbol(off, sym))
+                        if decoded:
+                            answer_lapm.feed_line_bits(decoded)
+            return until is not None and until()
+
+        def exchange(tag):
+            up = bytes((i * 29 + tag) & 0xFF for i in range(96))
+            down = bytes((i * 53 + tag) & 0xFF for i in range(96))
+            caller.feed_bytes(up)
+            answer_lapm.feed_bytes(down)
+            got_up, got_down = bytearray(), bytearray()
+
+            def done():
+                got_up.extend(answer_lapm.take_received())
+                got_down.extend(caller.take_received())
+                return bytes(got_up) == up and bytes(got_down) == down
+            self.assertTrue(pump(600, until=done), (tag, len(got_up), len(got_down), caller.state))
+
+        self.assertTrue(pump(400, until=lambda: caller.state == caller.DATA),
+                        (caller.state, caller._failure_reason, answerer.state, [n for n, _ in caller.events][-6:]))
+        exchange(7)
+        first_rate = caller.upstream_profile.rate
+        link = caller.lapm
+        answerer.start_rate_renegotiation(first_rate // 2400 - 1)       # one step down, as the Patton asked
+        self.assertTrue(pump(600, until=lambda: caller.renegotiations == 1 and caller.state == caller.DATA
+                             and not caller.renegotiating), (caller.state, caller._failure_reason, caller.events[-6:]))
+        names = [n for n, _ in caller.events]
+        self.assertIn("v90-rd-detected", names)
+        self.assertIn("v90-rate-renegotiation-complete", names)
+        self.assertEqual(caller.upstream_profile.rate, first_rate - 2400)
+        self.assertIs(caller.lapm, link)                               # the V.42 link survives
+        exchange(11)
+
+    def test_a_carried_lapm_link_is_adopted_and_retimed_at_mp(self):
+        caller, media, answerer = self._paired_caller_at_mp()
+        retimed = []
+        from types import SimpleNamespace
+        carried = SimpleNamespace(set_v42_rate=retimed.append)
+        caller.carried_lapm = carried
+        for _ in range(60):
+            if media.feed_downstream(answerer.read_g711(160, "pcmu")):
+                break
+        self.assertIs(caller.lapm, carried)
+        self.assertEqual(retimed, [int(caller.upstream_profile.rate)])
+        self.assertIsNone(caller.carried_lapm)
+        self.assertIn("lapm-carried-across-retrain", [n for n, _ in caller.events])
+
+    def test_consecutive_erasures_keep_mapper_alignment_at_every_offset(self):
+        # Two lost packets in a row: the second erasure must start from the
+        # first one's frame position, not add its pending discard (review #988).
+        for offset in range(500, 506):
+            with self.subTest(offset=offset):
+                caller, media, answerer = self._paired_caller_at_mp()
+                media.feed_downstream(answerer.read_g711(24 + offset, "pcmu"))
+                for _ in range(2):
+                    answerer.read_g711(160, "pcmu")              # never arrives
+                    self.assertTrue(caller.conceal_downstream(160))
+                cp_symbols = []
+                for _ in range(60):
+                    cp_symbols.extend(media.feed_downstream(answerer.read_g711(160, "pcmu")))
+                    if cp_symbols or caller.state == caller.FAILED:
+                        break
+                self.assertEqual(caller.state, caller.WAIT_MP_PRIME, caller.events[-1:])
+                self.assertEqual(caller.concealed_codewords, 320)
+
+    def test_erasure_split_across_a_short_tail_keeps_alignment(self):
+        # A gap, a short packet (shorter than the pending discard), then another gap.
+        for offset in range(500, 506):
+            with self.subTest(offset=offset):
+                caller, media, answerer = self._paired_caller_at_mp()
+                media.feed_downstream(answerer.read_g711(24 + offset, "pcmu"))
+                answerer.read_g711(161, "pcmu")
+                self.assertTrue(caller.conceal_downstream(161))
+                media.feed_downstream(answerer.read_g711(1, "pcmu"))
+                answerer.read_g711(160, "pcmu")
+                self.assertTrue(caller.conceal_downstream(160))
+                for _ in range(60):
+                    if media.feed_downstream(answerer.read_g711(160, "pcmu")) or caller.state == caller.FAILED:
+                        break
+                self.assertEqual(caller.state, caller.WAIT_MP_PRIME, caller.events[-1:])
+
+    def test_erasure_is_refused_outside_the_training_states(self):
+        controller = V90AnaloguePhase4Controller(
+            cpt_fields=self.fields("cpt"), cp_fields=self.fields("cp", ack=0),
+            law="pcmu", constellation=4, baud=3428.5714285714, carrier=1959.1836734694)
+        self.assertFalse(controller.conceal_downstream(160))       # not started
+        controller.start()
+        self.assertTrue(controller.conceal_downstream(160))        # R-i repeats: re-acquired (2026-11-22)
+        controller._awaiting_trn2d = False
+        for state in (controller.WAIT_ED, controller.WAIT_B1D):     # counted Ed/B1d (2026-11-22)
+            controller.state = state
+            self.assertTrue(controller.conceal_downstream(160), state)
+        controller.state = controller.DATA                          # data: frames lost, alignment kept (2026-11-22)
+        self.assertTrue(controller.conceal_downstream(160))
+        controller.state = controller.FAILED
+        self.assertFalse(controller.conceal_downstream(160))
+        with self.assertRaises(ValueError):
+            controller.conceal_downstream(-1)
+
     def test_caller_answerer_phase4_and_lapm_exchange_payload(self):
         self._exercise_caller_answerer_phase4_and_lapm_exchange_payload(
             omit_ucode0=False)
@@ -703,6 +1117,69 @@ class V90AnaloguePhase4EncoderTests(unittest.TestCase):
                                               answerer_lapm.v42_mode), ("lapm", "lapm"))
                             self.assertEqual(bytes(received_caller), answer_payload)
                             self.assertEqual(bytes(received_answerer), caller_payload)
+
+    def test_analogue_initiated_renegotiation_steps_upstream_down_and_keeps_lapm(self):
+        # 2026-11-22 2600.network: the Patton idled in V.42 flags while none of our upstream frames reached it, and
+        # took 17 s to renegotiate on its own. We initiate (9.6.2.1): S, S-bar, CP capped one step down, then the
+        # digital modem's Rd and the usual MP exchange; the V.42 link survives.
+        caller, media, answerer, pump, exchange = self._reneg_harness(answerer_mp_profile(2400.0 * 10 / 7))
+        exchange(7)
+        first_rate = caller.upstream_profile.rate
+        link = caller.lapm
+        self.assertTrue(caller.initiate_renegotiation("test"))
+        self.assertFalse(caller.initiate_renegotiation("again"))          # one at a time
+        pump(4)
+        self.assertTrue(caller._initiating)
+        self.assertEqual(caller.state, caller.DATA)
+        mask = caller.cp_profile["analog_rate_mask"]
+        self.assertLessEqual(max(4800 + 2400 * b for b in range(13) if mask & (1 << b)), first_rate - 2400)
+        answerer.start_rate_renegotiation(14)                              # the digital modem would allow more
+        self.assertTrue(pump(600, until=lambda: caller.renegotiations == 1 and caller.state == caller.DATA
+                             and not caller.renegotiating), (caller.state, caller._failure_reason, caller.events[-6:]))
+        start = [v for n, v in caller.events if n == "v90-rate-renegotiation-start"][-1]
+        self.assertTrue(start["initiated"])
+        self.assertEqual(caller.upstream_profile.rate, first_rate - 2400)   # our CP capped it
+        self.assertEqual(caller.local_upstream_cap, first_rate - 2400)
+        self.assertIs(caller.lapm, link)
+        exchange(11)
+
+    def test_an_initiated_renegotiation_without_rd_fails_for_a_retrain(self):
+        caller, media, answerer, pump, exchange = self._reneg_harness(answerer_mp_profile(2400.0 * 10 / 7))
+        caller.round_trip_samples = 800
+        self.assertTrue(caller.initiate_renegotiation("test"))
+        self.assertTrue(pump(400, until=lambda: caller.state == caller.FAILED), caller.state)
+        self.assertEqual(caller._failure_code, "renegotiation_unanswered")
+        self.assertEqual(caller.renegotiations, 0)
+
+    def test_the_peer_not_hearing_us_is_three_unanswered_t401s_against_its_flags(self):
+        from types import SimpleNamespace
+        caller = V90AnaloguePhase4Controller(cpt_fields=self.fields("cpt"), cp_fields=self.fields("cp", ack=0, drn=22),
+                                             law="pcmu", constellation=4, baud=2400.0 * 10 / 7,
+                                             carrier=1959.1836734694)
+        v42 = SimpleNamespace(peer_unanswering=True, stats={"t401_expiries": 2})
+        caller.lapm = SimpleNamespace(_v42=v42)
+        self.assertFalse(caller._peer_not_hearing_us())
+        v42.stats["t401_expiries"] = 3
+        self.assertTrue(caller._peer_not_hearing_us())
+        caller._lapm_expiries_at_step = 3                                  # counted again after each step
+        self.assertFalse(caller._peer_not_hearing_us())
+        v42.peer_unanswering = False
+        v42.stats["t401_expiries"] = 9
+        self.assertFalse(caller._peer_not_hearing_us())
+
+    def test_an_mp_with_drn_zero_is_the_peers_cleardown(self):
+        # 9.7: a Patton 3120 sent MP with drn = 0 on its second renegotiation (2026-11-22); that ended the call with
+        # a policy ValueError instead of a cleardown.
+        caller = V90AnaloguePhase4Controller(cpt_fields=self.fields("cpt"), cp_fields=self.fields("cp", ack=0, drn=22),
+                                             law="pcmu", constellation=4, baud=2400.0 * 10 / 7,
+                                             carrier=1959.1836734694)
+        caller.start()
+        out = caller._accept_mp({"type": 0, "max_a2d_drn": 0, "max_a2d_rate": 0, "trellis": 0, "nonlinear": 0,
+                                 "shaping": 0, "ack": 0, "rate_mask": 0})
+        self.assertEqual(out, [])
+        self.assertEqual(caller.state, caller.FAILED)
+        self.assertEqual(caller._failure_code, "peer_cleardown")
+        self.assertIn("v90-cleardown-requested", [n for n, _ in caller.events])
 
 
 if __name__ == "__main__":

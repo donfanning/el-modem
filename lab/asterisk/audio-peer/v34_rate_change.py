@@ -11,6 +11,8 @@ from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
 import math
+import threading
+import time
 
 import numpy as np
 
@@ -18,6 +20,43 @@ import v34_data
 import v34_mp
 import v34_negotiation
 import v34_tx as tx
+
+
+# Computed (linear, average) power pairs, kept here rather than relied on through DataTx's LRU: a "warm" flag that
+# outlives an evicted LRU entry would make B1 compute synchronously on the transmit thread again. Reads
+# are a dict lookup; writers only add complete pairs. Bounded, oldest dropped.
+_EXACT_POWER: dict = {}            # _profile_key -> (linear, average) for the precoded profile
+_ZERO_POWER: dict = {}             # (rate, baud, shaping, nonlinear, trellis) -> precoder-free (linear, average)
+_POWER_KEEP = 256
+
+
+def _remember(table, key, pair):
+    table[key] = (float(pair[0]), float(pair[1]))
+    while len(table) > _POWER_KEEP:
+        table.pop(next(iter(table)))
+
+
+def zero_precoder_power(rate, baud, shaping, nonlinear, trellis, frames=None):
+    """(linear, average) data-mode power for a profile without precoding. The precoder barely moves it: four very
+    different live Astound precoders at 31200 gave 506.6-508.6 (within 0.4 %, 0.02 dB), so it is a sound transmit
+    scale for B1 when the exact estimate for a new precoder is not ready. Cached per profile."""
+    lin = v34_data.DataTx._estimate_power(rate, baud, shaping, None, trellis=trellis, estimate_frames=frames)
+    avg = (v34_data.DataTx._estimate_power(rate, baud, shaping, None, nonlinear=True, linear_power=lin,
+                                           trellis=trellis, estimate_frames=frames) if nonlinear else lin)
+    return lin, avg
+
+
+def warm_zero_precoder_powers(baud, shaping, nonlinear, trellis, rates):
+    """Fill the precoder-free estimates for every rate at this symbol rate in the background, once per call, so a
+    connected exchange to any of them can build B1 without simulating on the transmit thread."""
+    def run():
+        for rate in rates:
+            try:
+                _remember(_ZERO_POWER, (rate, baud, bool(shaping), bool(nonlinear), trellis),
+                          zero_precoder_power(rate, baud, shaping, nonlinear, trellis))
+            except Exception:  # noqa: BLE001 - an unwarmed rate only falls back to the quick estimate
+                pass
+    threading.Thread(target=run, name='v34-rate-warm-zero', daemon=True).start()
 
 
 class MPScanner:
@@ -101,6 +140,8 @@ class RateExchange:
     supplied by the frontend in seconds on its PCM clock, not by wall time.
     The frontend still owns S detection, sampling, B1 qualification and fallback.
     """
+    TRN_CHUNK = 128                # responder TRN extension, symbols per unit
+
     def __init__(self, local, previous_peer, *, role, initiating, tx_baud,
                  rx_baud, tx_carrier=0., rx_carrier=0., rtd=0., cme=False,
                  trn_symbols=1024):
@@ -116,6 +157,12 @@ class RateExchange:
         v34_negotiation.resolve(self.local, self.previous_peer, role, *self.params)
         self.timeout = 30. if cme else 2.5 + (2 if initiating else 3) * rtd
         self.trn, self.sc = tx.trn_symbols(trn_symbols, role, constellation=4)
+        # Responder TRN continues until the peer's first MP has decoded -- the peer has then finished its own TRN -- so
+        # it trains on us for at least as long as it trained itself; at most the 2000 ms 11.6.1.2.2 allows. With a
+        # fixed 1024 symbols (0.3 s) Astound acknowledged none of our CRC-good MPs in three exchanges, and the
+        # precoder it derived from our TRN was 4-50x larger than in the exchanges it completed.
+        self.trn_queued = len(self.trn)
+        self.trn_limit = int(2.0 * tx_baud)
         self.z = tx.trn_last_rotation(self.trn, 4)
         self.scanner = MPScanner('answer' if role == 'call' else 'call')
         self.peer = None
@@ -158,9 +205,37 @@ class RateExchange:
                     break
                 self.peer, self.negotiated = peer, negotiated
                 self.peer_prime |= bool(peer['ack'])
+                self._warm_data_tx()
             else:
                 self.peer_e = True
         return events
+
+    def _profile_key(self):
+        p = self.negotiated.tx
+        return (p.rate, p.baud, bool(p.shaping), tuple(p.precoder), bool(p.nonlinear), p.trellis)
+
+    def _warm_data_tx(self):
+        """Compute the negotiated transmit profile's power estimate off the transmit thread, as soon as the peer's MP
+        fixes it. DataTx simulates random data through the mapper for that estimate (cached per profile); built cold at
+        B1 inside the transmit fill it took ~100 ms with a new Type 1 precoder, and the TX packet stream showed a
+        155-160 ms hole right across our final MP', E and B1 in both live Astound exchanges that the peer then rejected
+        (2026-11-25). B1 still builds its own fresh DataTx; this only makes that a cache hit. If the
+        warm-up has not finished, B1 builds as before -- the transmit path never waits for it."""
+        key = self._profile_key()
+        if getattr(self, '_warm_key', None) == key:
+            return
+        self._warm_key = key
+        p = self.negotiated.tx
+
+        def warm():
+            try:
+                t = v34_data.DataTx(p.rate, p.baud, expanded=p.shaping,
+                                    precoder=v34_data.precoder_from_mp(p.precoder), nonlinear=p.nonlinear,
+                                    trellis=p.trellis)
+                _remember(_EXACT_POWER, key, (t._linear_power, t.avg_power))
+            except Exception:  # noqa: BLE001 - a failed warm-up only means B1 uses the precoder-free scale
+                pass
+        threading.Thread(target=warm, name='v34-rate-warm', daemon=True).start()
 
     def receive_s(self):
         self.s_received = True
@@ -175,12 +250,33 @@ class RateExchange:
             unit = TransmitUnit('s', tx.s_signal(128))
         elif self.stage == 'sbar':
             unit = TransmitUnit('sbar', tx.s_signal(16, True))
+        elif self.stage == 'trn_more':
+            count = min(self.TRN_CHUNK, self.trn_limit - self.trn_queued)
+            symbols, self.sc = tx.trn_symbols(count, self.role, constellation=4, scrambler=self.sc)
+            self.z = tx.trn_last_rotation(symbols, 4)
+            self.trn_queued += count
+            unit = TransmitUnit('trn', symbols)
         elif self.stage == 'trn':
             unit = TransmitUnit('trn', self.trn.copy())
         elif self.stage == 'b1':
             p = self.negotiated.tx
+            started = time.perf_counter()
+            # B1 follows the peer's first MP within a few MP frames, too soon for the exact estimate of its new
+            # precoder (40+40 simulated frames: ~50 ms quiet, ~200 ms in a live call, and the transmit thread waited
+            # for it -- 196-217 ms holes in our TX stream, live Astound 2026-11-25). Use it when it is ready; otherwise
+            # the precoder-free scale, warmed per call (within 0.4 %), or a 4-frame quick one (within ~1 %).
+            power = _EXACT_POWER.get(self._profile_key())
+            self.b1_power_source = 'exact'
+            if power is None:
+                power = _ZERO_POWER.get((p.rate, p.baud, bool(p.shaping), bool(p.nonlinear), p.trellis))
+                self.b1_power_source = 'precoder-free'
+            if power is None:
+                power = zero_precoder_power(p.rate, p.baud, p.shaping, p.nonlinear, p.trellis, frames=4)
+                self.b1_power_source = 'quick'
             self.data_tx = v34_data.DataTx(p.rate, p.baud, expanded=p.shaping,
-                precoder=v34_data.precoder_from_mp(p.precoder), nonlinear=p.nonlinear, trellis=p.trellis)
+                precoder=v34_data.precoder_from_mp(p.precoder), nonlinear=p.nonlinear, trellis=p.trellis,
+                power_estimate=power)
+            self.b1_build_ms = (time.perf_counter() - started) * 1000.0
             self.data_sc = tx.Scrambler(self.role)
             bits = [self.data_sc.step(1) for _ in range(self.data_tx.bits_per_data_frame)]
             symbols = np.asarray(self.data_tx.data_frame(bits)) * math.sqrt(2 / self.data_tx.avg_power)
@@ -201,7 +297,8 @@ class RateExchange:
         elif unit.kind == 'sbar':
             self.stage = 'trn'
         elif unit.kind == 'trn':
-            self.stage = 'first_mp'
+            more = (not self.initiating and self.peer is None and self.trn_queued < self.trn_limit)
+            self.stage = 'trn_more' if more else 'first_mp'
         elif unit.kind in ('mp', 'mp_prime'):
             self.stage = 'mp'
         elif unit.kind == 'e':

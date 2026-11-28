@@ -8,6 +8,8 @@ from collections import deque
 
 import numpy as np
 
+import media_time
+
 FS = 8000
 
 
@@ -199,5 +201,5 @@ class RtpMediaClock:
         return int(round((media_sample - self.intercept) / self.slope))
 
     def tx_now(self, now: float | None = None) -> int:
-        when = time.monotonic() if now is None else float(now)
+        when = media_time.now() if now is None else float(now)
         return int(round(self.media_at + (when - self.origin) * FS))

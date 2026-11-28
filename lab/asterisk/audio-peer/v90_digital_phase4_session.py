@@ -35,6 +35,7 @@ class V90DigitalAnswererPhase4Session:
         self.transmitter = V90DigitalPhase4Transmitter(
             uinfo=uinfo, law=law, mp=mp)
         self.receiver = V90CpSymbolDecoder(constellation)
+        self._constellation = constellation
         self.state = self.transmitter.IDLE
         self.events: list[tuple[str, dict | None]] = []
         self._output: deque[int] = deque()
@@ -155,6 +156,17 @@ class V90DigitalAnswererPhase4Session:
         self._end_signal_seen = True
         self.state = self.transmitter.state
         self.events.append(("e-accepted", None))
+
+    def start_rate_renegotiation(self, max_a2d_drn: int) -> None:
+        """Lab trigger: send Rd/R-bar-d/TRN2d/MP from data, then repeat the CP/MP-prime/Ed/B1d exchange."""
+        if self.state != self.transmitter.DATA_READY:
+            raise RuntimeError("rate renegotiation starts from data mode")
+        self._output.extend(self.transmitter.start_rate_renegotiation(max_a2d_drn))
+        self.receiver = V90CpSymbolDecoder(self._constellation)
+        self._cp_profile = self._cp_prime_profile = None
+        self._end_signal_seen = False
+        self.state = self.transmitter.WAIT_CP
+        self.events.append(("rate-renegotiation-start", {"max_a2d_drn": max_a2d_drn}))
 
     def write_data_bits(self, bits) -> int:
         """Queue user bits after B1d; return the resulting G.711 octet count.

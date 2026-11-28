@@ -33,6 +33,16 @@ _BLOCK = 80                             # 10 ms hop
 _WINDOW = 160                           # 20 ms analysis window
 _MIN_RMS = 15.0
 _MIN_RATIO = 0.6
+# A modem still transmitting data hears its own broadband signal as echo under the peer's retrain tone, so the tone
+# never reached _MIN_RATIO of the total (our digital answerer, own downstream echoed at 0.25: tone/total at most 0.32,
+# 2026-11-28). There the tone counts when it is weakly present in the 20 ms window (_WEAK_RATIO; duration is still
+# counted on 20 ms hops) and stands _MIN_PROMINENCE above the median bin of a longer _FLOOR_WINDOW. Measured: data alone
+# reaches purity 0.12 at most and, at 20 ms, prominence 18.5 (bins too wide to separate); tone 846 rms over echo 2000
+# has purity p5 0.083. At 160 ms data bins stay exponential (3 bins above 20 x median: ~3e-6 per window) while the
+# tone's prominence is ~8x the 20 ms value.
+_WEAK_RATIO = 0.05
+_FLOOR_WINDOW = 1280
+_MIN_PROMINENCE = 20.0
 HOLD_SAMPLES = 800                      # 100 ms: covers the peer's 50 ms detection plus the delay
 PHASE1_SILENCE_SAMPLES = 600            # the 75 ms silent period that ends Phase 1
 
@@ -54,6 +64,7 @@ class RetrainPreamble:
         self._peer_run = 0              # consecutive 10 ms blocks with the peer tone present
         self._pending = np.empty(0)
         self._history = np.empty(0)
+        self._floor_history = np.empty(0)
         self.peer_heard_at: int | None = None       # rx sample where >50 ms of peer tone was reached
         self.peer_ended_at: int | None = None       # rx sample where the peer's tone stopped
         self._absent_run = 0
@@ -131,9 +142,21 @@ class RetrainPreamble:
         while len(self._pending) >= _BLOCK:
             block, self._pending = self._pending[:_BLOCK], self._pending[_BLOCK:]
             self._history = np.concatenate((self._history, block))[-_WINDOW:]
+            self._floor_history = np.concatenate((self._floor_history, block))[-_FLOOR_WINDOW:]
             self.rx_clock += _BLOCK
             self._detect()
         self._update_ready()
+
+    def _tone_above_floor(self) -> bool:
+        """Whether the peer's tone stands _MIN_PROMINENCE above the median bin of the last _FLOOR_WINDOW samples."""
+        x = self._floor_history
+        if len(x) < _FLOOR_WINDOW:
+            return False
+        spectrum = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+        tone_bin = int(round(TONE_HZ[self.peer] * len(x) / FS))
+        tone = float(spectrum[max(0, tone_bin - 1):tone_bin + 2].max())
+        floor = float(np.median(spectrum[1:])) + 1e-12
+        return tone >= _MIN_PROMINENCE * floor
 
     def _detect(self) -> None:
         if len(self._history) < _WINDOW:
@@ -144,8 +167,14 @@ class RetrainPreamble:
         tone_power = 2.0 * abs(np.sum(window * np.exp(-1j * k))) ** 2 / _WINDOW ** 2
         total = float(np.mean(window ** 2)) + 1e-12
         rms = np.sqrt(total)
-        present = rms >= _MIN_RMS and (tone_power / total) >= _MIN_RATIO
-        self._peer_run = self._peer_run + 1 if present else 0
+        ratio = tone_power / total
+        strong = rms >= _MIN_RMS and ratio >= _MIN_RATIO
+        weak = (not strong and rms >= _MIN_RMS and ratio >= _WEAK_RATIO and self._tone_above_floor())
+        present = strong or weak
+        self._peer_run = self._peer_run + 1 if strong else 0
+        # A weak tone cannot be told from a window the tone only partly fills, so its run must outlast
+        # DETECT_SAMPLES by a whole window (a 40 ms burst's tail half-window counted otherwise).
+        self._weak_run = getattr(self, "_weak_run", 0) + 1 if present else 0
         self._absent_run = 0 if present else self._absent_run + 1
         if (self.role != "digital"
                 and self.peer_heard_at is not None and self.peer_ended_at is None
@@ -155,7 +184,8 @@ class RetrainPreamble:
             self.peer_ended_tx = self.tx_clock
             self.events.append((self.rx_clock, "peer tone ended"))
             self._schedule_phase2()
-        if self.peer_heard_at is None and self._peer_run * _BLOCK >= DETECT_SAMPLES:
+        if self.peer_heard_at is None and (self._peer_run * _BLOCK >= DETECT_SAMPLES
+                                           or self._weak_run * _BLOCK >= DETECT_SAMPLES + _WINDOW):
             self.peer_heard_at = self.rx_clock
             self.events.append((self.rx_clock, "peer tone"))
             if self._tone_from is None:

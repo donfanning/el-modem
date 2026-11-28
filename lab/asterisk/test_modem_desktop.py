@@ -19,17 +19,17 @@ class SettingsTests(unittest.TestCase):
             os.environ.pop('V34_TIMING_MODE',None)
             d=AtDce()
             rows={row['name']:row for row in snapshot(d)}
-            self.assertEqual(rows['dsp.timing_mode']['value'],'centroid')
-            self.assertEqual(rows['dsp.timing_mode']['active'],'centroid')
+            self.assertEqual(rows['dsp.timing_mode']['value'],'data-gradient')
+            self.assertEqual(rows['dsp.timing_mode']['active'],'data-gradient')
 
     def test_worker_environment_isolates_v42_and_applies_profile_override(self):
         parent={'PATH':'/usr/bin','V42_CERROR_RECOVERY':'1',
-                'V34_TIMING_MODE':'data-gradient','MODEM_DEBUG':'1',
+                'V34_TIMING_MODE':'centroid','MODEM_DEBUG':'1',
                 'EL_MODEM_TIMING_TRACE':'1'}
         default=worker_runtime_environment(parent,{})
         self.assertEqual(default['PATH'],'/usr/bin')
         self.assertEqual(default['V42_CERROR_RECOVERY'],'0')
-        self.assertEqual(default['V34_TIMING_MODE'],'centroid')
+        self.assertEqual(default['V34_TIMING_MODE'],'data-gradient')
         self.assertNotIn('MODEM_DEBUG',default)
         self.assertEqual(default['EL_MODEM_TIMING_TRACE'],'1')
         d=AtDce()
@@ -377,6 +377,33 @@ class UITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.screen.query_one(DataTable).row_count,6)
                 self.assertNotIn('sip.bind_host',app.screen.visible_names)
                 app.screen.action_back();await pilot.pause()
+            s.close()
+    async def test_settings_views_and_apply_by_widget_id_and_setting_key(self):
+        # The packaged PTY harness finds settings by their on-screen labels, so the settings redesign (#13) broke
+        # it at release time (#19). This drives the same flows by widget id, selector value and setting key, which
+        # survive relabelling: every view loads, and Apply sends the selected setting's key and the typed value.
+        from modem_tui import ModemApp,SettingsScreen
+        from textual.widgets import Select,DataTable,Input
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
+            async with app.run_test(size=(120,45)) as pilot:
+                await pilot.pause();app.configure_selected();await pilot.pause()
+                await pilot.click('#cancel');await pilot.pause()
+                app.push_screen(SettingsScreen('modem-1'));await pilot.pause()
+                screen=app.screen;screen.load_rows(snapshot(AtDce()));await pilot.pause()
+                for value in ('sip','iax','routing','advanced','modem'):
+                    screen.query_one('#category',Select).value=value;await pilot.pause()
+                    self.assertTrue(screen.visible_names,value)
+                    self.assertEqual(screen.query_one(DataTable).row_count,len(screen.visible_names))
+                self.assertIn('modem.echo',screen.visible_names)
+                sent=[]
+                app.command=lambda ident,op,callback=None,**fields:sent.append((ident,op,fields))
+                screen.query_one(DataTable).move_cursor(row=screen.visible_names.index('modem.echo'));await pilot.pause()
+                self.assertEqual(screen.selected(),'modem.echo')
+                screen.query_one('#value',Input).value='0'
+                await pilot.click('#apply');await pilot.pause()
+                self.assertIn(('modem-1','set',{'name':'modem.echo','value':'0'}),sent)
+                screen.action_back();await pilot.pause()
             s.close()
     def test_ascii_controls_and_bounds(self):
         from modem_tui import AsciiBuffer

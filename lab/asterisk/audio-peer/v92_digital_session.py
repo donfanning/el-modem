@@ -42,12 +42,18 @@ ESTIMATE_BIAS_ISI = 0.004
 
 
 def _cpd_gain4(cpd_constellation_mode: str) -> int | None:
-    """CPd 4G: EL_MODEM_V92_CPD_GAIN4 if set; else 0x0300, validated with the SmartLink peer, for the adaptive and
-    expanded10 constellations; else None, which makes the digital side send G = 1/LU."""
+    """CPd 4G: EL_MODEM_V92_CPD_GAIN4 if set; else 0x0300, validated with the SmartLink peer, for the fixed expanded10
+    set; else None, which makes the digital side send G = 1/LU from the measured TRN2u level, so the analogue modem's
+    G*LU*U line samples are the CPd points U.
+
+    The adaptive constellation used the fixed 0x0300 too. It picks its points on the G.711 grid, but 0x0300 puts 3*U on
+    a bit-exact line: every point off the grid, rounded by the codec at up to twice the budgeted half-step, and B1u
+    failed from 42,667 bit/s (472 errors, 0 trellis violations) on the paired gate. With the measured 1/LU (gain4 255,
+    LU 1029) the same 42,667 design is exact (2026-11-27)."""
     raw = os.environ.get("EL_MODEM_V92_CPD_GAIN4")
     if raw is not None:
         return int(raw, 0)
-    return 0x0300 if cpd_constellation_mode in ("adaptive", "expanded10") else None
+    return 0x0300 if cpd_constellation_mode == "expanded10" else None
 
 class V92DigitalSession:
     def __init__(self, *, law: str, uinfo: int = 67, rate_mask: int = 0x3FFFFF, enable_lapm: bool = True,
@@ -1089,11 +1095,18 @@ class V92DigitalSession:
         if self.lapm is None and self._p4 is not None and self._p4.sent_e and self.enable_lapm:
             cpu = self._p4.peer_cp
             rate = int(round(float(dm.downstream_profile_from_cpu(cpu)["rate"]))) if cpu else 0
-            self.lapm = V90LapmLink(
-                rate=rate, calling_party=False,
-                detect=self._lapm_detect,
-                compression=self._v42bis_compression,
-                compression_recovery=self._v42_compression_recovery)
+            inherited = getattr(self, "inherited_lapm", None)
+            if inherited is not None:
+                # After a physical retrain the V.42 link carries on at the new rate (V.42 continues across it).
+                self.lapm, self.inherited_lapm = inherited, None
+                self.lapm.set_v42_rate(rate)
+                self.events.append(("lapm-resumed-after-retrain", {"downstream_rate": rate}))
+            else:
+                self.lapm = V90LapmLink(
+                    rate=rate, calling_party=False,
+                    detect=self._lapm_detect,
+                    compression=self._v42bis_compression,
+                    compression_recovery=self._v42_compression_recovery)
             if self._queued_dte:
                 self.lapm.feed_bytes(bytes(self._queued_dte))
                 self._queued_dte.clear()

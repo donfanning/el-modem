@@ -3,6 +3,7 @@
 import os
 import random
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import v42_lapm
@@ -872,6 +873,7 @@ class LinkRemainingTests(unittest.TestCase):
         self.assertEqual(sent, [])
         self.assertEqual(receiver.read(), b"")
 
+    @mock.patch.dict(os.environ, {"V42_XID_COMPACT": "0"})     # TEST is advertised only by the full XID
     def test_test_command_is_negotiated_and_control_functions_can_loop_payload(self):
         caller, answerer = pair(detect=False)
         pump(caller, answerer, 9600 * 3)
@@ -1003,7 +1005,7 @@ class LinkRemainingTests(unittest.TestCase):
             (bytes((0x11, 0)), "undefined S control"),
         )
         for control, expected in cases:
-            with self.subTest(control=control.hex()):
+            with self.subTest(control=control.hex()), patch.dict(os.environ, {"V42_LAPM_LENIENT_S": "0"}):
                 a, b = pair(detect=False)
                 pump(a, b, 9600 * 3)
                 # A response uses our command address and carries F=1, but
@@ -1256,19 +1258,31 @@ class LinkRemainingTests(unittest.TestCase):
         self.assertEqual(a.stats["frame_reject_errors"], 1)
         self.assertIn("unnegotiated SREJ", a.events[-1])
 
-    def test_supervisory_frame_with_information_is_rejected(self):
-        a, b = pair(detect=False)
-        pump(a, b, 9600 * 3)
-        a._on_frame(bytes((a.rsp_addr, v42_lapm.RR, 0, 0xAA)))
+    def test_supervisory_frame_with_information_is_rejected_when_strict(self):
+        with patch.dict(os.environ, {"V42_LAPM_LENIENT_S": "0"}):
+            a, b = pair(detect=False)
+            pump(a, b, 9600 * 3)
+            a._on_frame(bytes((a.rsp_addr, v42_lapm.RR, 0, 0xAA)))
         self.assertEqual(a.state, "down")
         self.assertIn("incorrect S-frame length", a.events[-1])
 
-    def test_adaptive_t401_is_opt_in_seeded_and_tracks_the_round_trip(self):
+    def test_supervisory_frame_with_trailing_octets_is_acted_on_by_default(self):
+        # A Patton 2960 acknowledges with RR plus three octets (good FCS, 2026-11-21): the frame is valid evidence.
+        with patch.dict(os.environ):
+            os.environ.pop("V42_LAPM_LENIENT_S", None)
+            a, b = pair(detect=False)
+            pump(a, b, 9600 * 3)
+            a._on_frame(bytes((a.rsp_addr, v42_lapm.RR, 0, 0xC8, 0, 0)))
+        self.assertEqual(a.state, "lapm")
+        self.assertEqual(a.stats.get("lenient_s_frames"), 1)
+
+    def test_adaptive_t401_is_the_default_seeded_and_tracks_the_round_trip(self):
         import collections
-        os.environ.pop("V42_T401_ADAPTIVE", None)
-        fixed = v42_lapm.V42Link(True, detect=False, bit_rate=14400, t403=None, rtt_hint=2.0)
-        self.assertEqual(fixed._t401_effective_bits(), fixed._t401_bits)          # off unless asked for
-        with patch.dict(os.environ, {"V42_T401_ADAPTIVE": "1"}):
+        with patch.dict(os.environ, {"V42_T401_ADAPTIVE": "0"}):                  # the diagnostic off-switch
+            fixed = v42_lapm.V42Link(True, detect=False, bit_rate=14400, t403=None, rtt_hint=2.0)
+        self.assertEqual(fixed._t401_effective_bits(), fixed._t401_bits)
+        with patch.dict(os.environ):
+            os.environ.pop("V42_T401_ADAPTIVE", None)                              # nothing set: adaptive
             seeded = v42_lapm.V42Link(True, detect=False, bit_rate=14400, t403=None, rtt_hint=2.0)
             self.assertAlmostEqual(seeded._t401_effective_bits() / 14400, 6.0, places=2)   # SRTT + 4 * SRTT/2
             # A 3 s round trip (1.5 s each way), data one way only, both seeded with the measured round trip
@@ -1289,6 +1303,20 @@ class LinkRemainingTests(unittest.TestCase):
         self.assertLess(a.stats["t401_ms"], 9000)                                  # came down from the 9 s seed
         self.assertLessEqual(a.stats["t401_expiries"], 3)
         self.assertGreater(a.stats["wire_acked"], 4000)
+
+    def test_adaptive_round_trip_estimate_survives_a_rate_change_in_seconds(self):
+        # Review #992: SRTT/RTTVAR/T401 doubled from 1.25/0.625/3.75 s across 14400->7200.
+        with patch.dict(os.environ, {"V42_T401_ADAPTIVE": "1"}):
+            link = v42_lapm.V42Link(True, detect=False, bit_rate=14400, t403=None, rtt_hint=1.25)
+            before = (link._srtt / 14400, link._rttvar / 14400, link._t401_effective_bits() / 14400)
+            link._sent_at[3] = link.bits_sent                             # an unacknowledged frame in flight
+            link.set_bit_rate(7200)
+            after = (link._srtt / 7200, link._rttvar / 7200, link._t401_effective_bits() / 7200)
+            for b, a in zip(before, after):
+                self.assertAlmostEqual(a, b, places=3)
+            self.assertEqual(link._sent_at[3], -1)                        # straddles the change: not timed
+            link._rtt_sample(int(0.5 * 7200))                             # a fresh sample at the new rate
+            self.assertAlmostEqual(link._srtt / 7200, 1.25 + (0.5 - 1.25) / 8, places=3)
 
     def test_lenient_option_acts_on_a_supervisory_frame_with_trailing_octets(self):
         # A Patton 2960 dial-in: RR N(R)=1 followed by c8 00 00 (2026-11-21)
@@ -1346,15 +1374,15 @@ class LinkRemainingTests(unittest.TestCase):
                 self.assertEqual(a.stats["frame_reject_errors"], 1)
                 self.assertIn("invalid", a.events[-1])
 
-    def test_answerer_acknowledges_repeated_initial_sabme_only_in_t401_window(self):
+    def test_answerer_acknowledges_repeated_initial_sabme_until_the_link_is_confirmed(self):
         a, b = pair(detect=False)
         pump(a, b, 9600 * 3)
         self.assertEqual((a.state, b.state), ("lapm", "lapm"))
 
-        # Model a lost first UA: a duplicate SABME inside the initial T401
-        # response window is acknowledged without resetting the established
-        # link or its sequence state.
-        b._connected_at = b.bits_sent
+        # Model a lost first UA: no I/S frame from the originator yet, so its
+        # duplicate SABME is acknowledged without resetting the established
+        # link or its sequence state (V.42 §8.4.9.1).
+        b._establish_confirmed = False
         frame = bytes((b.rsp_addr, v42_lapm.SABME | 0x10))
         b._on_frame(frame)
         self.assertEqual(b.state, "lapm")
@@ -1363,11 +1391,32 @@ class LinkRemainingTests(unittest.TestCase):
         repeated_ua = [frame for frame, ok in drain_frames(b) if ok]
         self.assertEqual(repeated_ua, [bytes((b.rsp_addr, v42_lapm.UA | 0x10))])
 
-        # A later SABME is a termination condition, not a fresh re-establish.
-        b._connected_at = b.bits_sent - b._t401_bits - 9
+        # Once the originator has shown it is on the link, SABME is a
+        # termination condition, not a fresh re-establish.
+        b._establish_confirmed = True
         b._on_frame(bytes((b.rsp_addr, v42_lapm.SABME)))
         self.assertEqual(b.state, "down")
         self.assertIn("established LAPM link: terminating", b.events[-1])
+
+    def test_a_retry_later_than_one_t401_is_still_acknowledged_before_peer_traffic(self):
+        # offline 2026-11-25: the originator's SABME retry reached the answerer 112 bits after its own T401; the old
+        # fixed window terminated the link and LAPM never came up
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 3)
+        b._establish_confirmed = False
+        b._connected_at = b.bits_sent - 10 * b._t401_bits
+        b._on_frame(bytes((b.rsp_addr, v42_lapm.SABME | 0x10)))
+        self.assertEqual(b.state, "lapm")
+        self.assertIn("repeated establishment SABME acknowledged", b.events[-1])
+
+    def test_valid_supervisory_traffic_confirms_the_link(self):
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 3)
+        b._establish_confirmed = False
+        b._on_frame(bytes((b.rsp_addr, v42_lapm.RR, b.vs << 1)))
+        self.assertTrue(b._establish_confirmed)
+        b._on_frame(bytes((b.rsp_addr, v42_lapm.SABME)))
+        self.assertEqual(b.state, "down")
 
     def test_repeated_sabme_ua_precedes_rej_retransmission_request(self):
         caller, answerer = pair(detect=False)
@@ -1378,7 +1427,7 @@ class LinkRemainingTests(unittest.TestCase):
         # SABME whose first UA was lost. A REJ arriving before the repeated
         # UA finishes must not start retransmission ahead of that UA.
         answerer._queue_i(b"outstanding")
-        answerer._connected_at = answerer.bits_sent
+        answerer._establish_confirmed = False
         answerer._on_frame(bytes((answerer.rsp_addr, v42_lapm.SABME | 0x10)))
         self.assertIsNotNone(answerer._ua_pending_until)
         answerer._on_frame(bytes((answerer.rsp_addr, v42_lapm.REJ, 0)))
@@ -1720,6 +1769,38 @@ class LinkRemainingTests(unittest.TestCase):
         a._on_frame(bytes((a.rsp_addr, v42_lapm.XID)) + info)
         self.assertEqual(a.state, "down")
         self.assertIn("exceeds N401", a.events[-1])
+
+    def _rewound_by_rej(self):
+        """A connected link that sent I frames 0, 1, 2, then took REJ(N(R)=1): V(S) rewound to 1, 1 and 2 queued again."""
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 3)
+        self.assertEqual(a.state, "lapm")
+        a._unacked = [[0, b"a"], [1, b"b"], [2, b"c"]]
+        a.va, a.vs = 0, 3
+        a._on_frame(bytes((a.rsp_addr, v42_lapm.REJ, 1 << 1)))
+        self.assertEqual((a.va, a.vs, [f[0] for f in a._retx]), (1, 1, [1, 2]))
+        return a
+
+    def test_ack_of_frames_sent_before_a_rej_rewind_is_valid(self):
+        # The peer had 1 and 2 before the REJ arrived here: RR(3) acknowledges frames really sent. Bounding N(R) by
+        # the rewound V(S) called it invalid and terminated LAPM (paired V.32 retrain with 16 REJs, 2026-11-23).
+        a = self._rewound_by_rej()
+        a._on_frame(bytes((a.rsp_addr, v42_lapm.RR, 3 << 1)))
+        self.assertEqual(a.state, "lapm")
+        self.assertEqual(a.stats["nr_errors"], 0)
+        self.assertEqual((a.va, a.vs, a._unacked, list(a._retx)), (3, 3, [], []))
+
+    def test_partial_ack_after_a_rej_rewind_resends_only_what_is_left(self):
+        a = self._rewound_by_rej()
+        a._on_frame(bytes((a.rsp_addr, v42_lapm.RR, 2 << 1)))
+        self.assertEqual(a.state, "lapm")
+        self.assertEqual((a.va, a.vs, [f[0] for f in a._unacked], [f[0] for f in a._retx]), (2, 2, [2], [2]))
+
+    def test_ack_beyond_anything_sent_is_still_invalid_after_a_rewind(self):
+        a = self._rewound_by_rej()
+        a._on_frame(bytes((a.rsp_addr, v42_lapm.RR, 4 << 1)))
+        self.assertEqual(a.state, "down")
+        self.assertEqual(a.stats["nr_errors"], 1)
 
     def test_nr_validity_handles_modulo_128_wrap(self):
         link = v42_lapm.V42Link(True, detect=False)
@@ -2833,6 +2914,168 @@ class TailLossWithAChattyPeerTests(unittest.TestCase):
         self.assertGreaterEqual(a.stats["t401_expiries"], 1)
         self.assertGreater(a.stats["i_resent"], 0)
 
+
+class CompactXidTests(unittest.TestCase):
+    def test_compact_xid_is_the_smartlink_information_field_byte_for_byte(self):
+        # slmodemd's XID to a Patton 3120 (2026-11-22, demodulated in review #1003).
+        from v42_lapm import build_xid
+        smartlink = bytes.fromhex("8280001303038a8900050204000602040007010f08010f")
+        self.assertEqual(build_xid(128, 15, None, include_test=False, include_compression=False,
+                                   function_octets=3), smartlink)
+        # The default (TEST advertised, 4-octet functions, V.42bis group) is unchanged.
+        default = build_xid(128, 15, None, include_test=True)
+        self.assertTrue(default.startswith(bytes.fromhex("82800014030 48aa90000".replace(" ", ""))))
+        self.assertIn(b"V42", default)
+
+    def test_the_link_sends_the_compact_xid_only_when_asked_and_not_compressing(self):
+        import v42_lapm
+        from unittest import mock
+        for env, expect_compact in (({}, True), ({"V42_XID_COMPACT": "0"}, False), ({"V42_XID_COMPACT": "1"}, True)):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("V42_XID_COMPACT", None) if not env else None
+                link = v42_lapm.V42Link(True, detect=False)
+                sent = []
+                link._u = lambda kind, cmd, pf, info=b"": sent.append(bytes(info))
+                link._start_t401 = lambda: None
+                link._send_xid_command()
+                self.assertEqual(b"V42" not in sent[-1], expect_compact)
+                self.assertEqual(sent[-1][4:6] == bytes((3, 3)), expect_compact)
+
+
+class LossAdaptedFrameTests(unittest.TestCase):
+    """The transmitter sizes its I frames from the link's measured loss (N401 is a maximum, §8.2.1), and times
+    the timer-recovery poll/final exchange so T401 has a round trip even when every I frame was resent."""
+
+    def test_a_clean_link_keeps_full_length_frames(self):
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 2)
+        data = bytes(range(256)) * 12
+        a.write(data)
+        _, got_b = pump(a, b, 9600 * 6)
+        self.assertEqual(got_b, data)
+        self.assertEqual(a._send_len(), a.tx_n401)
+        self.assertNotIn("i_frame_len", a.stats)
+
+    def test_measured_loss_shortens_frames_and_a_clean_line_restores_them(self):
+        link = v42_lapm.V42Link(True, detect=False, bit_rate=2400, t403=None, rtt_hint=0.4)
+        for _ in range(10):                          # a third of 128-octet frames lost
+            link._note_loss(128)
+            link._note_delivered(2 * (128 + v42_lapm.FRAME_OVERHEAD_OCTETS))
+        short = link._send_len()
+        self.assertLess(short, 80)
+        self.assertGreaterEqual(short, v42_lapm.MIN_I_FRAME_OCTETS)
+        self.assertTrue(any(e.startswith("I-frame length") for e in link.events))
+        for _ in range(400):                         # the line clears: the estimate decays back
+            link._note_delivered(128 + v42_lapm.FRAME_OVERHEAD_OCTETS)
+        self.assertEqual(link._send_len(), 128)
+
+    def test_one_loss_is_not_enough_to_shorten(self):
+        link = v42_lapm.V42Link(True, detect=False, bit_rate=2400, t403=None, rtt_hint=0.4)
+        link._note_loss(128)
+        self.assertEqual(link._send_len(), 128)
+
+    def test_a_short_frame_limit_never_throttles_a_fast_long_round_trip(self):
+        # 33600 bit/s over a 1.2 s round trip: 5 KB in flight. k=15 short frames could carry 570 octets, so the
+        # window term keeps the frames long even at a loss that would shorten them on a slow line.
+        link = v42_lapm.V42Link(True, detect=False, bit_rate=33600, t403=None, rtt_hint=1.2)
+        for _ in range(4):
+            link._note_loss(128)
+            link._note_delivered(20 * (128 + v42_lapm.FRAME_OVERHEAD_OCTETS))
+        self.assertEqual(link._send_len(), 128)
+
+    def test_random_bit_errors_shorten_frames_and_the_data_arrives_exact(self):
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 2)
+        data = bytes((i * 73 + 19) & 0xFF for i in range(4000))
+        a.write(data)
+        _, got_b = pump(a, b, 9600 * 40, ber=3.5e-4, seed=3)    # about 30 % of full-length frames hit
+        self.assertEqual(got_b, data)
+        self.assertLess(a.stats["i_frame_len"], 128)
+
+    def test_poll_final_times_the_round_trip_when_every_i_frame_was_resent(self):
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 2)
+        self.assertIsNone(a._srtt)
+        a.write(bytes(range(200)))                   # fits one window: no I frame is sent after the outage
+        dropping = True
+        for _ in range(9600 * 12):
+            ba, bb = a.tx_bit(), b.tx_bit()
+            if dropping and a.stats["t401_expiries"]:
+                dropping = False                     # the outage ends; the recovery poll gets through
+            b.rx_bit(1 if dropping else ba)
+            a.rx_bit(bb)
+            b.read()
+        self.assertGreaterEqual(a.stats["t401_expiries"], 1)
+        self.assertGreater(a.stats["i_resent"], 0)
+        self.assertIsNotNone(a._srtt)                # every I frame was resent: only the poll was timed
+        self.assertEqual(a._rto_backoff, 1)
+        self.assertIsNone(a._poll_sent_at)
+
+    def test_a_busy_peer_is_not_counted_as_loss(self):
+        # RNR is flow control: T401 runs out while the peer holds our outstanding frames, and the poll that
+        # follows is V.42's busy procedure, not a retransmission after a loss (review-11-27).
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 2)
+        b._local_busy = True
+        a.write(bytes(range(256)) * 4)
+        pump(a, b, 9600 * 12)
+        self.assertTrue(a._peer_busy)
+        self.assertGreaterEqual(a.stats["t401_expiries"], 4)
+        # Only the first expiry counts: until the peer answers the poll with RNR it looks like a loss. Every
+        # expiry after the RNR is busy, not loss (before the fix each one counted: 7 of 7).
+        self.assertEqual(a._loss_events, 1)
+        self.assertEqual(a._send_len(), a.tx_n401)
+
+
+
+class EarlyRejTests(unittest.TestCase):
+    """The optional REJ on a bad FCS (V.42 8.5.4) only for a damaged frame that can be a missing I frame.
+
+    review-11-27: one damaged RR asked for an I frame that was never lost. With a delayed path the
+    intact originals cleared the exception before the duplicate resends arrived, and each duplicate opened the
+    next: 15 REJ and 63 resends for one bad bit (V.90 fallback captured-gap test: 25 REJ, 118 resends)."""
+
+    def run_pair(self, target, delay=1200):
+        from collections import deque
+        a, b = [v42_lapm.V42Link(role, detect=False, bit_rate=9600, frame_size=32, window=12, t403=None)
+                for role in (True, False)]
+        ab, ba = [deque((v42_lapm.FLAG_BITS * (delay // 8 + 1))[:delay]) for _ in range(2)]
+
+        def tick():
+            ab.append(a.tx_bit()); ba.append(b.tx_bit())
+            a.rx_bit(ba.popleft()); b.rx_bit(ab.popleft())
+        for _ in range(30000):
+            tick()
+        self.assertEqual((a.state, b.state), ("lapm", "lapm"))
+        original, injected = b._send, []
+
+        def send(frame):
+            original(frame)
+            if injected or target == "clean":
+                return
+            if (frame[1] == v42_lapm.RR) if target == "rr" else (frame[1] & 1 == 0):
+                b._tx[-len(v42_lapm._stuffed(frame))] ^= 1          # one address bit; the FCS no longer matches
+                injected.append(frame[1])
+        b._send = send
+        payload = bytes(range(251)) * 8
+        a.write(payload)
+        for _ in range(1800):
+            tick()
+        b.write(payload[::-1])
+        for _ in range(90000):
+            tick()
+        self.assertEqual((a.read(), b.read()), (payload[::-1], payload))
+        self.assertEqual(bool(injected), target != "clean")
+        return a.stats["fcs_errors"], a.stats["rej_tx"], b.stats["i_resent"]
+
+    def test_a_damaged_supervisory_frame_draws_no_rej(self):
+        self.assertEqual(self.run_pair("clean"), (0, 0, 0))
+        self.assertEqual(self.run_pair("rr"), (1, 0, 0))          # was 15 REJ, 63 resends
+
+    def test_a_damaged_i_frame_is_rejected_once(self):
+        fcs, rej, resent = self.run_pair("i")
+        self.assertEqual((fcs, rej), (1, 1))
+        self.assertLess(resent, 16)
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,14 +22,16 @@ import cmath
 import math
 import os
 
-from v32_caller import GPC, RATE_BITS, RATE_WORD_BASE, V32CallerTx, A
-from v32_stream import BAUD, CARRIER, IMPLEMENTED_RATES, V32Modem
+from v32_caller import GPC, RATE_BITS, RATE_WORD_BASE, V32CallerTx, is_e_word, A
+from v32_stream import BAUD, CARRIER, IMPLEMENTED_RATES, TONE_FLOOR_1, V32Modem
 
 ANS_LEGACY_SECONDS = 3.3
 ANS_LEAD_SILENCE = 2.0                 # V.25: the answerer is silent for ~2 s before ANS
 V8_GIVE_UP_SECONDS = 7.0
 SILENCE_AFTER_ANS = 0.075
 ANSWER_TIMEOUT_SECONDS = 90.0
+# Past two measured round trips after our CA->AC reversal, the caller has missed it: this much on top before AC again.
+AC2_MARGIN_S = 0.5
 
 
 class V32Answerer(V32Modem):
@@ -90,6 +92,7 @@ class V32Answerer(V32Modem):
                     self._revert_in = None
                     self.tx.reverse_ac()                     # CA -> AC, 64 symbols after the reversal
                     self.state = "ac2"
+                    self._ac2_at = self._t
                     self._ev("reverted CA->AC; waiting for the caller to go quiet")
             out = self.tx.tx_samples(count)
         else:
@@ -144,10 +147,9 @@ class V32Answerer(V32Modem):
 
     def _answer_tones(self, x) -> None:
         a18 = sum(v * c for v, c in zip(x, self._c1800)) / len(x)
-        present = abs(a18) * 2 > 300
-        if self._retraining:
-            power = sum(v*v for v in x)/len(x)
-            present = present and power > 0 and 2*abs(a18)**2/power >= .85
+        # AA is recognised by being a pure 1800 Hz tone, not by arriving above a fixed level (V.32 bis 3.1)
+        power = sum(v * v for v in x) / len(x)
+        present = abs(a18) * 2 > TONE_FLOOR_1 and power > 0 and 2 * abs(a18) ** 2 / power >= .85
         ph = cmath.phase(a18)
         if self.state == "ac":
             self._aa_blocks = self._aa_blocks + 1 if present else 0
@@ -155,6 +157,11 @@ class V32Answerer(V32Modem):
                 self.tx.reverse_ac()
                 self.state = "ca"
                 self._ca_tx_at = None
+                # The caller's level, from its AA, is the reference until its training replaces it: "the caller
+                # has stopped" and "the caller is transmitting" are judged against it, not against a fixed level.
+                self._aa_amp = abs(a18) * 2
+                if self._ref_from_train:
+                    self._ref_power = max(self._rx_power, 1.0)
                 self._ph_hist, self._prev_age = [ph], 0
                 self._ev("caller's AA heard: AC->CA")
             return
@@ -174,9 +181,27 @@ class V32Answerer(V32Modem):
                 self._prev_age += 1
             return
         if self.state == "ac2":
-            self._gone_blocks = self._gone_blocks + 1 if abs(a18) * 2 < 100 else 0
+            aa_amp = getattr(self, "_aa_amp", None) or 2 * TONE_FLOOR_1
+            self._gone_blocks = self._gone_blocks + 1 if abs(a18) * 2 < 0.1 * aa_amp else 0   # down 20 dB
             if self._gone_blocks >= 2:                 # amplitude drop: the caller has stopped
                 self._begin_training1()
+            elif self._t - getattr(self, "_ac2_at", self._t) > (2 * self._mt / BAUD + AC2_MARGIN_S) * self.fs:
+                self._restart_with_ac()
+
+    def _restart_with_ac(self, why: str | None = None) -> None:
+        """V.32 Figure 5b: the caller did not go quiet after our CA->AC reversal (it missed it: a lost frame during a
+        retrain, line-simulator sweep 2026-11-26, and we waited out the 45 s retrain limit). Start again: our silence
+        ends its CC attempt (it goes back to AA), then AC as at the start."""
+        self._ac_restarts = getattr(self, "_ac_restarts", 0) + 1
+        if why is None:
+            why = f"caller still sending CC {(self._t - self._ac2_at) / self.fs:.1f} s after our CA->AC reversal"
+        self._ev(f"{why}: restarting with AC (V.32 Figure 5b), {self._ac_restarts}")
+        self.state = "gap"
+        # long enough that the caller counts our AC/CA as gone: longer than any gap the path has shown, as it judges
+        self._gap_left = int(max(SILENCE_AFTER_ANS * self.fs, self._ac_gone_samples(self.blk) + 2 * self.blk))
+        self._aa_blocks = self._gone_blocks = 0
+        self._ca_tx_at = self._revert_in = None
+        self._mt = 0.0
 
     def _begin_training1(self) -> None:
         self.tx.s_length = 256
@@ -236,7 +261,14 @@ class V32Answerer(V32Modem):
         if loc == "wait":
             return
         if loc is None or loc[0] < 0.5:
-            return self._fail("caller's TRN not found")
+            # A burst can take the caller's training (9 % loss in 200 ms bursts, seed 3, 2026-11-28: the caller's
+            # TRN after its own restart was lost and we cleared down). Start again with AC (V.32 Figure 5b), admitted
+            # through the call ladder like any retrain; an exhausted budget ends the call.
+            from call_ladder import ladder_of
+            if ladder_of(self).admit_retrain("caller's TRN not found", t=self._t / self.fs) is None:
+                return self._fail("caller's TRN not found")
+            self.tx.stop()
+            return self._restart_with_ac("caller's TRN not found")
         score, self._s0, self._ph, f_hz = loc
         self._k = self._s0
         self._trained = 0
@@ -268,7 +300,7 @@ class V32Answerer(V32Modem):
             self._phase = "e"
             self._ev(f"sending second training and R3 for {rate} bps")
             return
-        if self._phase == "e" and self._word_at_end() == self._e_expected and self._nbits % 2 == 0:
+        if self._phase == "e" and is_e_word(self._word_at_end(), self._rate) and self._nbits % 2 == 0:
             self.tx.request_e(self._rate)
             self.bit_rate = self._rate
             self.connected = True

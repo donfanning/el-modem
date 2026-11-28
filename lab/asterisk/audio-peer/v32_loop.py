@@ -11,7 +11,9 @@ from v32_stream import V32Modem
 
 def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller says hello\r\n",
         answerer_text=b"answerer says hello\r\n", fs=8000, v42=False, use_v8=True, verbose=False,
-        ans_trn=None):
+        ans_trn=None, drops_to_caller=()):
+    """``drops_to_caller``: (start seconds, milliseconds) stretches of what the caller hears replaced by silence, as a
+    lost packet arrives after concealment."""
     blk = fs // 50
     d = int(delay_ms * fs / 1000)
     caller = V32Modem(fs=fs, my_rates=(rate,) if rate else (14400, 12000, 9600, 7200, 4800), use_v8=use_v8, debug=verbose)
@@ -30,6 +32,10 @@ def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller s
         to_caller.extend(a_out)
         rx_a = [to_ans.popleft() for _ in range(blk)]
         rx_c = [to_caller.popleft() for _ in range(blk)]
+        for t_s, ms in drops_to_caller:
+            a0, a1 = int(t_s * fs), int(t_s * fs) + int(ms * fs / 1000)
+            for i in range(max(a0, b * blk), min(a1, (b + 1) * blk)):
+                rx_c[i - b * blk] = 0
         if g:                                           # each side hears a delayed copy of its own signal
             c_hist.extend(c_out)
             a_hist.extend(a_out)

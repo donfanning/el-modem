@@ -79,16 +79,17 @@ class V90DigitalAnswererPhase2Engine:
 
     @property
     def v42_calling_party(self) -> bool:
-        # On V.90-to-V.34 fallback, this digital answerer takes the V.34 call
-        # modem role complementary to the analogue modem's answer role
-        # (§9.2.2.1.9/V.90). V.42 §7.2.1.1 assigns its LAPM role from that
-        # modulation handshake, making this side the LAPM originator.
-        return True
+        # This side answered the call, so it is the LAPM answerer even when a V.90-to-V.34 fallback makes it the V.34
+        # call modem (§9.2.2.1.9/V.90): the calling DCE originates LAPM. A real V.90/V.92 server (Astound) behaves this
+        # way; the former carrier-role mapping only agreed with our own analogue caller (2026-11-21).
+        return False
 
     def start_v42(self, *args, **kwargs) -> None:
         fallback = self._v34_fallback_engine
         if fallback is None:
             raise RuntimeError("V.90 Phase 4 manages its own LAPM link")
+        if getattr(self, "call_measurements", None) is not None:
+            fallback.call_measurements = self.call_measurements
         fallback.start_v42(*args, **kwargs)
 
     @property
@@ -274,8 +275,9 @@ class V90DigitalAnswererPhase2Engine:
                 raise ValueError("V.92 test renegotiation requires an advertised V.92 PCM session")
             # "fpe": a fast parameter exchange (V.92 9.9) instead of a rate renegotiation; DRN and silent are unused.
             kind = os.environ.get("EL_MODEM_TEST_V92_RENEGOTIATE_KIND", "rate")
-            if kind not in ("rate", "fpe"):
-                raise ValueError("V.92 test renegotiation kind must be rate or fpe")
+            # "retrain": a digital-initiated retrain (V.92 9.7.1.1) instead, to qualify the caller's Tone B response.
+            if kind not in ("rate", "fpe", "retrain"):
+                raise ValueError("V.92 test renegotiation kind must be rate, fpe or retrain")
             self._test_v92_renegotiate_kind = kind
             self._test_v92_renegotiate_after_ms = delay_ms
             self._test_v92_renegotiate_drn_up = drn_up
@@ -614,6 +616,12 @@ class V90DigitalAnswererPhase2Engine:
                                 dict(self._phase2.info0a))
         self._snapshot_phase2()
         if self._phase3 is not None:
+            # Keep the V.42 link across the physical retrain (V.42 continues over it); the next Phase 3 resumes it.
+            # Restarting LAPM detection here left the link in "detect" while the analogue caller resumed its link,
+            # and the DCE dropped the call as lost (2026-11-21 pair, digital-initiated retrain in data).
+            link = getattr(self._phase3, "lapm", None)
+            if link is not None and getattr(link, "v42_mode", None) == "lapm":
+                self._retained_lapm = link
             self._retired_phase3.append(self._phase3)
             self._phase3 = None
         listener_preamble = (preamble is not None
@@ -994,6 +1002,11 @@ class V90DigitalAnswererPhase2Engine:
                     self._test_v92_data_started_at = self._tx_media
                 elif (self._tx_media - self._test_v92_data_started_at
                       >= self._test_v92_renegotiate_after_ms * 8):
+                    if self._test_v92_renegotiate_kind == "retrain":
+                        self._test_v92_renegotiate_fired = True
+                        self.events.append(("v92-test-digital-retrain-requested", None))
+                        if self.request_retrain("test: digital-initiated retrain in data"):
+                            return self._tx_g711_locked(count)
                     try:
                         if self._test_v92_renegotiate_kind == "fpe":
                             self._phase3.request_fast_parameter_exchange()
@@ -1245,6 +1258,10 @@ class V90DigitalAnswererPhase2Engine:
                 "phase3_factory must return a session with feed_pcm, read_g711, "
                 "boolean transmit_ready, and string state")
         self._phase3 = session
+        retained = getattr(self, "_retained_lapm", None)
+        if retained is not None and hasattr(session, "lapm"):
+            session.inherited_lapm = retained
+            self._retained_lapm = None
         self._phase3_started_at = self._tx_media
         self._replay_phase3_pcm_from_info1a()
         if self._queued_dte:
@@ -1496,6 +1513,11 @@ class V90DigitalAnswererPhase2Engine:
             phase4_mp_profile=self._phase4_mp_profile,
             round_trip_delay_samples=int(
                 getattr(self._phase2, "rtd_samples", 0) or 0))
+
+    def measured_round_trip(self):
+        """(seconds, source, resolution) from V.90 Phase 2 (RTDEd), or None: CallMeasurements' engine hook."""
+        rtd = int(getattr(getattr(self, "_phase2", None), "rtd_samples", 0) or 0)
+        return (rtd / 8000, "v90 phase 2 rtde", 0.0025) if rtd else None
 
     def feed_gap(self, samples: int, codec: str, context: dict) -> bytes:
         if codec != self.law:

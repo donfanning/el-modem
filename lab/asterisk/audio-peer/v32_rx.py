@@ -87,9 +87,17 @@ def resample(bb: list[complex], fs: float, rate: float = 2.0 * BAUD) -> list[com
 class Equalizer:
     """T/2 complex LMS equalizer producing one output per symbol."""
 
+    # The normalised step divides by the window's power. A window over a lost frame (played as silence) has almost
+    # none, so the step became enormous and the taps blew up at the edge of a 40 ms gap (line-simulator sweep,
+    # 2026-11-26). The normaliser is floored at this fraction of the running window power: ordinary windows are
+    # unaffected, and a near-silent one moves the taps by no more than an ordinary window would.
+    NORM_FLOOR = 0.1
+    NORM_AVG = 0.01                      # running-power average weight per adaptation (about 100 symbols)
+
     def __init__(self, taps: int = 32):
         self.n = taps
         self.w = [0j] * taps
+        self._norm_avg = None
 
     def output(self, u: list[complex], k: int, c: int):
         """Equalizer output for symbol k; window u[c+2k-n+1 .. c+2k] (newest first)."""
@@ -102,7 +110,8 @@ class Equalizer:
 
     def adapt(self, x, err: complex, mu: float, leak: float = 0.0) -> None:
         norm = sum(v.real * v.real + v.imag * v.imag for v in x) + 1e-9
-        g = mu * err / norm
+        avg = self._norm_avg = norm if self._norm_avg is None else self._norm_avg + self.NORM_AVG * (norm - self._norm_avg)
+        g = mu * err / max(norm, self.NORM_FLOOR * avg)
         keep = 1.0 - leak
         self.w = [keep * wi + g * xi.conjugate() for wi, xi in zip(self.w, x)]
 

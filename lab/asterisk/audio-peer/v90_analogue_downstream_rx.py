@@ -54,6 +54,10 @@ class V90AnalogueDownstreamPhase3Receiver:
     J'_d and returns exactly the requested number of following DIL octets.
     """
 
+    # Fraction of TRN1d signs (at least the 2040T minimum) that must match the
+    # complemented 8.4.5 reference before the complemented Jd state is tried.
+    COMPLEMENT_MATCH = 0.99
+
     SEARCH_SD = "search-sd"
     READ_SD_PRIME = "read-sd-prime"
     READ_TRN1D = "read-trn1d"
@@ -84,6 +88,22 @@ class V90AnalogueDownstreamPhase3Receiver:
         self._trn_count = 0
         self._previous_sign: int | None = None
         self._gpc_history = [0] * 23
+        # 8.4.5 TRN1d reference (GPC-scrambled ones from a zero state), to tell a
+        # standard TRN1d from a sign-complemented one (see _consume_training_symbol).
+        self._trn_ref_history = [0] * 23
+        self._trn_complemented = 0
+        self._trn_observed = 0
+        # RTP-erasure recovery (see conceal): symbols still needed to refill the
+        # scrambler span, and whether Jd may be searched self-synchronised.
+        self._trn_resync = 0
+        self._selfsync_search = False
+        self._diff_history = [0] * 23
+        self._jd_resync = 0
+        # Earliest J-prime-d after caller S, in samples: the answerer must hear S
+        # first. Set from the measured round trip by the engine; None keeps the
+        # conservative rule (no erasure once caller S is armed near J-prime-d).
+        self.jprime_min_delay: int | None = None
+        self.concealed_codewords = 0
         self._jd_candidates: list[dict] = []
         self._jd_history: list[int] | None = None
         self._jd_previous_sign: int | None = None
@@ -194,13 +214,43 @@ class V90AnalogueDownstreamPhase3Receiver:
                 # first Jd bits can resemble continued training, so declaring
                 # the boundary from one sign transition is unsafe. A valid
                 # sync+CRC frame selects the correct boundary retrospectively.
+                if self._trn_resync:
+                    # After an erasure the registers below hold pre-gap signs:
+                    # refill their 23-symbol span before seeding Jd candidates.
+                    self._trn_resync -= 1
+                    self._consume_training_symbol(sign)
+                    self._trn_count += 1
+                    if self._trn_count == self._trn_min:
+                        self._emit({"event": "trn1d_min_complete",
+                                    "at": sample + 1}, on_event)
+                    continue
                 if self._trn_count >= self._trn_min:
-                    self._jd_candidates.append({
-                        "start": sample,
-                        "previous_sign": self._previous_sign,
-                        "history": self._gpc_history.copy(),
-                        "bits": [],
-                    })
+                    variants = [("spec", self._gpc_history, self._previous_sign)]
+                    if self._selfsync_search:
+                        # The erasure may have hidden the TRN1d-to-Jd boundary.
+                        # Jd's descrambler is self-synchronising, so a start
+                        # seeded from the received sign differences decodes any
+                        # later Jd frame (the Patton's 2nd copy, review #990).
+                        variants.append(("self-sync-after-erasure",
+                                         self._diff_history, self._previous_sign))
+                    if (self._trn_observed
+                            and self._trn_complemented
+                            >= self.COMPLEMENT_MATCH * self._trn_observed):
+                        # TRN1d is the complement of 8.4.5's. Seed from the
+                        # predicted standard register and the predicted final
+                        # sign, not the received signs, so one corrupt training
+                        # sign cannot poison the Jd start state (review #992).
+                        variants.append(("complemented-trn1d",
+                                         self._trn_ref_history,
+                                         1 - self._trn_ref_history[0]))
+                    for variant, history, previous in variants:
+                        self._jd_candidates.append({
+                            "start": sample,
+                            "previous_sign": previous,
+                            "history": history.copy(),
+                            "scrambler_state": variant,
+                            "bits": [],
+                        })
                     self._advance_jd_candidates(sign, sample, on_event)
                 self._consume_training_symbol(sign)
                 self._trn_count += 1
@@ -228,6 +278,94 @@ class V90AnalogueDownstreamPhase3Receiver:
                         "at": start + len(codewords),
                         "codewords": bytes(phase4_bytes)}, on_event)
         return list(self._events)
+
+    def conceal(self, count: int, *, at: int, sequence_at: int | None = None,
+                on_event=None) -> list[dict] | None:
+        """Treat ``count`` missing codewords (an RTP gap) as an erasure; None where it can't.
+
+        Every Phase 3 downstream signal either repeats or is counted, so a lost
+        packet costs a copy or a few symbols, not the call (2026-11-21: one 20 ms
+        gap ended a Patton 3120 call). The cases:
+        - Sd search: the search just continues.
+        - Sd-prime: counted through, unless the gap hides its first codeword (the
+          transition that times the caller's response).
+        - TRN1d: the symbol count and the 8.4.5 reference advance; candidate Jd
+          starts wait one scrambler span (24 symbols) and then also include a
+          self-synchronised start in case the gap hid the TRN1d-to-Jd boundary.
+        - Jd: the frame phase advances and the descrambler refills; refused when
+          caller S is armed close enough that J-prime-d could lie in the gap.
+        - DIL: counted as received; unknown octets are reported as erased.
+        Refused (None) otherwise, keeping the fail-closed rule.
+        """
+        count = int(count)
+        if count < 0:
+            raise ValueError("erasure length must be nonnegative")
+        stream_start = int(at) if sequence_at is None else int(sequence_at)
+        if self._next_sample is not None and stream_start != self._next_sample:
+            raise ValueError("an erasure must start where the last chunk ended")
+        span = 24
+        state = self.state
+        if state == self.READ_SD_PRIME:
+            remaining = len(self._sd_prime) - self._sd_prime_index
+            if self._sd_prime_index == 0 or count >= remaining:
+                return None
+        elif state == self.JD_FOUND:
+            if self._caller_s_armed and (self._jd_symbols_to_finish or 0) < count + span:
+                earliest = (None if self.jprime_min_delay is None or self._caller_s_sent_at is None
+                            else self._caller_s_sent_at + int(self.jprime_min_delay))
+                if earliest is None or int(at) + count + span > earliest:
+                    return None
+        elif state == self.READ_DIL:
+            if self._expected_dil is None or count > self._expected_dil - self._dil_received:
+                return None
+        elif state not in (self.SEARCH_SD, self.READ_TRN1D):
+            return None
+        self._events = []
+        if state == self.SEARCH_SD:
+            self._mark_window.clear()
+        elif state == self.READ_SD_PRIME:
+            self._sd_prime_index += count
+        elif state == self.READ_TRN1D:
+            before = self._trn_count
+            for _ in range(count):                      # the reference is autonomous
+                ref = 1 ^ self._trn_ref_history[17] ^ self._trn_ref_history[22]
+                self._trn_ref_history = [ref, *self._trn_ref_history[:22]]
+            self._trn_count += count
+            self._previous_sign = None
+            self._jd_candidates.clear()
+            self._trn_resync = span
+            self._selfsync_search = True
+            if before < self._trn_min <= self._trn_count:
+                self._emit({"event": "trn1d_min_complete",
+                            "at": int(at) + self._trn_min - before}, on_event)
+        elif state == self.JD_FOUND:
+            self._post_jd_bits += count
+            if self._caller_s_armed:
+                self._jd_symbols_to_finish = max(0, self._jd_symbols_to_finish - count)
+            self._jd_previous_sign = None
+            # Refill the descrambler, then resume at the next Jd frame boundary
+            # (J-prime-d is accepted only there; the phase is known exactly).
+            refill = self._post_jd_bits + span
+            self._jd_resync = -(-refill // 72) * 72 - self._post_jd_bits
+            self._jprime_frame_bits = []
+            self._jprime_zero_count = 0
+        elif state == self.READ_DIL:
+            self._dil_received += count
+            if self._dil_received == self._expected_dil:
+                self.state = self.PHASE3_DONE
+            self._emit({"event": "dil_codewords", "at": int(at) + count,
+                        "codewords": bytes([0xFF]) * count, "erased": count,
+                        "received": self._dil_received,
+                        "complete": self.state == self.PHASE3_DONE}, on_event)
+        self.concealed_codewords += count
+        self._next_sample = stream_start + count
+        return list(self._events)
+
+    def skip_phase4_samples(self, count: int) -> None:
+        """Advance the contiguity guard over a gap the Phase 4 receiver concealed."""
+        if self.state != self.PHASE3_DONE or self._next_sample is None:
+            raise RuntimeError("only a gap after Phase 3 can be skipped")
+        self._next_sample += int(count)
 
     def _emit(self, event: dict, on_event=None) -> None:
         self._events.append(event)
@@ -273,6 +411,12 @@ class V90AnalogueDownstreamPhase3Receiver:
         bit = scrambled ^ self._jd_history[17] ^ self._jd_history[22]
         self._jd_history = [scrambled, *self._jd_history[:22]]
         self._post_jd_bits += 1
+        if self._jd_resync:
+            # Refilling the descrambler after an erasure: these bits are not Jd.
+            self._jd_resync -= 1
+            if self._caller_s_armed and self._jd_symbols_to_finish:
+                self._jd_symbols_to_finish -= 1
+            return
         if not self._caller_s_armed:
             return
         if self._jd_symbols_to_finish:
@@ -289,8 +433,33 @@ class V90AnalogueDownstreamPhase3Receiver:
                     self._record_codeword_error(
                         "invalid-jd-frame-after-caller-s", sample,
                         frame_bits="".join(map(str, self._jprime_frame_bits)))
-                    self._caller_s_armed = False
+                    trailing = len(self._jprime_frame_bits) - len(
+                        "".join(map(str, self._jprime_frame_bits)).rstrip("0"))
                     self._jprime_frame_bits = []
+                    if trailing >= 12:
+                        # PROVISIONAL (review #1007): on a Patton 3120 (2026-11-22) the last Jd frames were followed by
+                        # spliced silence (92 x 0xff) that hid J'-d; the "frame" that failed its CRC ended in >= 12
+                        # zeros. Treat those as J'-d ending at the 12th zero and count the rest as DIL (Phase 4 R-i
+                        # acquisition is phase-independent). Silence alone can fake this, so a later DIL-pattern check
+                        # should confirm it; a damaged-Jd-then-silence capture is the wanted negative fixture.
+                        past = trailing - 12
+                        self._emit({"event": "jd_prime", "at": sample + 1 - past, "resynced": True}, on_event)
+                        self._caller_s_armed = False
+                        self._jprime_zero_count = 0
+                        self._dil_received = 0
+                        self.state = (self.READ_DIL if self._expected_dil else self.PHASE3_DONE)
+                        if past and self.state == self.READ_DIL:
+                            take = min(past, self._expected_dil)
+                            self._dil_received = take
+                            if self._dil_received == self._expected_dil:
+                                self.state = self.PHASE3_DONE
+                            self._emit({"event": "dil_codewords", "at": sample + 1,
+                                        "codewords": bytes([0xFF]) * take, "resynced": take,
+                                        "received": self._dil_received,
+                                        "complete": self.state == self.PHASE3_DONE}, on_event)
+                        return
+                    # Not J'-d: keep listening (one damaged frame must not end Phase 3 - it used to disarm for good).
+                    self._jprime_zero_count = 0
                     return
                 self._jprime_frames_waited += 1
                 self._jprime_frame_bits = []
@@ -311,7 +480,22 @@ class V90AnalogueDownstreamPhase3Receiver:
                       else self.PHASE3_DONE)
 
     def _consume_training_symbol(self, sign: int) -> None:
-        """TRN1d transmits the scrambled sign without Jd differential coding."""
+        """TRN1d transmits the scrambled sign without Jd differential coding.
+
+        That is the 8.4.5 TRN1d, and Jd's scrambler continues from those signs.
+        A Patton 3120 sends every TRN1d sign complemented, then seeds Jd's
+        scrambler as if they had standard polarity (review #990, 2026-11-21:
+        exact over 32,736 symbols on three calls; its first Jd decodes only from
+        that state). The reference below detects such a TRN1d, so Jd candidates
+        can try the complemented state only when the training supports it.
+        """
+        ref = 1 ^ self._trn_ref_history[17] ^ self._trn_ref_history[22]
+        self._trn_ref_history = [ref, *self._trn_ref_history[:22]]
+        if sign != ref:
+            self._trn_complemented += 1
+        self._trn_observed += 1
+        if self._previous_sign is not None:
+            self._diff_history = [sign ^ self._previous_sign, *self._diff_history[:22]]
         self._previous_sign = sign
         self._gpc_history = [sign, *self._gpc_history[:22]]
 
@@ -340,6 +524,7 @@ class V90AnalogueDownstreamPhase3Receiver:
                     self.state = self.JD_FOUND
                     self._emit({"event": "jd", "at": sample + 1,
                                 "frame_start": candidate["start"],
+                                "scrambler_state": candidate.get("scrambler_state", "spec"),
                                 "descriptor": parsed}, on_event)
                     self._jd_candidates.clear()
                     return
@@ -354,6 +539,15 @@ class V90AnalogueDownstreamPhase3Receiver:
         self._trn_count = 0
         self._previous_sign = None
         self._gpc_history = [0] * 23
+        # 8.4.5 TRN1d reference (GPC-scrambled ones from a zero state), to tell a
+        # standard TRN1d from a sign-complemented one (see _consume_training_symbol).
+        self._trn_ref_history = [0] * 23
+        self._trn_complemented = 0
+        self._trn_observed = 0
+        self._trn_resync = 0
+        self._selfsync_search = False
+        self._diff_history = [0] * 23
+        self._jd_resync = 0
         self._jd_candidates.clear()
         self._jd_history = None
         self._jd_previous_sign = None

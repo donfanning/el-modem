@@ -21,6 +21,8 @@ NO_TRN = _FIXTURES / "acts_v32_no_second_trn.rx.raw"
 SECOND_TRN = _FIXTURES / "acts_v32_second_trn.rx.raw"
 AC_RESTART = _FIXTURES / "patton1771_v32_ac_restart.rx.raw"   # a Patton dial-in line, 2026-11-21 (6-21.5 s)
 SHORT_AC = _FIXTURES / "patton1771_v32_short_ac_window.rx.raw"  # a Patton dial-in line, 2026-11-21 (3.0-14.6 s)
+# A Patton dial-in line over a 1.35 s round trip, 2026-11-22 (6-29 s, aligned to our transmit clock)
+LEG2_RESTART = _FIXTURES / "patton1774_v32_restart_after_our_training.rx.raw"
 
 
 class ActsCaptureTests(unittest.TestCase):
@@ -125,6 +127,21 @@ class PattonCaptureTests(unittest.TestCase):
         self.assertIn("answerer restarted with AC", events)
         self.assertEqual(m.state, "aa", events)
         self.assertNotIn("FAILED", events)
+
+    def test_answerer_restarting_after_our_training_gets_aa_again(self):
+        # The answerer trained, we trained in turn, and then it came back with 4.7 s of AC instead of S/TRN/R3.
+        # That AC used to read as its S: a search for a second TRN and a rate word that never came, then FAILED.
+        m, _ = replay(LEG2_RESTART, secs=21, rate=14400, caller=True, debug=False)
+        events = " | ".join(e for _, e in m.events)
+        self.assertIn("tx: starting our training", events)
+        self.assertIn("answerer restarted with AC", events)
+        self.assertNotIn("FAILED", events)
+        self.assertEqual(m.state, "aa", events)
+        self.assertFalse(m._tx_started, "the start-up begins again on fresh line DSP")
+        self.assertEqual(m._answerer_restarts, 1)
+        restart = next(t for t, e in m.events if "answerer restarted" in e)
+        resumed = next(t for t, e in m.events if "second transmission started" in e)
+        self.assertLess(restart - resumed, 1.5, events)     # well inside its 4.7 s of AC
 
 if __name__ == "__main__":
     unittest.main()

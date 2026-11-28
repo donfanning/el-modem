@@ -117,6 +117,29 @@ class SixteenPointRoundTripTests(unittest.TestCase):
         q, n_true = slice16(trn[-1])
         self.assertEqual(tx.trn_last_rotation(trn, 16), n_true)
 
+    def test_a_damaged_first_mp_frame_does_not_hide_the_repeats(self):
+        # Our own echo (a far-end hybrid, a long round trip) can land on the first MP frame after the TRN while the
+        # repeats behind it are clean: the boundary must still be accepted and a valid MP recovered.
+        for role in ("call", "answer"):
+            trn, sc = tx.trn_symbols(700, role, constellation=16)
+            last_i = tx.trn_last_rotation(trn, 16)
+            frame = v34_mp.build_mp(1, max_c2a=14, max_a2c=14, mask=(1 << 14) - 1, precoder=[0] * 6)
+            mp, z = tx.bit_symbols(frame * 3, role, sc, z0=last_i, constellation=16)
+            syms = np.concatenate([trn, mp])
+            rot, qv = [], []
+            for s in syms:
+                q, n = slice16(s)
+                qv.append(q)
+                rot.append(n)
+            rot, qv = np.asarray(rot, dtype=np.int64), np.asarray(qv, dtype=np.int64)
+            qv[700 + 8:700 + 14] ^= 1                            # a burst inside the first frame
+            found = decode_after_trn(rot, 700 - 5, role, c16=True, qidx=qv.tolist())
+            self.assertIsNotNone(found, role)
+            bits = found[1]
+            frames = [v34_mp.parse_mp(bits[p:p + 192]) for p in range(len(bits) - 88)
+                      if bits[p:p + 18] == [1] * 17 + [0]]
+            self.assertTrue(any(f is not None and f["type"] == 1 for f in frames), role)
+
     def test_decode_mp_and_e_round_trip(self):
         for role in ("call", "answer"):
             for mp_type in (0, 1):

@@ -133,6 +133,42 @@ class V90AnalogueCallerPhase3Tests(unittest.TestCase):
                 baud=2400 * 10 / 7, ja_bits=make_descriptor(0)[0],
                 descriptor=make_descriptor(0)[1], sd_timeout_ms=10001)
 
+    def test_receive_deadlines_wait_one_measured_round_trip_longer(self):
+        # A Patton 3120 over a relayed SIP route (0.65 s round trip) could not
+        # return Sd inside 1500 ms of our Ja: it must first receive Ja, may wait
+        # 500 ms (9.3.1.3), and Sd then crosses back (2026-11-21).
+        bits, descriptor = make_descriptor(1)
+        rt = 5200
+        plain = V90AnalogueCallerPhase3(baud=2400 * 10 / 7, ja_bits=bits, descriptor=descriptor)
+        slow = V90AnalogueCallerPhase3(baud=2400 * 10 / 7, ja_bits=bits, descriptor=descriptor,
+                                       round_trip_samples=rt)
+        plain.start(100)
+        slow.start(100)
+        self.assertEqual(slow._deadline, plain._deadline + rt)
+        self.assertEqual(slow.tick(plain._deadline), [])
+        self.assertEqual([a.signal for a in slow.tick(slow._deadline)], ["handoff-retrain"])
+        # The later waits move by the same round trip; transmissions do not.
+        for c in (plain, slow):
+            c.state, c._deadline = c.WAIT_SD, None
+        sd = plain._ja_start + 9000
+        plain.feed("sd_transition", sd)
+        out = slow.feed("sd_transition", sd)
+        self.assertEqual(slow._deadline, plain._deadline + rt)
+        self.assertEqual(out[0].at, sd)
+        jd = sd + 20000
+        for c in (plain, slow):
+            c.feed("trn1d_2040_complete", jd - 100)
+        a1, a2 = plain.feed("jd", jd), slow.feed("jd", jd)
+        self.assertEqual([(a.signal, a.at) for a in a1], [(a.signal, a.at) for a in a2])
+        self.assertEqual(slow._deadline, plain._deadline + rt)
+        for c in (plain, slow):
+            c.feed("jd_prime", c._cursor)
+        self.assertEqual(slow.state, slow.RX_DIL)
+        self.assertEqual(slow._deadline, plain._deadline + rt)
+        with self.assertRaisesRegex(ValueError, "round trip"):
+            V90AnalogueCallerPhase3(baud=2400, ja_bits=bits, descriptor=descriptor,
+                                    round_trip_samples=-1)
+
     def test_rejects_unqualified_and_out_of_order_inputs(self):
         bits, descriptor = make_descriptor(0)
         bad = dict(descriptor, valid=False)

@@ -3,7 +3,7 @@ import copy
 import unittest
 from unittest.mock import patch
 import numpy as np
-from v34_rx import InputPowerGuard,Phase3Rx,SymbolEq
+from v34_rx import InputPowerGuard,Phase3Receiver,Phase3Rx,Phase4Receiver,SymbolEq
 
 
 class InputPowerGuardTests(unittest.TestCase):
@@ -100,6 +100,103 @@ class InputPowerGuardTests(unittest.TestCase):
         with patch.dict('os.environ',{'V34_INPUT_POWER_GUARD':'0'}):
             default=SymbolEq(eq.R,0)
         self.assertIsNone(default._input_guard)
+
+    def test_phase3_and_phase4_receivers_hold_on_silence_by_default(self):
+        # A lost frame is played as silence; the normalised decision-directed update then blew up the phase-3 taps
+        # and J never decoded (2 % packet loss, line-simulator sweep 2026-11-26). The training receivers hold on it
+        # whatever V34_INPUT_POWER_GUARD says, as the V.90 upstream receiver does.
+        R=Phase3Rx(3200,1800,'answer');R._span=12;R.lag=0;R.delay=0
+        R.taps=np.zeros(24,complex);R.taps[12]=1;R._z=np.ones(2000,complex)
+        with patch.dict('os.environ',{'V34_INPUT_POWER_GUARD':'0'}):
+            p3=Phase3Receiver(R,0)
+            p4=Phase4Receiver(R,0)
+        for rcv in (p3,p4):
+            self.assertIsNotNone(rcv.eq._input_guard)
+            self.assertEqual(rcv.eq._input_guard.mode,'silence')
+            self.assertFalse(rcv.eq._input_guard.armed)
+        p3.eq.window=lambda k:np.ones(24,complex)
+        p3.eq.available=lambda:InputPowerGuard.MIN_REFERENCE_SAMPLES+40
+        p3.feed()
+        guard=p3.eq._input_guard
+        self.assertTrue(guard.armed)
+        self.assertTrue(guard.report()['reference_available'])
+        before=p3.eq.h.copy()
+        p3.eq.window=lambda k:np.zeros(24,complex)
+        p3.eq.available=lambda:InputPowerGuard.MIN_REFERENCE_SAMPLES+140
+        p3.feed()
+        self.assertTrue(guard.holding)
+        np.testing.assert_array_equal(p3.eq.h,before)
+
+    def test_phase3_guard_arms_with_a_reference_whatever_the_starting_symbol(self):
+        # The equalizer starts at k_trn, not 0. Arming on a symbol count with a sparse power sample armed the guard
+        # one sample short of its reference, so it could never hold (seed 6, 2 % loss toward the caller).
+        for k_trn in (0,7,432):
+            R=Phase3Rx(3200,1800,'answer');R._span=12;R.lag=0;R.delay=0
+            R.taps=np.zeros(24,complex);R.taps[12]=1;R._z=np.ones(2000,complex)
+            p3=Phase3Receiver(R,k_trn)
+            p3.eq.window=lambda k:np.ones(24,complex)
+            start=p3.eq.k
+            p3.eq.available=lambda:start+InputPowerGuard.MIN_REFERENCE_SAMPLES+1
+            p3.feed()
+            guard=p3.eq._input_guard
+            self.assertTrue(guard.armed,k_trn)
+            self.assertTrue(guard.report()['reference_available'],k_trn)
+            before=p3.eq.h.copy()
+            p3.eq.window=lambda k:np.zeros(24,complex)
+            more=p3.eq.k+100
+            p3.eq.available=lambda:more
+            p3.feed()
+            self.assertTrue(guard.holding,k_trn)
+            np.testing.assert_array_equal(p3.eq.h,before)
+
+    def test_an_erasure_is_evidence_of_neither_sign(self):
+        # review-11-27: counted as agreement, an erasure after the true TRN end made a later run
+        # (true end 1000, hold [1050,1150) -> 1150). Excluded, the end is the last observed agreement.
+        from v34_rx import TRN_ERASED, TrnEndTracker, trn_end_from_mismatch
+        for hold_start, length, expect in [(960, 80, 960), (1050, 100, 1000), (200, 60, 1000)]:
+            mismatch = [TRN_ERASED if hold_start <= k < hold_start + length else int(k >= 1000)
+                        for k in range(1400)]
+            tracker = TrnEndTracker()
+            for m in mismatch:
+                tracker.append(m)
+            ends = {trn_end_from_mismatch(mismatch), trn_end_from_mismatch(mismatch, last=True)}
+            if hold_start > 1000 or hold_start + length <= 1000:
+                self.assertEqual(ends, {expect}, (hold_start, length))
+            else:
+                self.assertTrue(all(hold_start <= e <= 1000 for e in ends), ends)   # inside the hold: bracketed
+            self.assertTrue(tracker.longest_end in (expect, 1000) or hold_start <= tracker.longest_end <= 1000)
+
+
+    def edge_guard(self, training):
+        guard=InputPowerGuard('silence'); guard.use_edge_band(14)
+        for e in training: guard.observe_training(e)
+        guard.arm(); return guard
+
+    def test_a_dropout_during_reference_collection_does_not_set_the_band(self):
+        clean=[1.0,0.97,1.03,0.96,1.05]*7
+        guard=self.edge_guard(clean[:10]+[1e-6]*8+clean[10:])     # a lost frame among the reference samples
+        self.assertAlmostEqual(guard.edge_floor,0.96/np.median(clean),places=2)
+        self.assertGreater(guard.ENTER_RATIO,0.4)                  # still catches an edge window at 0.43
+        self.assertTrue(guard.hold(0.3*guard.reference))
+
+    def test_a_lasting_level_drop_re_references_instead_of_holding_for_good(self):
+        guard=self.edge_guard([1.0,0.97,1.03,0.96,1.05]*7)
+        self.assertTrue(guard.hold(0.25))                          # the line steps down 6 dB and stays there
+        for _ in range(2*guard.RETURN_SYMBOLS):
+            held=guard.hold(0.25)
+        self.assertFalse(held)
+        self.assertEqual(guard.rereferences,1)
+        self.assertAlmostEqual(guard.reference,0.25)
+        self.assertFalse(guard.hold(0.26))                         # tracking at the new level
+        self.assertTrue(guard.hold(1e-7))                          # and a real loss still holds
+
+    def test_a_lost_frame_does_not_re_reference(self):
+        guard=self.edge_guard([1.0,0.97,1.03,0.96,1.05]*7)
+        ref=guard.reference
+        for e in [0.87,0.43,0.0045]+[1e-7]*60+[0.3,0.8]:           # edge in, silence, edge out
+            guard.hold(e)
+        self.assertEqual(guard.rereferences,0)
+        self.assertEqual(guard.reference,ref)
 
 
 if __name__=='__main__':unittest.main()

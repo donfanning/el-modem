@@ -2,7 +2,11 @@
   "prefer_v90": true,
   "info0a_fields": {
     "rate3429": 1,
-    "disallow3429": 1
+    "disallow3429": 1,
+    "lo3000": 1,
+    "hi3000": 1,
+    "lo3200": 1,
+    "hi3200": 1
   },
   "info1a_fields": {
     "md_len": 0,
@@ -12,7 +16,7 @@
     "freq_offset": 0
   },
   "nominal_peak": 1200,
-  "probe_rms": 300,
+  "probe_rms": "nominal",
   "v92_pcm_upstream": true,
   "v92_info1a_fields": {
     "sections": 3,
@@ -23,10 +27,11 @@
   },
   "v92_fast_parameter_exchange": false,
   "v92_rate_renegotiation": true,
-  "v92_trn2u_noise": 0.015,
+  "v92_trn2u_noise": 0.0,
   "v92_pad_aware_upstream": true,
   "v92_downstream_drn": 22,
   "phase2_rtp_gap_policy": "fill_silence",
-  "phase2_rtp_gap_max_samples": 800,
-  "v92_training_rtp_gap_max_samples": 1280
+  "phase2_rtp_gap_max_samples": 1280,
+  "v92_training_rtp_gap_max_samples": 1280,
+  "v92_downstream_mark_fill": true
 }

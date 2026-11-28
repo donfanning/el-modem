@@ -137,6 +137,117 @@ class ExchangeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             e.transmitted(b1)
 
+    def test_the_new_profile_is_warmed_before_b1_and_b1_is_unchanged(self):
+        # live Astound 2026-11-25: B1's DataTx built cold with a new Type 1 precoder took ~100 ms on the transmit thread
+        # and left a 155-160 ms hole across our MP'/E/B1; the profile is now warmed when the peer's MP fixes it
+        import threading, time
+        precoder = [911, 37, -187, -143, 141, 33]                        # a profile no other test has cached
+        e = self.make('call')
+        for kind in ('s', 'sbar', 'trn', 'mp'):
+            e.transmitted(e.next_unit())
+        for r in rotations(wire('answer', 64, precoder=precoder)):
+            e.feed_rotation(r)
+        for t in [t for t in threading.enumerate() if t.name == 'v34-rate-warm']:
+            t.join(timeout=30)
+        e.transmitted(e.next_unit())                                     # MP'
+        e.transmitted(e.next_unit())                                     # E
+        b1 = e.next_unit()
+        self.assertEqual(b1.kind, 'b1')
+        self.assertLess(e.b1_build_ms, 20.0)
+        p = e.negotiated.tx
+        reference = v34_data.DataTx(p.rate, p.baud, expanded=p.shaping,
+            precoder=v34_data.precoder_from_mp(p.precoder), nonlinear=p.nonlinear, trellis=p.trellis)
+        sc = tx.Scrambler('call')
+        expected = np.asarray(reference.data_frame([sc.step(1) for _ in range(reference.bits_per_data_frame)]))
+        np.testing.assert_array_equal(b1.symbols, expected * np.sqrt(2 / reference.avg_power))
+
+    def _b1_with_unready_exact(self, precoder, zero_warmed):
+        import v34_rate_change
+        e = self.make('call')
+        for kind in ('s', 'sbar', 'trn', 'mp'):
+            e.transmitted(e.next_unit())
+        for r in rotations(wire('answer', 64, precoder=precoder)):
+            e.feed_rotation(r)
+        v34_rate_change._EXACT_POWER.pop(e._profile_key(), None)     # as if the warm-up had not finished
+        p = e.negotiated.tx
+        zkey = (p.rate, p.baud, bool(p.shaping), bool(p.nonlinear), p.trellis)
+        if zero_warmed:
+            v34_rate_change._remember(v34_rate_change._ZERO_POWER, zkey, v34_rate_change.zero_precoder_power(
+                p.rate, p.baud, p.shaping, p.nonlinear, p.trellis))
+        else:
+            v34_rate_change._ZERO_POWER.pop(zkey, None)
+        e.transmitted(e.next_unit())                                     # MP'
+        e.transmitted(e.next_unit())                                     # E
+        self.assertEqual(e.next_unit().kind, 'b1')
+        self.assertEqual(e.b1_power_source, 'precoder-free' if zero_warmed else 'quick')
+        self.assertLess(e.b1_build_ms, 30.0)
+        exact = v34_data.DataTx(p.rate, p.baud, expanded=p.shaping,
+            precoder=v34_data.precoder_from_mp(p.precoder), nonlinear=p.nonlinear, trellis=p.trellis)
+        return e.data_tx.avg_power / exact.avg_power
+
+    def test_b1_uses_the_per_call_precoder_free_scale_when_the_exact_one_is_not_ready(self):
+        # the peer's MP precedes our B1 by a few MP frames, too soon for the exact estimate of its new precoder; the
+        # precoder-free scale warmed at data-mode entry is within 0.1-0.3 % of it on live Astound precoders
+        self.assertAlmostEqual(self._b1_with_unready_exact([2741, -93, -411, 77, 59, -23], True), 1.0, delta=0.005)
+
+    def test_b1_quick_scale_before_the_per_call_warm_up_is_within_a_fraction_of_a_db(self):
+        self.assertAlmostEqual(self._b1_with_unready_exact([1913, 61, -233, 45, 17, -9], False), 1.0, delta=0.03)
+
+    def test_responder_trn_lasts_until_the_peer_mp_decodes(self):
+        # Astound acknowledged none of our MPs after a fixed 0.3 s responder TRN; the responder now trains the peer at
+        # least as long as the peer trained itself
+        e = self.make('answer')
+        kinds = []
+        for _ in range(3):
+            unit = e.next_unit(); kinds.append(unit.kind); e.transmitted(unit)
+        self.assertEqual(kinds, ['s', 'sbar', 'trn'])
+        for _ in range(4):
+            unit = e.next_unit(); self.assertEqual(unit.kind, 'trn'); e.transmitted(unit)
+        for r in rotations(wire('call', 64)):
+            e.feed_rotation(r)
+        unit = e.next_unit()
+        if unit.kind == 'trn':                                           # one chunk may already be reserved
+            e.transmitted(unit); unit = e.next_unit()
+        self.assertEqual(unit.kind, 'mp')
+        self.assertGreater(e.trn_queued, 1024)
+
+    def test_responder_trn_stops_at_the_section_limit(self):
+        e = self.make('answer')
+        units = []
+        while True:
+            unit = e.next_unit(); e.transmitted(unit); units.append(unit)
+            if unit.kind != 'trn' and unit.kind not in ('s', 'sbar'):
+                break
+        self.assertEqual(units[-1].kind, 'mp')
+        trn = sum(len(u.symbols) for u in units if u.kind == 'trn')
+        self.assertLessEqual(trn, int(2.0 * tx.SYMBOL_RATES[5]))
+        self.assertGreater(trn, int(1.9 * tx.SYMBOL_RATES[5]))
+
+    def test_the_initiator_trn_is_unchanged(self):
+        e = self.make('call')
+        kinds = [e.next_unit().kind for _ in range(4)]
+        self.assertEqual(kinds, ['s', 'sbar', 'trn', 'mp'])
+
+    def test_an_evicted_estimator_cache_does_not_reach_the_transmit_thread(self):
+        # a warm flag outliving the 128-entry LRU would recompute at B1; the stored pair is used instead
+        import threading
+        import v34_rate_change
+        precoder = [1555, 72, -301, 19, 44, -7]
+        e = self.make('call')
+        for kind in ('s', 'sbar', 'trn', 'mp'):
+            e.transmitted(e.next_unit())
+        for r in rotations(wire('answer', 64, precoder=precoder)):
+            e.feed_rotation(r)
+        for t in [t for t in threading.enumerate() if t.name == 'v34-rate-warm']:
+            t.join(timeout=30)
+        self.assertIn(e._profile_key(), v34_rate_change._EXACT_POWER)
+        v34_data.DataTx._estimate_power_cached.cache_clear()              # evicted
+        e.transmitted(e.next_unit())                                     # MP'
+        e.transmitted(e.next_unit())                                     # E
+        self.assertEqual(e.next_unit().kind, 'b1')
+        self.assertEqual(e.b1_power_source, 'exact')
+        self.assertLess(e.b1_build_ms, 30.0)
+
     def test_lookahead_preserves_physical_barrier_and_order(self):
         e = self.make('call')
         queued = [e.next_unit() for _ in range(4)]

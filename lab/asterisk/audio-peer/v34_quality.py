@@ -12,6 +12,56 @@ from collections import deque
 import math
 
 
+def _wrapped_variance(sigma):
+    """Per-dimension variance of N(0, sigma^2) folded into one decision cell [-1, 1): the error a nearest-point
+    decision on a spacing-2 grid reports when the noise is Gaussian."""
+    if sigma <= 0:
+        return 0.0
+    n, acc = 200, 0.0
+    for i in range(n):
+        x = -1 + 2 * (i + .5) / n
+        acc += x * x * sum(math.exp(-(x + 2 * k) ** 2 / (2 * sigma * sigma)) for k in range(-4, 5))
+    return acc * 2 / n / (sigma * math.sqrt(2 * math.pi))
+
+
+def _fold_table():
+    rows, sigma = [], 0.01
+    while True:
+        frac = 3 * _wrapped_variance(sigma)                     # reported error / ceiling
+        rows.append((frac, 3 * sigma * sigma))                  # true noise / ceiling
+        hi = 3 * _wrapped_variance(sigma * 1.01)
+        # Stop where the reported error stops following the noise: a log-slope of 1/2 turns a 10 % error in
+        # what is measured into ~20 % (0.8 dB) in the estimate, under half a V.34 rate step. That is at about
+        # 0.77 of the ceiling (sigma ~ 0.58 per dimension); beyond it the reading is only a floor.
+        if (math.log(hi) - math.log(frac)) / (2 * math.log(1.01)) < 0.5:
+            return rows
+        sigma *= 1.01
+
+
+_FOLD = _fold_table()
+MEASURABLE_FRACTION = _FOLD[-1][0]
+
+
+def unfolded_nmse(nmse, ceiling):
+    """The line's NMSE from a decision NMSE and its ceiling, undoing the fold of noise into the decision cell
+    (a reading of 0.65 of the ceiling is 0.75 of it in truth). None beyond MEASURABLE_FRACTION: the line is
+    worse than this constellation's decisions can say."""
+    if nmse is None:
+        return None
+    if ceiling is None or ceiling <= 0:
+        return nmse
+    frac = nmse / ceiling
+    if frac > MEASURABLE_FRACTION:
+        return None
+    lo = (0.0, 0.0)
+    for row in _FOLD:
+        if row[0] >= frac:
+            (f0, t0), (f1, t1) = lo, row
+            return ceiling * (t0 + (t1 - t0) * (frac - f0) / max(f1 - f0, 1e-12))
+        lo = row
+    return None
+
+
 class DataQuality:
     def __init__(self, detector, profile, baud, min_symbols=512, history=32, held_symbols=0):
         if min_symbols < 2 or history < 1:
@@ -29,8 +79,25 @@ class DataQuality:
         self.invalid_batches = 0
         self.total_cost = 0.0
         self._held_symbols = held_symbols
+        self._decision = None              # equalizer decision-error totals at the last window edge
 
-    def sample(self, *, suspended=False, held_symbols=None):
+    def _decision_delta(self, decision):
+        """(decision NMSE, its ceiling) since the last window edge, in B1's held-out domain; move the edge.
+
+        Decisions sit on a grid of spacing 2, so a nearest-point error can never exceed the cell's: 2/3 grid
+        units squared per symbol when the noise fills the cell. The ceiling is that over the measured mean
+        decision energy. Near it the NMSE no longer measures the line, it only says the line is at least that
+        bad (live-simulated 24 dB and 28 dB at 33600 both read ~0.001; their B1s were 0.004 and 0.002)."""
+        if decision is None:
+            return None
+        now, last = tuple(decision), self._decision
+        self._decision = now
+        if last is None or now[2] <= last[2] or now[1] <= last[1]:
+            return None
+        energy = (now[1] - last[1]) / (now[2] - last[2])
+        return (now[0] - last[0]) / (now[1] - last[1]), (2.0 / 3.0) / energy
+
+    def sample(self, *, suspended=False, held_symbols=None, decision=None):
         """Observe accumulated data cost. Holds discard the whole pending batch.
 
         A new detector requires a new collector, as production initialization
@@ -46,16 +113,23 @@ class DataQuality:
         if symbols < 0 or not math.isfinite(loss) or loss < -1e-8:
             self.invalid_batches += 1
             self._interval, self._cost = interval, cost
+            self._decision_delta(decision)
             return None
         if suspended:
             self.discarded_symbols += symbols
             self._interval, self._cost = interval, cost
+            self._decision_delta(decision)
             return None
         if symbols < self.min_symbols:
+            if self._decision is None and decision is not None:
+                self._decision = tuple(decision)
             return None
         loss = max(0.0, loss)
         row = dict(end_interval=interval, symbols=symbols,
                    path_cost_per_symbol=loss / symbols)
+        measured = self._decision_delta(decision)
+        if measured is not None:
+            row['decision_nmse'], row['decision_ceiling'] = measured
         self.windows.append(row)
         self.window_count += 1
         self.symbols += symbols
@@ -81,4 +155,4 @@ def observe(engine, state, eq):
         guard = getattr(eq, '_input_guard', None)
         from v34_transport import held_symbols
         monitor.sample(suspended=bool(getattr(guard, 'holding', False)),
-                       held_symbols=held_symbols(eq))
+                       held_symbols=held_symbols(eq), decision=getattr(eq, 'decision_stats', None))

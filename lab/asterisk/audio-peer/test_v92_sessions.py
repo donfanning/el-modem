@@ -129,6 +129,98 @@ class DownstreamMarkFillTests(unittest.TestCase):
         self.assertEqual(fill.push([1] * 53 + [0], 42), [1] * 53 + [0])
         self.assertEqual(fill.removed, 1)
 
+    def test_a_frame_width_change_never_reinterprets_a_pending_run(self):
+        # Review #994: 35 ones at fb 42, then a zero at fb 30, lost 30 bits.
+        fill = asn.DownstreamMarkFill()
+        out = fill.push([0] + [1] * 35, 42) + fill.push([0], 30)
+        self.assertEqual(out, [0] + [1] * 35 + [0])
+        self.assertEqual(fill.removed, 0)
+
+    def test_flush_returns_pending_ones_as_received_and_resets(self):
+        fill = asn.DownstreamMarkFill()
+        self.assertEqual(fill.push([0] + [1] * 20, 42), [0])
+        self.assertEqual(fill.flush(), [1] * 20)
+        self.assertEqual(fill.push([1] * 42 + [0], 42), [0])          # a fresh epoch still removes a fill run
+        self.assertEqual(fill.removed, 1)
+
+    def test_epochs_record_removals_per_frame_width_for_the_metrics(self):
+        fill = asn.DownstreamMarkFill()
+        fill.push([0] + [1] * 42 + [0], 42)
+        fill.push([0] + [1] * 30 + [0] + [1] * 30 + [0], 30)          # a renegotiation to fb 30
+        self.assertEqual([(e["fb"], e["removed"]) for e in fill.epochs], [(42, 1), (30, 2)])
+        self.assertEqual(sum(e["bits"] for e in fill.epochs), 44 + 63)
+
+    def test_link_report_carries_rates_and_filter_activity(self):
+        session = asn.V92AnalogueSession(law="pcmu", downstream_mark_fill=True, drn_down=22)
+        report = session.link_report()
+        self.assertEqual((report["downstream_drn"], report["downstream_bps"]), (22, 56000))
+        self.assertEqual(report["mark_fill"], {"removed": 0, "epochs": []})
+        self.assertIsNone(asn.V92AnalogueSession(law="pcmu", drn_down=2).link_report()["mark_fill"])
+        self.assertEqual(asn.V92AnalogueSession(law="pcmu", drn_down=2).link_report()["downstream_bps"], 29333)
+
+    def _hdlc_stream(self, seconds, fb=42, fill_per_s=0.0, frame=None):
+        """Flags and stuffed LAPM-like frames at the 56k line rate, with optional Astound-style fill runs."""
+        import v42_lapm
+        frame = frame or (bytes((0x01, 0x00, 0x00)) + b"\r" + bytes(range(48, 120)))
+        body = v42_lapm._stuffed(frame)
+        clean, filled, inserted = [], [], 0
+        total = int(seconds * fb * 8000 / 6)
+        gap = None if not fill_per_s else int(fb * 8000 / 6 / fill_per_s)
+        since = 0
+        unit = self.FLAG * 2 + body
+        while len(clean) < total:
+            for k, bit in enumerate(unit):
+                clean.append(bit); filled.append(bit); since += 1
+                following = unit[(k + 1) % len(unit)]
+                # Astound's runs are ~99.5% exactly fb (review #994): they land between zero bits.
+                if gap and since >= gap and len(filled) % 8 == 0 and bit == 0 and following == 0:
+                    filled.extend([1] * fb); since = 0; inserted += 1
+        return clean, filled, inserted
+
+    def test_auto_passes_a_clean_stream_untouched(self):
+        clean, _, _ = self._hdlc_stream(1.0)
+        fill = asn.DownstreamMarkFill("auto")
+        out = []
+        for i in range(0, len(clean), 333):
+            out += fill.push(clean[i:i + 333], 42)
+        out += fill.flush()
+        self.assertEqual(out, clean)
+        self.assertFalse(fill.epochs[0]["armed"])
+        self.assertEqual(fill.removed, 0)
+
+    def test_auto_arms_on_the_fill_signature_and_repairs_the_held_start_too(self):
+        clean, filled, inserted = self._hdlc_stream(1.0, fill_per_s=127.0)
+        self.assertGreater(inserted, 100)
+        fill = asn.DownstreamMarkFill("auto")
+        out = []
+        for i in range(0, len(filled), 160):
+            out += fill.push(filled[i:i + 160], 42)
+        out += fill.flush()
+        self.assertTrue(fill.epochs[0]["armed"])
+        self.assertEqual(out, clean)                                      # every insertion removed, none early lost
+        self.assertEqual(fill.removed, inserted)
+
+    def test_auto_leaves_a_single_exact_length_abort_alone(self):
+        clean, _, _ = self._hdlc_stream(1.0)
+        cut = (len(clean) // 2) // 8 * 8
+        stream = clean[:cut] + [1] * 42 + clean[cut:]                    # one genuine abort of exactly fb ones
+        fill = asn.DownstreamMarkFill("auto")
+        out = fill.push(stream, 42) + fill.flush()
+        self.assertEqual(out, stream)
+        self.assertEqual(fill.removed, 0)
+
+    def test_auto_flush_while_deciding_returns_the_raw_hold(self):
+        fill = asn.DownstreamMarkFill("auto")
+        bits = [0, 1, 1, 0] * 10
+        self.assertEqual(fill.push(bits, 42), [])                         # still deciding: held
+        self.assertEqual(fill.flush(), bits)
+
+    def test_profile_true_selects_the_gated_filter(self):
+        self.assertEqual(asn.V92AnalogueSession(law="pcmu", downstream_mark_fill=True).mark_fill.mode, "auto")
+        self.assertEqual(asn.V92AnalogueSession(law="pcmu", downstream_mark_fill="always").mark_fill.mode, "always")
+        with self.assertRaises(ValueError):
+            asn.V92AnalogueSession(law="pcmu", downstream_mark_fill="sometimes")
+
     def test_the_session_option_is_off_by_default(self):
         self.assertIsNone(asn.V92AnalogueSession(law="pcmu").mark_fill)
         self.assertIsInstance(asn.V92AnalogueSession(law="pcmu", downstream_mark_fill=True).mark_fill,
@@ -1165,3 +1257,135 @@ class SessionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RenegotiationLoopDitherTests(unittest.TestCase):
+    """A re-requested rate whose data ended within two measured round trips steps the TRN2u dither. Numbers are from
+    the live Astound calls of 2026-11-27/28 (held data, Phase 2 round trip)."""
+
+    def session(self, rtt_s=0.4546):
+        import v92_analogue_session as asn
+        s = asn.V92AnalogueSession(law="pcmu", enable_rate_renegotiation=True)
+        s.round_trip_samples = None if rtt_s is None else int(rtt_s * 8000)
+        return asn, s
+
+    def round(self, s, *, held_s: float, rate: float = 44000.0, setup_s: float = 2.82):
+        s._note_renegotiation_round()                  # Rd: the round starts here
+        s._rx_samples += int(setup_s * 8000)           # Ru / TRN2u / CP until data
+        s._reneg_data_at = s._rx_samples
+        s._reneg_rates.append(rate)
+        s._rx_samples += int(held_s * 8000)            # data at the new rate until the next Rd
+
+    def dithers(self, s):
+        return [v["trn2u_noise_to"] for n, v in s.events if n == "v92-reneg-dither"]
+
+    def test_a_rejection_loop_climbs_the_ladder_one_step_per_round(self):
+        asn, s = self.session()
+        for _ in range(4):
+            self.round(s, held_s=0.30)                 # head-1: 44,000 re-requested, data held 0.30 s
+        s._note_renegotiation_round()
+        self.assertEqual(self.dithers(s), list(asn.TRN2U_DITHER_LADDER[:3]))
+
+    def test_re_measurements_seconds_into_data_do_not_step(self):
+        for held, rtt in ((2.06, 0.4546), (2.14, 0.4832), (3.00, 0.6734)):   # head-1, loop-3, loop-1 at 38,667
+            with self.subTest(held=held):
+                asn, s = self.session(rtt)
+                self.round(s, held_s=held, rate=38666.7)
+                self.round(s, held_s=held, rate=38666.7)
+                s._note_renegotiation_round()
+                self.assertEqual(self.dithers(s), [])
+
+    def test_an_upward_probe_is_not_a_rejection(self):
+        asn, s = self.session(0.4832)
+        self.round(s, held_s=0.30, rate=33333.0)
+        self.round(s, held_s=0.30, rate=38666.7)       # a different rate: not a re-request
+        s._note_renegotiation_round()
+        self.assertEqual(self.dithers(s), [])
+
+    def test_without_a_measured_round_trip_it_does_not_step(self):
+        asn, s = self.session(None)
+        for _ in range(3):
+            self.round(s, held_s=0.30)
+        s._note_renegotiation_round()
+        self.assertEqual(self.dithers(s), [])
+
+    def test_the_ladder_stops_at_its_top(self):
+        asn, s = self.session()
+        s._upstream_options["trn2u_noise"] = asn.TRN2U_DITHER_LADDER[-1]
+        self.round(s, held_s=0.1)
+        self.round(s, held_s=0.1)
+        s._note_renegotiation_round()
+        self.assertEqual(self.dithers(s), [])
+        self.assertIsNone(asn.next_trn2u_dither(asn.TRN2U_DITHER_LADDER[-1]))
+
+    def test_a_rate_held_through_a_stable_stretch_steps_the_dither_down(self):
+        asn, s = self.session()
+        s._upstream_options["trn2u_noise"] = asn.TRN2U_DITHER_LADDER[1]          # 0.002
+        self.round(s, held_s=18.0, rate=40000.0)                                   # 40,000 held 18 s
+        s._note_renegotiation_round()
+        downs = [v["trn2u_noise_to"] for n, v in s.events if n == "v92-reneg-dither-down"]
+        self.assertEqual(downs, [asn.TRN2U_DITHER_LADDER[0]])
+        s._upstream_options["trn2u_noise"] = asn.TRN2U_DITHER_LADDER[0]
+        self.round(s, held_s=18.0, rate=40000.0)
+        s._note_renegotiation_round()
+        self.assertEqual(s._upstream_options["trn2u_noise"], 0.0)                 # below the first rung: none
+
+    def test_a_short_hold_or_no_dither_does_not_step_down(self):
+        asn, s = self.session()
+        s._upstream_options["trn2u_noise"] = asn.TRN2U_DITHER_LADDER[1]
+        self.round(s, held_s=3.0, rate=38666.7)                                    # a re-measure seconds in
+        s._note_renegotiation_round()
+        self.assertEqual(s._upstream_options["trn2u_noise"], asn.TRN2U_DITHER_LADDER[1])
+        asn, s = self.session()
+        self.round(s, held_s=30.0, rate=40000.0)                                   # clean: nothing to step down
+        s._note_renegotiation_round()
+        self.assertEqual([n for n, _ in s.events if n.startswith("v92-reneg-dither")], [])
+
+    def test_the_retrain_and_renegotiation_ladders_are_one(self):
+        import v92_analogue_session as asn
+        import v90_analogue_caller_engine as ace
+        self.assertEqual(tuple(ace._V92_RETRY_TRN2U_NOISE), asn.TRN2U_DITHER_LADDER)
+
+
+class DataModeToneBRetrainTests(unittest.TestCase):
+    """V.92 9.6.2.2/9.7.2.2: Tone B in Phase 4 or data is the digital modem's retrain; the caller must answer it
+    (2026-11-20 h/1: Astound retrained after rejecting our 44,000 B1u and the call died, review #996)."""
+
+    class _P4:
+        def receive(self, codes):
+            self.got = getattr(self, "got", 0) + len(codes)
+
+    def _session_in(self, stage):
+        session = asn.V92AnalogueSession(law="pcmu")
+        session._p4 = self._P4()
+        session._p4_rx_attached = True
+        session.stage = stage
+        session._pump = lambda: None
+        return session
+
+    def test_tone_b_in_data_requests_the_retrain_response(self):
+        import numpy as np
+        for stage in ("phase4", "data"):
+            with self.subTest(stage=stage):
+                session = self._session_in(stage)
+                t = np.arange(800) / 8000.0
+                for i in range(0, 800, 160):
+                    session.feed(3000 * np.sin(2 * np.pi * 1200 * t[i:i + 160]))
+                    if session.stage == "failed":
+                        break
+                self.assertTrue(session.retrain_requested)
+                self.assertIn("digital-initiated retrain", session.retrain_reason)
+                self.assertEqual([e for e, _ in session.events][-1], "v92-phase4-tone-b")
+
+    def test_pcm_data_and_short_bursts_do_not(self):
+        import numpy as np
+        rng = np.random.default_rng(7)
+        session = self._session_in("data")
+        for _ in range(50):                                            # 1 s of random PCM-like downstream data
+            session.feed(rng.choice([-6000.0, -2000.0, 2000.0, 6000.0], size=160))
+        t = np.arange(160) / 8000.0
+        for _ in range(2):                                             # 40 ms of Tone B: under the 50 ms rule
+            session.feed(3000 * np.sin(2 * np.pi * 1200 * t))
+        session.feed(np.zeros(160))
+        self.assertFalse(getattr(session, "retrain_requested", False))
+        self.assertEqual(session.stage, "data")

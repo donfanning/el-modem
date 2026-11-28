@@ -58,7 +58,7 @@ ENV = {
  'dsp.packet_poll':('V34_TRACKING_PACKET_POLL','1',('0','1')),
  'dsp.deadline_drain':('EL_MODEM_RTP_DEADLINE_DRAIN','1',('0','1')),
  'dsp.training_stride':('EL_MODEM_DSP_TRAINING_STRIDE','4',()),
- 'dsp.timing_mode':('V34_TIMING_MODE','centroid',('data-gradient','centroid')),
+ 'dsp.timing_mode':('V34_TIMING_MODE','data-gradient',('data-gradient','centroid')),
  'dsp.trajectory_grid':('V34_TRAJECTORY_GRID','1',('0','1')),
  'dsp.connected_rate':('V34_CONNECTED_RATE','1',('0','1')),
  'dsp.quality_monitor':('V34_QUALITY_MONITOR','1',('0','1')),

@@ -29,14 +29,17 @@ class GateError(RuntimeError):
 
 
 def docker_start(out, name, role, cpu, serial, sip, media, metrics, profile,
-                 profile_option, host="127.0.0.1", sip_args=(), jitter_ms=40):
+                 profile_option, host="127.0.0.1", sip_args=(), jitter_ms=None):
     args = [
         "docker", "run", "-d", "--name", name, "--network", "host",
         "--cpuset-cpus", str(cpu),
         "-e", "PYTHONPATH=/src:/src/audio-peer",
         "-e", "OPENBLAS_NUM_THREADS=1",
         "-e", "EL_MODEM_FACTORY_NATIVE=1",
-        "-e", f"EL_MODEM_RTP_JITTER_MS={jitter_ms}",
+        # As modem_settings runtime.preimport (default 1): import first-call modules before media starts. Without
+        # it the digital answerer imported v92_digital_session on the RTP thread (~70 ms, every V.92 gate run).
+        "-e", "V34_PREIMPORT=1",
+        *(["-e", f"EL_MODEM_RTP_JITTER_MS={jitter_ms}"] if jitter_ms is not None else []),
         "-e", "EL_MODEM_DSP_TRAINING_STRIDE=8",
         "-e", "V34_PHASE4_EQ_SPAN=24",
         "-e", "V34_RATE=33600",
@@ -207,8 +210,13 @@ def main():
                              "EL_MODEM_SIP_USER and the caller dials --relay-number; EL_MODEM_SIP_PASSWORD from the environment")
     parser.add_argument("--relay-number", default="225",
                         help="relay extension that rings the registered answerer (never a PSTN number)")
-    parser.add_argument("--jitter-ms", type=int, default=40,
-                        help="receive jitter buffer of both DCEs (EL_MODEM_RTP_JITTER_MS)")
+    parser.add_argument("--jitter-ms", type=int, default=None,
+                        help="pin the receive jitter buffer of both DCEs (EL_MODEM_RTP_JITTER_MS) for diagnosis; "
+                             "default: each DCE adapts it to measured lateness")
+    parser.add_argument("--caller-profile", type=pathlib.Path,
+                        help="analogue caller profile JSON (default: the shipped V.92 caller profile)")
+    parser.add_argument("--answer-overrides", default="{}",
+                        help="JSON merged into the digital answerer profile, e.g. its info1d_fields")
     parser.add_argument("--plain-v90", action="store_true",
                         help="offer V.90 only, without V.92 or PCM upstream")
     args = parser.parse_args()
@@ -266,8 +274,9 @@ def main():
         "v92_fast_parameter_exchange": False,
         "phase2_l2_echo_window_policy": "advance-after-window",
     }
+    answer_profile.update(json.loads(args.answer_overrides))
     caller_profile = json.loads(
-        (PROFILE_DIR / "v92-pcm-upstream-analogue-caller.json").read_text())
+        (args.caller_profile or PROFILE_DIR / "v92-pcm-upstream-analogue-caller.json").read_text())
     caller_profile["phase2_late_l2_echo_policy"] = "advance-after-window"
     if args.plain_v90:
         answer_profile.update(v92=False, v92_pcm_upstream=False)

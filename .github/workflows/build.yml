@@ -58,16 +58,50 @@ jobs:
         run: |
           git config --global core.autocrlf true
           python packaging/windows-driver/prepare_source.py "$RUNNER_TEMP/el-modem-driver-source"
+  # Which native candidates this event builds and qualifies. Packaged builds used to run only on manual
+  # dispatch, so a PR that broke the packaged TUI merged green and the 0.5.0-rc1 release build failed first
+  # (#18, fixed by #19). Now: every PR to main builds Linux and Windows (all four targets when packaging,
+  # version or TUI code changes); every push to main and every dispatch builds all four; docs-only PRs skip.
+  native-plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: plan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
+          NATIVE: ${{ inputs.native_builds }}
+        run: |
+          all='[{"os":"ubuntu-24.04","target":"linux-x86_64"},{"os":"windows-2022","target":"windows-x86_64"},{"os":"macos-15-intel","target":"macos-x86_64"},{"os":"macos-15","target":"macos-arm64"}]'
+          pr='[{"os":"ubuntu-24.04","target":"linux-x86_64"},{"os":"windows-2022","target":"windows-x86_64"}]'
+          targets='[]'
+          case "$EVENT" in
+            workflow_dispatch)
+              if [ "$NATIVE" = true ]; then targets="$all"; fi ;;
+            push)
+              if [ "$REF" = refs/heads/main ]; then targets="$all"; fi ;;
+            pull_request)
+              changed="$(git diff --name-only "origin/$BASE_REF...HEAD")"
+              if printf '%s\n' "$changed" | grep -qvE '^(docs/|[^/]*\.md$)'; then targets="$pr"; fi
+              if printf '%s\n' "$changed" | grep -qE '^(packaging/|native/|\.github/)|tui|desktop|version'; then
+                targets="$all"
+              fi ;;
+          esac
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "native targets for $EVENT $REF: $targets"
   native-candidates:
-    if: github.event_name == 'workflow_dispatch' && inputs.native_builds
+    needs: native-plan
+    if: needs.native-plan.outputs.targets != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-24.04, target: linux-x86_64}
-          - {os: windows-2022, target: windows-x86_64}
-          - {os: macos-15-intel, target: macos-x86_64}
-          - {os: macos-15, target: macos-arm64}
+        include: ${{ fromJSON(needs.native-plan.outputs.targets) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -194,3 +228,50 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       # No plaintext binaries uploaded while review is open. Private identity stays local.
+  # The one native status branch protection should require: green when the planned candidates passed or the
+  # plan built none (a docs-only PR), so a skipped matrix never leaves a required check waiting.
+  native-gate:
+    needs: [native-plan, native-candidates]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - shell: bash
+        env:
+          PLAN: ${{ needs.native-plan.result }}
+          NATIVE: ${{ needs.native-candidates.result }}
+        run: |
+          echo "native-plan: $PLAN, native-candidates: $NATIVE"
+          [ "$PLAN" = success ] || exit 1
+          case "$NATIVE" in success|skipped) exit 0 ;; *) exit 1 ;; esac
+  # Releases are promoted, not rebuilt: a version tag is accepted only on a main commit whose full native run
+  # (all four candidates) already passed. Its candidates are the ones to publish, checked by SHA-256.
+  release-gate:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tagged commit is on main
+        shell: bash
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: A full native run already passed for this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=50" \
+            --jq '.workflow_runs[] | select(.event == "workflow_dispatch" or (.event == "push" and .head_branch == "main")) | .id')"
+          for run in $runs; do
+            passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
+              --jq '[.jobs[] | select((.name | startswith("native-candidates")) and .conclusion == "success")] | length')"
+            if [ "$passed" -ge 4 ]; then
+              echo "Promoting run $run: $passed native candidates passed for $GITHUB_SHA"
+              exit 0
+            fi
+          done
+          echo "No successful full native run (4 candidates) for $GITHUB_SHA; merge to main or dispatch a build first." >&2
+          exit 1

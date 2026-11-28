@@ -41,6 +41,19 @@ class LoopTests(unittest.TestCase):
             self.assertLessEqual(abs(ends[0] - trn_len), 120,
                                  f"trn_len={trn_len}: reported end at symbol {ends[0]}")
 
+    def test_a_dropout_early_in_trn_is_not_taken_for_its_end(self):
+        # Over our SIP trunk (2026-11-24) one lost packet in the answerer's TRN made the error jump at symbol 547; we called
+        # that the end of TRN and never formed the equaliser. A jump that recovers is a dropout: train on.
+        clean = run(rate=9600, seconds=60, use_v8=False)
+        located = [t for t, e in clean[0].events if "answerer TRN located" in e]
+        self.assertTrue(located)
+        r = run(rate=9600, seconds=60, use_v8=False, drops_to_caller=((located[0] + 0.2, 20),))
+        self.assertTrue(ok(r), f"{r[0].state}/{r[1].state}")
+        events = [e for _, e in r[0].events]
+        self.assertTrue(any("recovered after" in e for e in events), events[:40])
+        ends = [int(e.split("after ")[1].split(" ")[0]) for e in events if "TRN ended after" in e]
+        self.assertTrue(not ends or ends[0] > 1280, ends)
+
     def test_long_path_delay_and_echo(self):
         self.assertTrue(ok(run(rate=9600, delay_ms=150, seconds=80, use_v8=False)))
         self.assertTrue(ok(run(rate=14400, delay_ms=40, echo_db=-20, seconds=80, use_v8=False)))
@@ -122,6 +135,28 @@ class LoopTests(unittest.TestCase):
         self.assertTrue(ok(r))
         self.assertIn("V.8: v8-call", " | ".join(e for _, e in r[0].events))
 
+
+
+class AnswererMissedReversalTests(unittest.TestCase):
+    def test_caller_still_sending_cc_after_two_round_trips_gets_ac_again(self):
+        # The caller missed our CA->AC reversal (a lost frame) and kept sending CC; we used to wait out the call.
+        import math as _m
+        from v32_answer import V32Answerer, AC2_MARGIN_S
+        from v32_stream import BAUD
+        a = V32Answerer(use_v8=False, echo=False)
+        a.state, a._mt, a._aa_amp = "ac2", 240.0, 3000.0
+        a._ac2_at = a._t
+        tone = [round(3000 * _m.cos(2 * _m.pi * 1800 * i / a.fs)) for i in range(a.blk)]
+        limit = (2 * a._mt / BAUD + AC2_MARGIN_S) * a.fs
+        while a._t <= limit:
+            a._t += a.blk
+            a._answer_tones(tone)
+            if a.state != "ac2":
+                break
+        self.assertEqual(a.state, "gap")
+        self.assertGreater(a._t, limit)
+        self.assertGreaterEqual(a._gap_left, a._ac_gone_samples(a.blk))
+        self.assertTrue(any("restarting with AC" in e for _, e in a.events))
 
 if __name__ == "__main__":
     unittest.main()

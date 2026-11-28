@@ -256,7 +256,7 @@ class _FskRx:
             idx = idx[idx < len(self.buf)]
             yield p, (em[idx] > es[idx]).astype(int).tolist()
 
-    def sequences(self) -> list[list[int]]:
+    def sequences(self, *, bounded=False) -> list[list[int]]:
         """Every complete CM/JM sequence (list of octets) seen at the best phase."""
         best: list[list[int]] = []
         want = PREAMBLE + SYNC_CM_JM
@@ -266,7 +266,8 @@ class _FskRx:
                 if bits[i:i + 20] == want:
                     j = i + 20
                     octets = parse_sequence(bits[j:])
-                    if octets:
+                    end = j + 10 * len(octets or ())
+                    if octets and (not bounded or bits[end:end + len(PREAMBLE)] == PREAMBLE):
                         found.append(octets)
                         i = j + 10 * len(octets)
                         continue
@@ -297,11 +298,17 @@ class _FskRx:
         return best
 
     def cj(self) -> bool:
-        """CJ: three consecutive octets of zeros with start and stop bits (§3.5)."""
-        want = _octet_bits(0) * 3
+        """CJ: three consecutive octets of zeros with start and stop bits (§3.5).
+
+        The final stop bit is not required: CJ ends the caller's V.21 transmission, and when the carrier stops on
+        that bit the demodulator returns 0 for it (a SmartLink caller, 2026-11-23: we missed CJ, kept sending JM and
+        never left V.8 while it ran V.34). Two framed zero octets plus the third's start and data bits cannot occur in
+        CM (no CM octet is zero) or in silence (the two stop bits are marks).
+        """
+        want = (_octet_bits(0) * 3)[:29]
         for _, bits in self.bitstreams():
-            for i in range(len(bits) - 30):
-                if bits[i:i + 30] == want and (i == 0 or bits[i - 1] == 1):
+            for i in range(len(bits) - 28):
+                if bits[i:i + 29] == want and (i == 0 or bits[i - 1] == 1):
                     return True
         return False
 
@@ -336,6 +343,7 @@ class V8Negotiator:
         self.amp = amplitude
         self.t = 0                                                    # samples consumed by tx()
         self.rx_t = 0
+        self.stage_times: dict[str, int] = {}
         self._am_votes = 0
         self._tx = None                                               # current transmit source
         self._rx = _FskRx(V21_H if calling_party else V21_L)
@@ -384,6 +392,7 @@ class V8Negotiator:
     # -- transmit sequencing ---------------------------------------------------------------------------------
     def _set(self, stage: str) -> None:
         self._stage, self._stage_t = stage, self.t
+        self.stage_times.setdefault(stage, self.t)          # for the peer's response times (CallMeasurements)
 
     def _advance_tx(self) -> None:
         st = self._stage
@@ -489,15 +498,18 @@ class V8Negotiator:
             if self.rx_t - self._cj_poll < FS // 10:
                 return
             self._cj_poll = self.rx_t
-            seqs = self._rx.sequences()
+            seqs = self._rx.sequences(bounded=True)
             for a, b in zip(seqs, seqs[1:]):
-                if a == b:                                                     # two identical JM sequences (§8.1.2)
+                if a == b and self._usable_jm(a):
                     self._on_jm(a)
                     return
-            if seqs and self._answerer_left_v8():
-                self.single_jm = True
-                self._on_jm(seqs[-1])
-                return
+            if self._answerer_left_v8():
+                # A peer that has already switched to Tone A may supply no closing preamble.
+                seqs = self._rx.sequences()
+                if seqs and self._usable_jm(seqs[-1]) and self._jm_mods(seqs[-1]) & self.mods & V8_MOD_V34:
+                    self.single_jm = True
+                    self._on_jm(seqs[-1])
+                    return
             if self.rx_t - self._stage_t > 0 and self.t - self._stage_t > int(8 * FS):
                 self.status = 4
 
@@ -519,9 +531,28 @@ class V8Negotiator:
         rms = math.sqrt(float(np.mean(x ** 2)) * 2)
         return rms > 40 and tone / (rms + 1e-9) > 0.8
 
+    @staticmethod
+    def _jm_mod_octets(octets):
+        for i, octet in enumerate(octets[1:], 1):
+            if octet & 0x1f == 5:
+                end = i + 1
+                while end < len(octets) and octets[end] & 0x38 == 0x10:
+                    end += 1
+                return octets[i:end]
+        return []
+
+    def _jm_mods(self, octets):
+        return decode_modulations(self._jm_mod_octets(octets))
+
+    def _usable_jm(self, octets):
+        if not octets or octets[0] & 0x1f != 1:
+            return False
+        # For our data CM, even a no-common-mode JM carries modulation octets.
+        return self.cf != V8_CALL_V_SERIES or bool(self._jm_mod_octets(octets))
+
     def _on_jm(self, octets: list[int]) -> None:
         cf = decode_call_function(octets[0])
-        mods = decode_modulations(octets[1:4]) & self.mods
+        mods = self._jm_mods(octets) & self.mods
         peer_protocols = V8_PROTOCOL_LAPM_V42 if any(
             (o & 0x1F) == 0x0A and (o >> 5) & 1 for o in octets
         ) else 0
@@ -580,6 +611,17 @@ class V8Negotiator:
             if self._rx.cj():
                 self._tx = None
                 self._set("post_cj")
+
+    def continue_cm(self) -> bool:
+        """Status 4 (CM drew no JM within its window) while the answerer is still in V.8: send CM for another window.
+        V.8 8.1.2 sets no limit on CM: the call DCE sends it until two identical JM sequences arrive, and the answer DCE
+        sends JM until CJ (8.2.3). A JM decoded after status 4 still gets its CJ."""
+        if not self.calling or self.status != 4 or self._stage not in ("cm", "cj_pending"):
+            return False
+        self.status = 1
+        if self._stage == "cm":
+            self._stage_t = self.t                                  # the next window counts from here
+        return True
 
     def resume_after_quick_connect_timeout(self) -> None:
         """Resume ordinary V.8 after one failed QC attempt, ignoring later QC1a."""
