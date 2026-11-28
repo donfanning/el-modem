@@ -16,7 +16,12 @@ from v34_info import crc16
 
 SYNC = [1] * 17
 MAX_CONSTELLATION_INDEX = 5
-MAX_SET_POINTS = 64                  # N = 2*LC and a set holds at most 128 points
+# LC, the positive points a CPd/CPu set lists (Table 30). V.92 §8.8.3 says "the number of points in a constellation
+# set shall not exceed 128", while §6.4.2 counts the signed constellation as 2*LC, so the clause is ambiguous. Taking
+# it as N = 2*LC <= 128 capped LC at 64 and rejected Astound's CRC-valid 45,333 bit/s CPd (moduli 66, LC 66), stalling
+# its renegotiation (2026-11-21; confirmed independently by review #998). Accepting LC up to 128 (every positive Ucode)
+# is a bounded compatibility choice; only LC 66 has been seen live.
+MAX_SET_POINTS = 128
 
 # Table 23: seven fixed words, up to six transmitter constellations and six
 # distinct codec-output constellations, one CRC word, 17-bit sync, fill bit.

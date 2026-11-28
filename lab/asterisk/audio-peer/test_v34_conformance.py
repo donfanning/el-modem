@@ -15,8 +15,9 @@ from v34_tx import SYMBOL_RATES, CARRIERS
 class DuplexTests(unittest.TestCase):
     def test_answerer_initiates_then_answers_b_after_40ms(self):
         a=v34_ans.V34Answerer(); a.info0c={}; a.stage='toneA'
-        a._src=v34_ans.ToneASrc(a.amp); a._t_a=500
+        a._src=v34_ans.ToneASrc(a.amp)
         a.t,a.rx_t=900,1900
+        a._t_a=a.t-a._first_a_reversal_samples()      # 11.2.1.2.3 minimum is 50 ms; we hold two INFO0 frames
         with patch.object(a.tone_b,'steady_for',return_value=True): a._step()
         self.assertEqual(a.stage,'wait_first_b')
         a.t,a.rx_t=1300,2300; a.tone_b.reversals=[2280]; a._step()

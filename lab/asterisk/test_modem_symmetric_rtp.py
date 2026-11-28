@@ -125,6 +125,28 @@ class SymmetricRtpTests(unittest.TestCase):
         finally:
             sock.close()
 
+    def test_requalify_probation_requires_timestamp_progress_within_the_new_stream(self):
+        # Review #992: continuous sequence numbers with timestamps 0/160/32000
+        # were admitted. The first packet may reset the clock; the rest must follow it.
+        def pkt(seq, ts, ssrc=5678):
+            return struct.pack('!BBHII', 0x80, 0, seq, ts & 0xffffffff, ssrc) + bytes(160)
+        for name, stamps, admitted in (("jump", (0, 160, 32000), False),
+                                       ("contiguous", (0, 160, 320), True),
+                                       ("wrap", (0xffffff60, 0, 160), True)):
+            with self.subTest(name), patch.dict(os.environ, {"EL_MODEM_RTP_SSRC_RESTART": "requalify"}):
+                session, sock = make_session()
+                try:
+                    addr = ("192.0.2.21", 10004)
+                    for seq in range(3):
+                        session.note_rtp_source(addr, self.packet(seq), 10.0 + seq * .02)
+                    out = []
+                    for i, ts in enumerate(stamps):
+                        out = session.note_rtp_source(addr, pkt(4000 + i, ts), 10.1 + i * .02)
+                    self.assertEqual(bool(out), admitted)
+                    self.assertEqual(session._rtp_peer[1] == struct.pack('!I', 5678), admitted)
+                finally:
+                    sock.close()
+
     def test_requalify_admits_a_discontinuous_restart_from_the_pinned_endpoint(self):
         """A Patton dial-in pool: the far stream restarts ~2 s into the answer tone on some calls (confirmed 2026-11-21)."""
         with patch.dict(os.environ, {"EL_MODEM_RTP_SSRC_RESTART": "requalify"}):

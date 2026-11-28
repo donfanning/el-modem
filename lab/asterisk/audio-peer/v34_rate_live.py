@@ -6,6 +6,7 @@ still required before enabling this path by default.
 """
 import copy
 import math
+import os
 import sys
 import time
 from collections import deque
@@ -37,6 +38,18 @@ class ConnectedRate:
         self.completed = deque(maxlen=8)
         self.mp_spans = deque(maxlen=32)
         self._guard()
+        self._warm_transmit_scales()
+
+    def _warm_transmit_scales(self):
+        """Once per call, in the background: the precoder-free transmit power for every rate this symbol rate can
+        carry, so a later exchange's B1 never simulates on the transmit thread (v34_rate_change.zero_precoder_power)."""
+        from v34_rate_change import warm_zero_precoder_powers
+        p = getattr(self.engine, 'negotiated', None)
+        tx_p = getattr(p, 'tx', None)
+        if tx_p is None:
+            return
+        rates = [r for r in range(2400, 33601, 2400) if v34_negotiation.supported(r, tx_p.baud, tx_p.shaping)]
+        warm_zero_precoder_powers(tx_p.baud, tx_p.shaping, tx_p.nonlinear, tx_p.trellis, rates)
 
     def _guard(self):
         self.eq._filter_future = 40 + math.ceil(self.LOOKAHEAD * self.eq.R.spl)
@@ -49,6 +62,7 @@ class ConnectedRate:
     def _start(self, initiating, cap=None, *, resync=False, rates=None):
         e = self.engine
         local = copy.deepcopy(e._local_mp)
+        self._raise_to_measured(local)
         if sum((cap is not None, resync, rates is not None)) > 1:
             raise ValueError('choose scalar cap, resync, or directional rates')
         if cap is not None:
@@ -83,7 +97,39 @@ class ConnectedRate:
         e._src = bridge
         e._queue = []
         self.phase = 'await_s'
+        self._peer_mp_logged = False
         e._ev('connected rate exchange started (11.6)')
+        e._ev(f'connected rate local MP: {local}')
+
+    def _raise_to_measured(self, local):
+        """An exchange restates what we can receive. If the TRN measured before the first MP capped that offer, offer
+        instead what data mode now measures (the latest B1), never above the uncapped offer and never lower than
+        the current one: an early TRN read 1.5-5x worse than B1 on Astound (2026-11-25) and the cap otherwise held
+        the whole call (B1 0.00037 at 26400 after an exchange)."""
+        import v34_rate_select
+        e = self.engine
+        # Never above what this modem was configured to offer; the probe and TRN caps only lowered it.
+        # A failed exchange's temporary directional offer can carry into the retrain it falls back to, and the
+        # TRN cap there then records that as the uncapped figure; the configured rate is the real ceiling.
+        ceiling = max(getattr(e, '_trn_cap_ceiling', 0) or 0, (getattr(e, 'data_rate', 0) or 0) // 2400)
+        if not ceiling:
+            return
+        key = 'max_a2c' if self.role == 'call' else 'max_c2a'
+        nmse = (getattr(e, 'rx_qualification', None) or {}).get('held_out_nmse')
+        units = v34_rate_select.units_supported_by_b1(nmse, e.negotiated.rx.baud)
+        source = f'the latest B1 (NMSE {nmse:.3g})' if nmse is not None else 'B1'
+        # The rate ladder's data-mode measure (v34_auto_rate), when it is what asked for this exchange: a line that
+        # recovered after a retrain under noise measures better than that retrain's B1 did.
+        measured = getattr(e, '_measured_rx_units', None)
+        e._measured_rx_units = None              # one exchange's evidence, not a standing offer
+        if measured and measured > units:
+            units, source = int(measured), 'the data-mode decision error'
+        if units > local[key]:
+            new = min(int(ceiling), units)
+            if new > local[key]:
+                e._ev(f'connected rate offer: receive {new * 2400} bit/s from {source}, '
+                      f'was {local[key] * 2400} from the TRN')
+                local[key] = new
 
     def _fill_data(self, qam, exchange):
         e = self.engine
@@ -230,6 +276,11 @@ class ConnectedRate:
                     events = self.exchange.feed_rotation(tx.rotation_of(v34_rx.decide4(y)))
                     self.mp_spans.extend(dict(start_bit=event['start'], end_bit=event['end'], fields=event['mp'])
                         for event in events if event['kind'] == 'mp')
+                    if not getattr(self, '_peer_mp_logged', True):
+                        first = next((event['mp'] for event in events if event['kind'] == 'mp'), None)
+                        if first is not None:
+                            self._peer_mp_logged = True
+                            e._ev(f'connected rate peer MP: {first}')
                     if self.exchange.failed:
                         return self._failed(self.exchange.failed)
                     if self.exchange.peer_e:
@@ -246,7 +297,12 @@ class ConnectedRate:
                         self.phase = 'b1'
                         break
         if self.phase == 'b1':
-            if v34_receive.initialize(e, eq, 'answer' if self.role == 'call' else 'call', eq.R.baud):
+            # Staged like the startup data path: one bounded qualification stage per poll. poll() holds the engine's
+            # _tx_lock, and the whole search run at once blocked the transmit thread right as our own B1 went out
+            # (live Astound 2026-11-25: 128-202 ms holes in our TX stream at every exchange; Astound rejected B1).
+            if v34_receive.initialize(e, eq, 'answer' if self.role == 'call' else 'call', eq.R.baud,
+                                      capture_budget=v34_receive.configured_b1_capture_budget(),
+                                      staged=os.environ.get('V34_B1_QUALIFY_STAGED', '1') != '0'):
                 self.exchange.receive_b1(qualified=True)
                 self.phase = 'ready'
             elif getattr(e, 'failed_reason', None):
@@ -267,7 +323,9 @@ class ConnectedRate:
                 completed_monotonic=time.monotonic(),
                 b1_symbol=e._rx_b1, local_mp=copy.deepcopy(self.exchange.local),
                 peer_mp=copy.deepcopy(self.exchange.peer), qualification=copy.deepcopy(e.rx_qualification)))
-            e._ev(f'connected rate exchange complete: tx={p.tx.rate} rx={p.rx.rate}')
+            e._ev(f'connected rate exchange complete: tx={p.tx.rate} rx={p.rx.rate} '
+                  f'(our B1 transmitter built in {getattr(self.exchange, "b1_build_ms", float("nan")):.1f} ms, '
+                  f'{getattr(self.exchange, "b1_power_source", "?")} power)')
             self.exchange = None
             self.phase = 'idle'
             self.stop = self.origin = None

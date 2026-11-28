@@ -2,7 +2,7 @@ import os
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import numpy as np
 
@@ -363,8 +363,9 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
                 finally:
                     engine.close()
 
-    def test_phase4_data_fault_hold_is_opt_in(self):
-        for hold_ms, frames in ((None, 0), (1500, 2000)):
+    def test_phase4_data_fault_hold_defaults_to_the_data_gap_limit(self):
+        # On by default since 2026-11-22 (silence spliced into 56k data); 0 turns it off.
+        for hold_ms, frames in ((None, 1866), (0, 0), (1500, 2000)):
             configured = profile()
             if hold_ms is not None:
                 configured["phase4_data_fault_hold_ms"] = hold_ms
@@ -433,6 +434,45 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
                 media_at=0, media_origin=100.0, law="pcmu",
                 profile=configured)
 
+    def test_v92_lu_comes_from_the_profile_and_defaults_to_1000(self):
+        from unittest import mock
+        import v90_analogue_caller_engine as ace
+        with mock.patch("v92_analogue_session.V92AnalogueSession") as session:
+            ace.prepare_v92_analogue_session({"v92_downstream_drn": 22}, "pcmu")
+            self.assertEqual(session.call_args.kwargs["lu"], 1000.0)
+            ace.prepare_v92_analogue_session({"v92_downstream_drn": 22, "v92_lu": 4000}, "pcmu")
+            self.assertEqual(session.call_args.kwargs["lu"], 4000.0)
+        for bad in (True, "4000", 50, 9000):
+            with self.assertRaises(ValueError):
+                ace.prepare_v92_analogue_session({"v92_downstream_drn": 22, "v92_lu": bad}, "pcmu")
+
+    def test_a_failed_engine_drops_carrier_even_with_a_v92_session_in_data(self):
+        engine = self.make_engine()
+        try:
+            link = SimpleNamespace(v42_resolved=True, v42_lost=False)
+            engine._v92_session = SimpleNamespace(connected=True, lapm=link, stage="data")
+            self.assertTrue(engine.connected)
+            engine._failed = True                       # e.g. "RTP sample gap ... during V.92 analogue-caller data"
+            self.assertFalse(engine.connected)
+        finally:
+            engine.close()
+
+    def test_rx_bit_rate_reports_v92_downstream_drn_not_the_cpd_upstream(self):
+        # Astound, 2026-11-27: DRN 22 down (56,000), CPd 40,000 up. CONNECT printed 40000.
+        engine = self.make_engine()
+        try:
+            engine._v92_session = SimpleNamespace(
+                lapm=SimpleNamespace(), _drn_down=22,              # like V90LapmLink: no ``rate``
+                _p4=SimpleNamespace(peer_cp={"rate": 40000.0, "drn": 13}))
+            self.assertEqual(engine.bit_rate, 40000)
+            self.assertEqual(engine.rx_bit_rate, 56000)
+            engine._v92_session._drn_down = 18                    # renegotiated downstream
+            self.assertEqual(engine.rx_bit_rate, 50667)
+            engine._v92_session.lapm = None                       # no data link yet
+            self.assertEqual(engine.rx_bit_rate, 0)
+        finally:
+            engine.close()
+
     def test_rx_bit_rate_reports_v90_downstream_not_upstream(self):
         engine = self.make_engine()
         try:
@@ -487,6 +527,408 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
             report = engine.v34_fallback_diagnostics
             self.assertEqual(report["phase4_rx"]["gap_feedback"], expected)
             guard.report.assert_called_once_with()
+        finally:
+            engine.close()
+
+    def test_phase4_mp_wait_gap_is_concealed_within_the_training_limit_only(self):
+        from types import SimpleNamespace
+        from v90_analogue_downstream_rx import V90AnalogueDownstreamPhase3Receiver as Rx
+        engine = self.make_engine()
+        try:
+            receiver = Rx(90, engine.law)
+            receiver.state, receiver._next_sample = receiver.PHASE3_DONE, 5000
+            from test_v90_analogue_phase4 import V90AnaloguePhase4EncoderTests as P4
+            from v90_analogue_phase4 import V90AnaloguePhase4Controller
+            phase4 = V90AnaloguePhase4Controller(
+                cpt_fields=P4.fields("cpt"), cp_fields=P4.fields("cp", ack=0), law="pcmu",
+                constellation=4, baud=3428.5714285714, carrier=1959.1836734694)
+            phase4.start()
+            phase4._awaiting_trn2d = False                                     # R-i done: waiting for MP
+            calls = []
+            real_conceal = phase4.conceal_downstream
+            phase4.conceal_downstream = lambda n: calls.append(n) or real_conceal(n)
+            engine._phase3_session = SimpleNamespace(receiver=receiver)
+            engine._phase4_controller = phase4
+            engine._phase2_gap_policy = "fill_silence"
+            engine._v92_training_gap_max_samples = 1280
+            rx_at = engine._rx_at
+            self.assertTrue(engine._conceal_phase4_gap(160, {}))
+            self.assertEqual((calls, receiver._next_sample, engine._rx_at - rx_at), ([160], 5160, 160))
+            receiver._next_sample = None                                       # the stub session is not fed
+            self.assertEqual(engine.events[-1][0], "phase4-rx-gap-concealed")
+            # The next real packet must still be contiguous for every receive guard
+            # (the Phase 2 adapter's included): a live call failed here (2026-11-21).
+            with patch.object(engine._clock, "observe"):
+                engine.feed_g711(bytes([0xFF]) * 160, engine.law, {})
+            self.assertFalse(engine._failed, engine.events[-1])
+            self.assertEqual(engine._rx_at - rx_at, 320)
+            self.assertFalse(engine._conceal_phase4_gap(1281, {}))           # over the limit
+            engine._phase2_gap_policy = "fail"
+            self.assertFalse(engine._conceal_phase4_gap(160, {}))            # policy not opted in
+            engine._phase2_gap_policy = "fill_silence"
+            phase4.state = phase4.FAILED                                      # a state that cannot
+            self.assertFalse(engine._conceal_phase4_gap(160, {}))
+            self.assertIsNone(receiver._next_sample)                          # refused: untouched
+        finally:
+            engine._phase3_session = engine._phase4_controller = None
+            engine.close()
+
+    def test_phase3_gap_is_concealed_through_the_receiver_or_fails_closed(self):
+        from types import SimpleNamespace
+        from v90_analogue_downstream_rx import V90AnalogueDownstreamPhase3Receiver as Rx
+        engine = self.make_engine()
+        try:
+            receiver = Rx(90, engine.law)
+            receiver.state = receiver.READ_TRN1D
+            calls = []
+            def conceal(count, *, at, sequence_at):
+                calls.append((count, sequence_at))
+                return receiver.conceal(count, at=at, sequence_at=sequence_at)
+            engine._phase3_session = SimpleNamespace(receiver=receiver, conceal_downstream=conceal)
+            engine._phase3_receiver = receiver
+            engine._phase3_controller = SimpleNamespace(phase4_ready=False)
+            engine._phase3_start_rx_at = engine._rx_at
+            engine._phase2_gap_policy = "fill_silence"
+            engine._v92_training_gap_max_samples = 1280
+            rx_at = engine._rx_at
+            clock = patch.object(engine._clock, "rx_to_media", lambda at: at)
+            clock.start()
+            self.addCleanup(clock.stop)
+            self.assertTrue(engine._conceal_phase3_gap(160, {}))
+            self.assertEqual((calls, engine._rx_at - rx_at, receiver._next_sample),
+                             ([(160, rx_at)], 160, rx_at + 160))
+            self.assertEqual(engine.events[-1][0], "phase3-rx-gap-concealed")
+            self.assertFalse(engine._conceal_phase3_gap(1281, {}))           # over the limit
+            receiver.state = receiver.READ_SD_PRIME                           # receiver refuses
+            receiver._sd_prime_index = 0
+            self.assertFalse(engine._conceal_phase3_gap(160, {}))
+            self.assertEqual(engine._rx_at - rx_at, 160)                      # refused: untouched
+        finally:
+            engine._phase3_session = engine._phase3_receiver = engine._phase3_controller = None
+            engine.close()
+
+    def test_phase4_constellations_fit_the_digital_modems_power_limit(self):
+        # 2026-11-22: full 128-code CPt/CP were 17 dB over a Patton 3120's -12 dBm0
+        # limit (V.90 8.5.2 / Table 15); it never sent MP. Fit both to INFO0d.
+        from v90_analogue_caller_engine import _DEFAULT_CP_PROFILE
+        from v90_constellation import average_power, power_limit
+        engine = self.make_engine()
+        try:
+            engine._controller.info0d = {"max_power": 23}
+            cpt, cp = dict(_DEFAULT_CP_PROFILE), dict(_DEFAULT_CP_PROFILE, drn=22)
+            selection = {"drn": 22}
+            self.assertTrue(engine._design_phase4_constellations(cpt, cp, selection, (1 << 22) - 1))
+            for fields, k in ((cpt, cpt["drn"] + 2), (cp, cp["drn"] + 14)):
+                sets = [fields["tx_masks"][i] for i in fields["selectors"]]
+                self.assertLessEqual(average_power(sets, k, engine.law), power_limit(23))
+                self.assertTrue(all(0 not in s for s in fields["tx_masks"]))
+            report = [v for n, v in engine.events if n == "phase4-constellations"][-1]
+            self.assertEqual((report["max_dbm0"], report["cpt"]["moduli"]), (-12.0, [3] * 6))
+            self.assertEqual(cp["drn"], selection["drn"])
+            # A limit no 56k set can meet lowers DRN to one that fits, inside the Jd mask.
+            engine._controller.info0d = {"max_power": 31}
+            cpt, cp = dict(_DEFAULT_CP_PROFILE), dict(_DEFAULT_CP_PROFILE, drn=22)
+            selection = {"drn": 22}
+            original = engine._design_phase4_constellations
+            import v90_constellation
+            real = v90_constellation.design
+            refuse_over = 30                                   # pretend K > 30 cannot fit
+            with patch.object(v90_constellation, "design",
+                              lambda k, limit, law, **kw: None if k > refuse_over else real(k, limit, law, **kw)):
+                self.assertTrue(original(cpt, cp, selection, (1 << 22) - 1))
+            self.assertEqual((cp["drn"], selection["drn"], selection["power_limited_from_drn"]), (16, 16, 22))
+            # Opt-out and explicit masks keep the configured sets.
+            engine._profile = dict(engine._profile, phase4_power_limited_constellations=False)
+            cpt = dict(_DEFAULT_CP_PROFILE)
+            self.assertTrue(engine._design_phase4_constellations(cpt, dict(cpt), {"drn": 7}, None))
+            self.assertEqual(len(cpt["tx_masks"][0]), 128)
+            engine._profile = dict(engine._profile, phase4_power_limited_constellations=True,
+                                   phase4_cpt_fields={"tx_masks": (tuple(range(128)),) * 3})
+            cpt, cp = dict(_DEFAULT_CP_PROFILE), dict(_DEFAULT_CP_PROFILE, drn=16)
+            self.assertTrue(engine._design_phase4_constellations(cpt, cp, {"drn": 16}, None))
+            self.assertEqual(len(cpt["tx_masks"][0]), 128)                 # configured CPt left alone
+            self.assertLess(len(cp["tx_masks"][0]), 128)                   # CP still fitted
+            # No INFO0d power: unchanged, and said so.
+            engine._controller.info0d = {}
+            cpt = dict(_DEFAULT_CP_PROFILE)
+            self.assertTrue(engine._design_phase4_constellations(cpt, dict(cpt), {"drn": 7}, None))
+            self.assertIn("skipped", engine.events[-1][1])
+        finally:
+            engine.close()
+
+    def test_an_explicit_cpt_still_bounds_the_automatic_cp_and_table17_is_enforced(self):
+        # Review #1001: an explicit CPt (here K=10, four quiet levels per interval, ~571 rms) used to leave the
+        # automatic CP checked only against Table 15 - 44 dB over the CPt + 3 dB rule.
+        from v90_analogue_caller_engine import _DEFAULT_CP_PROFILE
+        from v90_constellation import DATA_OVER_TRAINING, average_power
+        engine = self.make_engine()
+        try:
+            engine._controller.info0d = {"max_power": 23}
+            quiet = tuple(range(1, 5))
+            engine._profile = dict(engine._profile, phase4_cpt_fields={
+                "drn": 8, "selectors": (0,) * 6, "tx_masks": (quiet,)})
+            cpt = dict(_DEFAULT_CP_PROFILE, drn=8, selectors=(0,) * 6, tx_masks=(quiet,))
+            cp = dict(_DEFAULT_CP_PROFILE, drn=22)
+            selection = {"drn": 22}
+            self.assertTrue(engine._design_phase4_constellations(cpt, cp, selection, (1 << 22) - 1))
+            cpt_power = average_power([quiet] * 6, 10, engine.law)
+            cp_k = cp["drn"] + 14
+            cp_power = average_power([cp["tx_masks"][i] for i in cp["selectors"]], cp_k, engine.law)
+            self.assertLessEqual(cp_power, DATA_OVER_TRAINING * cpt_power)
+            self.assertEqual(cpt["tx_masks"], (quiet,))                       # explicit CPt kept
+            # Table 17: a training K outside 6..24 is refused before any design.
+            engine._profile = dict(engine._profile, phase4_cpt_fields={})
+            cpt = dict(_DEFAULT_CP_PROFILE, drn=22, spectral_sign_bits=3)    # K = 22 + 8 - 3 = 27
+            self.assertFalse(engine._design_phase4_constellations(
+                cpt, dict(_DEFAULT_CP_PROFILE), {"drn": 22}, None))
+            self.assertIn("Table 17", engine.events[-1][1]["reason"])
+        finally:
+            engine.close()
+
+    def test_tone_b_in_v90_data_retrains_carries_lapm_and_holds_carrier(self):
+        # 2026-11-22: a Patton 3120 sent Tone B (V.90 9.5.1.1) in data; we ignored it and it hung up.
+        import math
+        from types import SimpleNamespace
+        from v90_analogue_caller_engine import _ENCODERS
+        engine = self.make_engine()
+        try:
+            engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+            link = SimpleNamespace(v42_resolved=True, v42_lost=False, v42_mode="lapm")
+            encode = _ENCODERS[engine.law]
+            tone = bytes(int(encode(int(3000 * math.sin(2 * math.pi * 1200 * n / 8000)))) for n in range(480))
+            data = bytes((n * 37 + 11) & 0x7F for n in range(4000))        # not a tone
+            engine._was_connected = True                                     # the link was up before Tone B
+            for attempt in range(1, 4):
+                engine._phase4_controller = SimpleNamespace(state="data", FAILED="failed", DATA="data",
+                                                            lapm=link, events=[], renegotiating=False)
+                engine._phase4_media = None
+                if attempt == 1:
+                    engine._feed_phase4 = engine._feed_phase4                # (bound method, real code)
+                    engine._tone_b.reset()
+                    phase4 = engine._phase4_controller
+                    with patch.object(engine, "_start_phase4_media"):
+                        with patch.object(phase4, "feed_downstream", create=True, new=lambda c: []):
+                            engine._feed_phase4(data)
+                    self.assertFalse(any(n == "v90-tone-b-retrain" for n, _ in engine.events))
+                engine._feed_phase4(tone)
+                retrain = [v for n, v in engine.events if n == "v90-tone-b-retrain"][-1]
+                self.assertEqual((retrain["retrain"], retrain["lapm_carried"]), (attempt, True))
+                self.assertIsNone(engine._phase4_controller)                  # Phase 4 torn down for the retrain
+                self.assertIs(engine._v90_carried_lapm, link)
+                self.assertTrue(engine.connected)                             # carrier held during the retrain
+                self.assertFalse(engine._failed)
+            engine._phase4_controller = SimpleNamespace(state="data", FAILED="failed", DATA="data",
+                                                        lapm=link, events=[], renegotiating=False)
+            # A retrain before MP: the link still sits in the new controller's carried_lapm (13:36 call bug).
+            engine._phase4_controller = SimpleNamespace(state="wait-mp", FAILED="failed", DATA="data", lapm=None,
+                                                        carried_lapm=link, events=[], renegotiating=False)
+            engine._v90_data_retrains -= 1                                    # this check spends no budget
+            engine._feed_phase4(tone)
+            self.assertTrue([v for n, v in engine.events if n == "v90-tone-b-retrain"][-1]["lapm_carried"])
+            self.assertIs(engine._v90_carried_lapm, link)
+            engine._phase4_controller = SimpleNamespace(state="data", FAILED="failed", DATA="data",
+                                                        lapm=link, events=[], renegotiating=False)
+            engine._feed_phase4(tone)                                          # a fourth: the budget is spent
+            self.assertTrue(engine._failed)                                 # the DCE hangs up on failed
+            self.assertFalse(engine._data_retrain_active)                    # and the carrier hold is released
+        finally:
+            engine._phase4_controller = None
+            engine.close()
+
+    def test_a_retrain_before_the_first_connect_does_not_report_connected(self):
+        # Astound sent Tone B in Phase 4, before data: holding carrier then made the DCE send "CONNECT 0".
+        engine = self.make_engine()
+        try:
+            engine._data_retrain_active = True
+            self.assertFalse(engine.connected)                               # never connected: no hold
+            engine._was_connected = True
+            self.assertTrue(engine.connected)                                # was connected: hold
+        finally:
+            engine.close()
+
+    def test_the_peers_requested_upstream_caps_later_phase4s_in_the_call(self):
+        # 2026-11-22 2600.network: the Patton asked 28800 -> 26400; its retrains went back to 28800 and failed,
+        # while a call capped at 26400 ran clean. The peer's own request now caps later Phase 4s.
+        from types import SimpleNamespace
+        engine = self.make_engine()
+        try:
+            up = lambda rate: SimpleNamespace(rate=rate)
+            engine._note_peer_upstream_cap(SimpleNamespace(peer_requested_upstream=26400, rd_seen=True,
+                                                           upstream_profile=up(28800)))
+            self.assertEqual(engine._upstream_cap, 26400)
+            engine._note_peer_upstream_cap(SimpleNamespace(peer_requested_upstream=None, rd_seen=True,
+                                                           upstream_profile=up(26400)))   # Rd, MP never decoded
+            self.assertEqual(engine._upstream_cap, 24000)                               # one step below
+            engine._note_peer_upstream_cap(SimpleNamespace(peer_requested_upstream=31200, rd_seen=True,
+                                                           upstream_profile=up(28800)))
+            self.assertEqual(engine._upstream_cap, 24000)                               # never raised
+            engine._note_peer_upstream_cap(SimpleNamespace(peer_requested_upstream=None, rd_seen=False,
+                                                           upstream_profile=up(24000)))   # plain retrain
+            self.assertEqual(engine._upstream_cap, 24000)
+            self.assertEqual([v["cap"] for n, v in engine.events if n == "upstream-cap-from-peer"], [26400, 24000])
+            engine._note_peer_upstream_cap(SimpleNamespace(peer_requested_upstream=None, rd_seen=False,
+                                                           local_upstream_cap=21600, upstream_profile=up(24000)))
+            self.assertEqual(engine._upstream_cap, 21600)                               # our own step-down
+        finally:
+            engine.close()
+
+    def test_an_unanswered_initiated_renegotiation_retrains_instead_of_ending_the_call(self):
+        from types import SimpleNamespace
+        engine = self.make_engine()
+        try:
+            calls = []
+            engine._retrain_from_v90_data = calls.append
+            phase4 = SimpleNamespace(FAILED="failed", state="failed", events=[], lapm=None,
+                                     _failure_reason="no Rd", _failure_code="renegotiation_unanswered",
+                                     feed_downstream=lambda codewords: [])
+            engine._phase4_controller = phase4
+            engine._phase4_media = SimpleNamespace(feed_downstream=lambda codewords: [])
+            engine._tone_b = SimpleNamespace(heard=lambda samples: False)
+            engine._feed_phase4(bytes(160))
+            self.assertEqual(calls, ["no Rd"])
+            self.assertFalse(engine._failed)
+        finally:
+            engine.close()
+
+    def test_an_upstream_cap_trims_the_cp_rate_mask(self):
+        configured = profile()
+        engine = V90AnalogueCallerPhase2Engine(
+            role="analogue-caller", negotiation={"pcm_negotiated_bits": V8_PCM_ANALOG},
+            media_at=0, media_origin=100.0, law="pcmu", profile=configured)
+        try:
+            engine._phase3_baud = 2400.0 * 10 / 7
+            engine._phase3_carrier = 1959.1836734694
+            engine._phase3_jd_descriptor = {"rate_mask": (1 << 22) - 1}
+            engine._upstream_cap = 26400
+            engine._start_phase4(ready_at=0)
+            mask = engine._phase4_controller.cp_profile["analog_rate_mask"]
+            rates = [4800 + 2400 * bit for bit in range(13) if mask & (1 << bit)]
+            self.assertTrue(rates)
+            self.assertLessEqual(max(rates), 26400)
+            self.assertIn(26400, rates)
+        finally:
+            engine.close()
+
+    def test_nominal_probe_level_matches_tone_a_power_with_headroom(self):
+        from v90_analogue_caller_engine import resolve_probe_rms
+        import math
+        self.assertAlmostEqual(resolve_probe_rms("nominal", 1200.0), 1200.0 / math.sqrt(2))
+        self.assertEqual(resolve_probe_rms(300, 1200.0), 300.0)          # explicit override
+        for bad in ("loud", True, 0, -5, float("nan")):
+            with self.assertRaises(ValueError):
+                resolve_probe_rms(bad, 1200.0)
+        with self.assertRaisesRegex(ValueError, "headroom"):
+            resolve_probe_rms("nominal", 30000.0)                         # L1 would clip
+
+    def test_the_caller_originates_lapm_on_a_v34_fallback_too(self):
+        # Astound idled flags as LAPM answerer after our V.34 fallback while we, also answerer, waited (2026-11-21).
+        engine = self.make_engine()
+        try:
+            engine._v92_session = None
+            engine._v34_fallback_engine = object()
+            self.assertTrue(engine.v42_calling_party)
+        finally:
+            engine._v34_fallback_engine = None
+            engine.close()
+
+    def test_training_restarts_counts_retrains_and_renegotiations(self):
+        engine = self.make_engine()
+        try:
+            self.assertEqual(engine.training_restarts, 0)
+            engine.events.append(("phase3-retrain-started", {}))
+            engine.events.append(("v92-rate-Rd-detected", 1397))
+            engine.events.append(("v92-rate-ru-start", None))
+            self.assertEqual(engine.training_restarts, 2)
+            self.assertEqual(engine.training_restarts, 2)    # incremental scan never double-counts
+        finally:
+            engine.close()
+
+    def test_a_v92_retrain_keeps_the_ended_sessions_link_report(self):
+        from types import SimpleNamespace
+        engine = self.make_engine()
+        try:
+            engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+            report = {"stage": "data", "downstream_bps": 56000, "upstream_bps": 40000.0}
+            engine._v92_session = SimpleNamespace(lapm=object(), stage="failed", link_report=lambda: report)
+            engine._retrain_from_v92_phase3("V.92 digital modem sent Tone B during data")
+            self.assertEqual([v for n, v in engine.events if n == "v92-session-ended"], [report])
+        finally:
+            engine.close()
+
+    def test_retrains_from_v92_data_escalate_trn2u_dither_within_a_budget(self):
+        # Astound reached data, rejected 44,000 with Tone B, and assigned 44,000 again after the retrain
+        # (2026-11-22). Each retrain from data must raise the TRN2u dither one step, up to a per-call limit.
+        from types import SimpleNamespace
+        engine = self.make_engine()
+        try:
+            engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+            seen = []
+            import v90_analogue_caller_engine as ace
+            ladder = ace._V92_RETRY_TRN2U_NOISE
+            self.assertEqual(len(ladder), ace._V92_DATA_RETRAIN_LIMIT)
+            self.assertLess(ladder[0], 0.004)                         # the first retry stays just below the rejected rate
+            for expected in ladder:
+                engine._v92_session = SimpleNamespace(lapm=object(), stage="failed")
+                engine._retrain_from_v92_phase3("V.92 digital modem sent Tone B during data")
+                self.assertFalse(engine._failed, engine.events[-3:])
+                dither = [v for n, v in engine.events if n == "v92-retry-dither"][-1]
+                seen.append(dither["trn2u_noise_to"])
+                prepared = engine._v92_prepared_session
+                if prepared is not None:
+                    self.assertAlmostEqual(prepared._upstream_options["trn2u_noise"], expected)
+            self.assertEqual(seen, list(ladder))
+            # SimpleNamespace sessions have no link_report: nothing recorded, the retrain still runs.
+            self.assertFalse([v for n, v in engine.events if n == "v92-session-ended"])
+            self.assertEqual(engine._phase3_retrain_attempts, 0)        # Phase 3 recovery budget untouched
+            engine._v92_session = SimpleNamespace(lapm=object(), stage="failed")
+            engine._retrain_from_v92_phase3("V.92 digital modem sent Tone B during data")
+            self.assertTrue(engine._failed)
+            self.assertIn("data-mode retrain limit", str(engine.failed_reason))
+        finally:
+            engine.close()
+
+    def test_a_timeout_answered_by_a_retrain_is_not_a_failure(self):
+        # The DCE drops a V.90 call as soon as failed_reason is set. A Phase-3
+        # timeout that started the 9.5.2.1 retrain must not report one, or the
+        # call is hung up the moment the retrain begins (2026-11-21, Patton 3120).
+        engine = self.make_engine()
+        try:
+            engine.events.append(("phase3-timeout", [{"signal": "handoff-retrain", "at": 1}]))
+            engine.events.append(("phase3-retrain-started", {"at": 1}))
+            self.assertFalse(engine._failed)
+            self.assertIsNone(engine.failed_reason)
+        finally:
+            engine.close()
+
+    def test_an_old_retrain_never_masks_a_later_terminal_failure(self):
+        # Review #988: walk-down exhaustion and a failed retrain are terminal too.
+        for name, value in (("phase4-rate-walkdown-exhausted", {"reason": "retry_limit"}),
+                            ("phase3-retrain-failed", {"reason": "V.90 Phase-3 retrain limit reached"})):
+            with self.subTest(name=name):
+                engine = self.make_engine()
+                try:
+                    engine.events += [("phase3-timeout", [{"signal": "handoff-retrain", "at": 1}]),
+                                      ("phase3-retrain-started", {"at": 1}), (name, value)]
+                    engine._failed = True
+                    self.assertIn(value["reason"], engine.failed_reason)
+                finally:
+                    engine.close()
+
+    def test_a_failure_without_a_reason_event_still_reports_one(self):
+        engine = self.make_engine()
+        try:
+            engine._failed = True
+            self.assertEqual(engine.failed_reason, "V.90 analogue caller failed")
+        finally:
+            engine.close()
+
+    def test_phase3_receives_the_round_trip_measured_in_phase2(self):
+        engine = self.make_engine()
+        try:
+            engine._controller.rtde_samples = 5200
+            self.assertEqual(engine._measured_round_trip_samples(), 5200)
+            engine._controller.rtde_samples = None          # a rebuilt Phase 2 that did not re-measure
+            self.assertEqual(engine._measured_round_trip_samples(), 5200)
         finally:
             engine.close()
 
@@ -805,6 +1247,7 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
                     engine._v92_session = SimpleNamespace(connected=True, lapm=SimpleNamespace(
                         v42_resolved=True, v42_lost=False))
                     engine._feed_v92 = lambda data: fed.append(bytes(data)) or b""
+                    engine._start_phase3_retrain = lambda **kw: None
                     engine.feed_gap(samples, "pcmu", {
                         "sequence": 7, "packet_playout_deadline_monotonic": 100.0})
                     if conceals:
@@ -812,8 +1255,13 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
                         self.assertEqual(fed, [bytes([0xff]) * samples])
                         self.assertEqual(engine.events[-1][0], "data-rx-gap-filled")
                     else:
-                        self.assertTrue(engine._failed)
-                        self.assertEqual(engine.events[-1][0], "v92-caller-failed")
+                        # Longer than S10 in data: retrain from our side, keeping the TRN2u rung (2026-11-28).
+                        self.assertFalse(engine._failed)
+                        names = [n for n, _ in engine.events]
+                        self.assertIn("v92-data-gap-retrain", names)
+                        self.assertIn("v92-phase3-retrain", names)
+                        self.assertNotIn("v92-retry-dither", names)
+                        self.assertIsNone(engine._v92_session)
                 finally:
                     engine.close()
 
@@ -821,7 +1269,7 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
         # Astound answered our CPt-stall retrain and re-ran Phase 2, which then asked for its own retrain; the
         # single-recovery rule had already spent itself on the CPt retrain and ended the call (2026-11-20).
         from types import SimpleNamespace
-        for cpt_retrains, phase2_before, allowed in ((1, 0, True), (0, 0, False), (1, 1, False)):
+        for cpt_retrains, phase2_before, allowed in ((1, 0, True), (0, 0, False), (1, 1, True), (1, 2, False)):
             with self.subTest(cpt_retrains=cpt_retrains, phase2_before=phase2_before):
                 engine = self.make_engine(configured=self.v92_profile())
                 try:
@@ -842,7 +1290,7 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
                     if allowed:
                         self.assertFalse(engine._failed, engine.events[-3:])
                         self.assertEqual(len(started), 1)
-                        self.assertEqual(engine._phase2_retrain_attempts, 1)
+                        self.assertEqual(engine._phase2_retrain_attempts, phase2_before + 1)
                     else:
                         self.assertTrue(engine._failed)
                         self.assertIn("phase2-retrain-failed", names)
@@ -1105,11 +1553,11 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
             options, tx_role="originate", law="pcmu"))
         self.assertIn("v90_engine_factory", options)
 
-    def _advance_to_phase3_handoff(self, engine, at=0):
+    def _advance_to_phase3_handoff(self, engine, at=0, preemph=0):
         engine._controller.state = engine._controller.COMPLETE
         engine._controller.mode = 6
         engine._controller.info1d = {
-            "blocks": [{"hi_carrier": 0} for _ in range(6)]}
+            "blocks": [{"hi_carrier": 0, "preemph": preemph} for _ in range(6)]}
         engine._phase3_jd_descriptor = {"rate_mask": (1 << 22) - 1}
         engine._renderer._completion["info1a-complete"] = at
         engine._renderer.cursor = at
@@ -1118,6 +1566,24 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
         engine._renderer._mode = "silence"
         engine._renderer._array = None
         engine._maybe_start_phase3()
+
+    def test_info1d_preemphasis_shapes_the_phase3_upstream(self):
+        # Review #992: a nonzero INFO1d pre-emphasis index used to be ignored.
+        flat, shaped = self.make_engine(), self.make_engine()
+        try:
+            self._advance_to_phase3_handoff(flat, at=1600)
+            self._advance_to_phase3_handoff(shaped, at=1600, preemph=4)
+            self.assertIsNone(flat._phase3_tx.preemphasis)
+            self.assertIsNotNone(shaped._phase3_tx.preemphasis)
+            start = [v for n, v in shaped.events if n == "phase3-start"][-1]
+            self.assertEqual(start["preemphasis_index"], 4)
+            a, b = flat.tx_samples(2400), shaped.tx_samples(2400)
+            self.assertEqual(a[:560], b[:560])                   # the 70 ms silence is untouched
+            self.assertNotEqual(a[600:], b[600:])                # S/S-bar/PP are filtered
+            self.assertIsNotNone(shaped._upstream_preemphasis(shaped._phase3_baud,
+                                                              shaped._phase3_carrier))
+        finally:
+            flat.close(); shaped.close()
 
     def test_phase3_uses_one_level_dil_and_preserves_the_70ms_silence(self):
         engine = self.make_engine()
@@ -1217,6 +1683,21 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
             stepdown.assert_not_called()
             self.assertTrue(engine._failed)
             self.assertEqual(engine.events[-1][0], "phase4-timeout")
+        finally:
+            engine.close()
+
+    def test_phase4_training_bound_stops_once_phase4_is_in_data(self):
+        # 9.4.2 bounds the training; LAPM's establishment has its own window (2600.network, 2026-11-23: the bound
+        # fired 18.4 s after Phase 4 start while LAPM was still inside its establish window).
+        engine = self.make_engine()
+        try:
+            engine._phase4_timeout_at = 0
+            with patch.object(type(engine), "phase4_state", new_callable=PropertyMock,
+                              return_value="data"):
+                engine._pump_timer()
+            self.assertFalse(engine._failed)
+            self.assertIsNone(engine._phase4_timeout_at)
+            self.assertNotIn("phase4-timeout", [name for name, _ in engine.events])
         finally:
             engine.close()
 

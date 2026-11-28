@@ -1,3 +1,4 @@
+import copy
 import unittest
 import sys
 from collections import deque
@@ -27,6 +28,7 @@ import v34_g711
 from v90_digital_phase3_session import V90DigitalAnswererPhase3Session
 
 import v90_test_ja_waveform as control
+from v90_dil import g711_ucode_codewords as v90_dil_codewords
 
 
 class V90AnalogueDownstreamReceiverTests(unittest.TestCase):
@@ -103,6 +105,206 @@ class V90AnalogueDownstreamReceiverTests(unittest.TestCase):
         self.assertTrue(events[3]["descriptor"]["phase3_16point"])
         self.assertTrue(events[3]["descriptor"]["renegotiation_16point"])
         self.assertEqual(events[3]["descriptor"]["max_lookahead"], 3)
+
+    @staticmethod
+    def _complemented_trn1d_wire(uinfo, law, trn_symbols, jd_bits, frames):
+        """A digital modem that sends every TRN1d sign complemented (a Patton 3120).
+
+        Its Jd scrambler continues from the standard-polarity TRN1d state, and
+        its differential encoder from the last sign actually sent (review #990).
+        """
+        table = v90_dil_codewords(law)
+        positive, negative = bytes([int(table[uinfo])]), bytes([int(table[uinfo]) ^ 0x80])
+        history, out, sign = [0] * 23, bytearray(), 0
+        for _ in range(trn_symbols):
+            y = 1 ^ history[17] ^ history[22]
+            history = [y, *history[:22]]
+            sign = 1 - y
+            out.extend(positive if sign else negative)
+        for _ in range(frames):
+            for bit in jd_bits:
+                y = bit ^ history[17] ^ history[22]
+                history = [y, *history[:22]]
+                sign ^= y
+                out.extend(positive if sign else negative)
+        return sd_codewords(uinfo, law) + sd_prime_codewords(uinfo, law) + bytes(out)
+
+    def test_accepts_the_first_jd_after_a_complemented_trn1d(self):
+        uinfo, law = 90, "pcmu"
+        rate_mask = (1 << 22) - 1
+        jd = build_jd_bits(rate_mask, phase3_16point=False,
+                           renegotiation_16point=False, max_lookahead=3)
+        wire = self._complemented_trn1d_wire(uinfo, law, 32736, jd, 4)
+        rx = V90AnalogueDownstreamPhase3Receiver(uinfo, law)
+        found = [e for e in rx.feed(wire, at=0) if e["event"] == "jd"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["scrambler_state"], "complemented-trn1d")
+        self.assertEqual(found[0]["frame_start"], 384 + 48 + 32736)      # the first copy
+        self.assertEqual(found[0]["descriptor"]["rate_mask"], rate_mask)
+
+    def test_complemented_state_is_not_tried_for_a_standard_trn1d(self):
+        uinfo, law = 83, "pcmu"
+        tx = V90DigitalPhase3Transmitter(uinfo, law)
+        wire = sd_codewords(uinfo, law) + sd_prime_codewords(uinfo, law) + tx.trn1d(2100)
+        rx = V90AnalogueDownstreamPhase3Receiver(uinfo, law)
+        rx.feed(wire, at=0)
+        self.assertEqual(rx._trn_complemented, 0)
+        self.assertEqual({c["scrambler_state"] for c in rx._jd_candidates}, {"spec"})
+
+    @unittest.skipUnless((Path(__file__).with_name("testdata")
+                          / "v90_patton3120_sd_trn1d_jd.pcmu").exists(),
+                         "private capture fixture not present")
+    def test_one_corrupt_training_sign_does_not_lose_the_first_jd(self):
+        # Review #992: one flipped TRN1d sign used to defeat the complemented path,
+        # and one just before Jd poisoned an observed-sign seed.
+        clean = (Path(__file__).with_name("testdata") / "v90_patton3120_sd_trn1d_jd.pcmu").read_bytes()
+        for at in (1533, 33269 - 10, 33269 - 1):
+            with self.subTest(flipped_octet=at):
+                wire = bytearray(clean)
+                wire[at] ^= 0x80                                  # the sign bit of a PCMU octet
+                events = V90AnalogueDownstreamPhase3Receiver(90, "pcmu").feed(bytes(wire), at=0)
+                jd = [e for e in events if e["event"] == "jd"]
+                self.assertEqual([(e["frame_start"], e["scrambler_state"]) for e in jd],
+                                 [(33269, "complemented-trn1d")])
+
+    @unittest.skipUnless((Path(__file__).with_name("testdata")
+                          / "v90_patton3120_sd_trn1d_jd.pcmu").exists(),
+                         "private capture fixture not present")
+    def test_an_rtp_gap_in_trn1d_or_jd_still_finds_jd(self):
+        # 2026-11-22: Phase 3 erasure. One lost packet anywhere from TRN1d through
+        # the first Jd copies must still yield a Jd at a true frame boundary.
+        clean = (Path(__file__).with_name("testdata") / "v90_patton3120_sd_trn1d_jd.pcmu").read_bytes()
+        cases = (
+            (10000, 160, 33269, "complemented-trn1d"),       # mid TRN1d: the first Jd as before
+            (10000, 1280, 33269, "complemented-trn1d"),      # the largest concealed gap
+            (33269 - 80, 160, 33413, "self-sync-after-erasure"),   # across the TRN1d/Jd boundary
+            (33269 + 20, 160, 33485, "self-sync-after-erasure"),   # inside the first Jd
+        )
+        for start, count, frame_start, state in cases:
+            with self.subTest(start=start, count=count):
+                rx = V90AnalogueDownstreamPhase3Receiver(90, "pcmu")
+                events = rx.feed(clean[:start], at=0)
+                concealed = rx.conceal(count, at=start)
+                self.assertIsNotNone(concealed)
+                events += concealed + rx.feed(clean[start + count:], at=start + count)
+                jd = [(e["frame_start"], e["scrambler_state"]) for e in events if e["event"] == "jd"]
+                self.assertEqual(jd, [(frame_start, state)])
+                self.assertEqual((frame_start - 33269) % 72, 0)
+                self.assertEqual(rx.concealed_codewords, count)
+
+    @unittest.skipUnless((Path(__file__).with_name("testdata")
+                          / "v90_patton3120_sd_trn1d_jd.pcmu").exists(),
+                         "private capture fixture not present")
+    def test_an_rtp_gap_that_hides_the_sd_prime_transition_is_refused(self):
+        clean = (Path(__file__).with_name("testdata") / "v90_patton3120_sd_trn1d_jd.pcmu").read_bytes()
+        rx = V90AnalogueDownstreamPhase3Receiver(90, "pcmu")
+        rx.feed(clean[:490], at=0)
+        self.assertEqual(rx.state, rx.READ_SD_PRIME)
+        self.assertIsNone(rx.conceal(160, at=490))
+        self.assertEqual(rx._next_sample, 490)                     # refused: untouched
+
+    def test_an_rtp_gap_in_dil_counts_the_codewords_as_erased(self):
+        rx = V90AnalogueDownstreamPhase3Receiver(90, "pcmu")
+        rx.state, rx._expected_dil, rx._dil_received, rx._next_sample = rx.READ_DIL, 768, 100, 1000
+        events = rx.conceal(160, at=1000)
+        self.assertEqual([(e["event"], e["erased"], e["received"]) for e in events],
+                         [("dil_codewords", 160, 260)])
+        self.assertEqual(len(events[0]["codewords"]), 160)
+        self.assertIsNone(rx.conceal(600, at=1160))                 # would run past DIL into Phase 4
+        events = rx.conceal(508, at=1160)
+        self.assertTrue(events[0]["complete"])
+        self.assertEqual(rx.state, rx.PHASE3_DONE)
+
+    def test_an_rtp_gap_near_jd_prime_is_refused(self):
+        rx = V90AnalogueDownstreamPhase3Receiver(90, "pcmu")
+        rx.state, rx._jd_history, rx._next_sample = rx.JD_FOUND, [0] * 23, 0
+        rx._caller_s_armed, rx._jd_symbols_to_finish = True, 100
+        self.assertIsNone(rx.conceal(160, at=0))                    # J'-d could lie in the gap
+        rx._jd_symbols_to_finish = 400
+        self.assertEqual(rx.conceal(160, at=0), [])
+        # 24 symbols to refill the descrambler, then on to the next frame boundary (160+24 -> 216).
+        self.assertEqual((rx._jd_symbols_to_finish, rx._jd_resync), (240, 56))
+
+    def test_an_rtp_gap_after_caller_s_but_before_jprime_can_arrive_is_erased(self):
+        # 2026-11-22 2600.network: a 40 ms gap just after Jd (caller S starting)
+        # was refused and ended the call. J'd answers S, so it can't arrive before
+        # S plus half the measured round trip; a gap before that is erasable.
+        uinfo, law = 83, "pcmu"
+        tx = V90DigitalPhase3Transmitter(uinfo, law)
+        rx = V90AnalogueDownstreamPhase3Receiver(uinfo, law)
+        rx.jprime_min_delay = 2250                                   # 4500-sample round trip / 2
+        prefix = (sd_codewords(uinfo, law) + sd_prime_codewords(uinfo, law)
+                  + tx.trn1d(2040) + tx.jd_frame(1 << 7))
+        rx.feed(prefix, at=0)
+        rx.notify_caller_s_sent(len(prefix))
+        continuation = b"".join(tx.jd_frame(1 << 7) for _ in range(40)) + tx.jprime_d()
+        for start in (5, 100, 333, 1000):
+            with self.subTest(start=start):
+                trial = copy.deepcopy(rx)
+                trial.feed(continuation[:start], at=len(prefix))
+                self.assertEqual(trial.conceal(160, at=len(prefix) + start), [])
+                events = trial.feed(continuation[start + 160:], at=len(prefix) + start + 160)
+                self.assertIn("jd_prime", [event["event"] for event in events])
+                self.assertEqual(trial.state, trial.PHASE3_DONE)
+                self.assertEqual(trial.codeword_errors, 0)
+        late = copy.deepcopy(rx)                                     # a gap where J'd may already be
+        late.feed(continuation[:2200], at=len(prefix))
+        self.assertIsNone(late.conceal(160, at=len(prefix) + 2200))
+
+    def test_a_mostly_standard_trn1d_never_tries_the_complemented_state(self):
+        uinfo, law = 83, "pcmu"
+        tx = V90DigitalPhase3Transmitter(uinfo, law)
+        wire = bytearray(sd_codewords(uinfo, law) + sd_prime_codewords(uinfo, law) + tx.trn1d(2400))
+        wire[432 + 700] ^= 0x80                                    # one bad sign in a standard TRN1d
+        rx = V90AnalogueDownstreamPhase3Receiver(uinfo, law)
+        rx.feed(bytes(wire), at=0)
+        self.assertEqual({c["scrambler_state"] for c in rx._jd_candidates}, {"spec"})
+
+    def test_spec_trn1d_jd_still_uses_the_spec_scrambler_state(self):
+        uinfo, law = 83, "pcmu"
+        tx = V90DigitalPhase3Transmitter(uinfo, law)
+        wire = (sd_codewords(uinfo, law) + sd_prime_codewords(uinfo, law)
+                + tx.trn1d(2100) + tx.jd_frame(1, max_lookahead=1))
+        events = V90AnalogueDownstreamPhase3Receiver(uinfo, law).feed(wire, at=0)
+        found = [e for e in events if e["event"] == "jd"]
+        self.assertEqual([e["scrambler_state"] for e in found], ["spec"])
+
+    @unittest.skipUnless((Path(__file__).with_name("testdata")
+                          / "v90_patton3120_sd_trn1d_jd.pcmu").exists(),
+                         "private capture fixture not present")
+    def test_captured_patton3120_jd_decodes(self):
+        # Received octets from a live call (2026-11-21): Sd, then a complemented
+        # TRN1d of 32,736 symbols, then repeated Jd. The spec state finds no Jd.
+        wire = (Path(__file__).with_name("testdata")
+                / "v90_patton3120_sd_trn1d_jd.pcmu").read_bytes()
+        events = V90AnalogueDownstreamPhase3Receiver(90, "pcmu").feed(wire, at=0)
+        names = [e["event"] for e in events]
+        self.assertEqual(names, ["sd_mark", "sd_transition", "trn1d_min_complete", "jd"])
+        self.assertEqual(events[1]["at"], 485)                           # S-bar-d (review #990)
+        self.assertEqual(events[-1]["frame_start"], 33269)               # the FIRST Jd copy
+        self.assertEqual(events[-1]["scrambler_state"], "complemented-trn1d")
+        self.assertEqual(events[-1]["descriptor"]["rate_mask"], (1 << 22) - 1)
+
+    def test_jprime_is_found_when_our_frame_phase_is_off_from_the_answerers(self):
+        # 2026-11-22 2600.network: our Jd frame phase was 25 bits off the Patton's, so J'-d's zeros fell inside a
+        # "frame" that failed its CRC, and the receiver stopped looking for J'-d for good. Both Phase 3s failed.
+        uinfo, law = 83, "pcmu"
+        for shift in (25, 40, 60):
+            with self.subTest(shift=shift):
+                tx = V90DigitalPhase3Transmitter(uinfo, law)
+                rx = V90AnalogueDownstreamPhase3Receiver(uinfo, law)
+                rx.set_expected_dil(48)
+                prefix = (sd_codewords(uinfo, law) + sd_prime_codewords(uinfo, law)
+                          + tx.trn1d(2040) + tx.jd_frame(1 << 7))
+                rx.feed(prefix, at=0)
+                rx.notify_caller_s_sent(len(prefix))
+                rx._jd_symbols_to_finish = (rx._jd_symbols_to_finish + shift) % 72 or 72   # misjudged phase
+                continuation = b"".join(tx.jd_frame(1 << 7) for _ in range(4)) + tx.jprime_d()
+                continuation += bytes([0xFF]) * 96                                  # DIL (silence here)
+                events = rx.feed(continuation, at=len(prefix))
+                names = [e["event"] for e in events]
+                self.assertIn("jd_prime", names)
+                self.assertIn(rx.state, (rx.READ_DIL, rx.PHASE3_DONE))
 
     def test_jprime_wait_accepts_more_than_sixteen_repeated_jd_frames(self):
         uinfo, law = 83, "pcmu"

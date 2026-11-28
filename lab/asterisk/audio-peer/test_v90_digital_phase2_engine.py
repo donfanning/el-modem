@@ -20,6 +20,11 @@ from v90_digital_phase2_control import Phase2Action
 
 
 class V90DigitalAnswererPhase2EngineTests(unittest.TestCase):
+    def test_the_answerer_is_the_lapm_answerer_on_a_v34_fallback(self):
+        # The calling DCE originates LAPM; a real server (Astound) answers (2026-11-21).
+        import v90_digital_phase2_engine as dpe
+        self.assertFalse(dpe.V90DigitalAnswererPhase2Engine.v42_calling_party.fget(object()))
+
     def test_optin_fallback_tx_bypasses_phase_lock_held_by_receive(self):
         engine = self.engine()
 

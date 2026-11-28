@@ -5,6 +5,7 @@ import random
 import unittest
 
 import v8
+import numpy as np
 from g711 import linear_to_ulaw, ulaw_to_linear
 
 
@@ -394,3 +395,25 @@ class InteropTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TruncatedCjTests(unittest.TestCase):
+    """CJ whose last stop bit is lost because the caller's carrier stops on it (SmartLink, 2026-11-23)."""
+
+    def received(self, tail_bits):
+        src = v8._Fsk(v8.V21_L, 2500.0)
+        src.bits = v8.build_message(v8.V8_CALL_V_SERIES, v8.V8_MOD_V34) * 3 + tail_bits
+        n = int(len(src.bits) * 8000 / 300)                     # read() consumes src.bits
+        x = np.concatenate([src.read(n), np.zeros(1600)])
+        rx = v8._FskRx(v8.V21_L)
+        rx.feed(x, keep=len(x) + 1)
+        return rx.cj()
+
+    def test_cj_with_its_final_stop_bit_cut_is_detected(self):
+        self.assertTrue(self.received((v8._octet_bits(0) * 3)[:29]))
+
+    def test_cm_alone_is_not_cj(self):
+        self.assertFalse(self.received([]))
+
+    def test_one_zero_octet_is_not_cj(self):
+        self.assertFalse(self.received(v8._octet_bits(0) + [0] * 9))

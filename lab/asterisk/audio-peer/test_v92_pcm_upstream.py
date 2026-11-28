@@ -191,6 +191,24 @@ class V92PcmUpstreamTests(unittest.TestCase):
                 self.assertEqual(back, [float(v) for v in linear])
                 self.assertEqual(rx.decode_frame(back), bits)
 
+    def test_labels_and_moduli_past_64_bits_decode_exactly(self):
+        # K = 2*(drn+17) is 64 at 42,667 bit/s and 72 at 48,000. Labels come from numpy Viterbi arrays as int64.
+        for K, moduli in ((64, (48, 48, 48, 24) * 3), (66, (60, 60, 60, 30) * 3), (72, (80, 80, 80, 40) * 3)):
+            total = 1
+            for m in moduli:
+                total *= m
+            self.assertGreaterEqual(total, 1 << K)
+            rng = random.Random(K)
+            for _ in range(50):
+                bits = [rng.randint(0, 1) for _ in range(K)]
+                ks, _ = pu.modulus_encode(bits, moduli, total, 0)
+                decoded, _ = pu.modulus_decode([np.int64(k) for k in ks], tuple(np.int64(m) for m in moduli),
+                                               total, 0, K)
+                self.assertEqual(decoded, bits)
+            prof = pu.PcmUpstreamProfile(constellations=(mulaw_levels(64, 1),), interval_set=(0,) * 12,
+                                         moduli=tuple(np.int64(m) for m in moduli), bits=K)
+            self.assertEqual(prof.total_modulus, total)
+
     def test_profile_rejects_moduli_that_do_not_fit(self):
         with self.assertRaises(ValueError):
             profile(moduli=(200,) + (40,) * 11)           # more than the 128 points

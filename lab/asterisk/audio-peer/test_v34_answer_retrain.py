@@ -24,9 +24,11 @@ class AnswerRetrainTests(unittest.TestCase):
         self.assertEqual(answerer.stage,'toneA')
         self.assertEqual(answerer._t_a,560)
         self.assertGreater(float(np.mean(signal**2)),10000)
-        for _ in range(6):answerer.rx(self.tone())
+        # Tone B for longer than an INFO0 frame and Tone A held two INFO0 frames (_first_a_reversal_samples).
+        for _ in range(12):
+            answerer.tx(160); answerer.rx(self.tone())
         self.assertEqual(answerer.stage,'wait_first_b')
-        self.assertGreaterEqual(answerer.a_rev1_t,960)
+        self.assertGreaterEqual(answerer.a_rev1_t,560+answerer._first_a_reversal_samples())
 
     def test_first_call_lost_reversal_reconditions_twice_then_fails(self):
         # No respond_to_retrain(): exercise the newly enabled first-call path.

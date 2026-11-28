@@ -201,3 +201,95 @@ class Info0RecoveryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Phase2RetrainTests(unittest.TestCase):
+    """V.34 11.2.2.2.4: no INFO1c within 2000 ms + 2 RTD of the Tone B that ended our L2 -> retrain (11.5.2.1)."""
+
+    def waiting_answerer(self, rtd_ms=200):
+        ans = v34_ans.V34Answerer()
+        ans.info0c = {'ack': 0}
+        ans._info0c_at = 0
+        ans.rtd_samples = int(rtd_ms * 8)
+        ans.stage = 'wait_b_rev'
+        ans._play(v34_ans.Silence())
+        ans._tone_b_626_rx = 0
+        return ans
+
+    def run_silence(self, ans, seconds):
+        for _ in range(int(seconds * 50)):
+            ans.tx(160)
+            ans.rx(np.zeros(160))
+
+    def test_waits_until_the_round_trip_scaled_deadline(self):
+        ans = self.waiting_answerer(rtd_ms=200)
+        self.run_silence(ans, 2.3)                       # deadline is 2.0 + 2 x 0.2 = 2.4 s
+        self.assertEqual(ans.stage, 'wait_b_rev')
+        self.run_silence(ans, 0.2)
+        self.assertTrue(any('11.2.2.2.4' in text for _, text in ans.events))
+        self.run_silence(ans, 0.1)
+        self.assertEqual(ans.stage, 'toneA')            # 70 ms of silence, then Tone A
+        out = np.concatenate([ans.tx(160) for _ in range(5)])
+        z = abs(np.sum(out * np.exp(-2j * np.pi * 2400 * np.arange(len(out)) / 8000))) * 2 / len(out)
+        self.assertGreater(z, 0.5 * ans.amp * 10 ** (-1 / 20))
+
+    def test_repeated_info0c_during_the_retrain_gets_an_acknowledging_info0a(self):
+        ans = self.waiting_answerer(rtd_ms=100)
+        self.run_silence(ans, 2.4)
+        self.assertEqual(ans.stage, 'toneA')
+        info0c = vi.InfoModulator('call', amplitude=1200, guard=False).modulate(vi.build_info0(ack=0), tail_bits=0)
+        sent = []
+        for chunk in np.array_split(np.tile(info0c, 3), max(1, 3 * len(info0c) // 160)):
+            sent.append(ans.tx(len(chunk)))
+            ans.rx(chunk)
+        for _ in range(10):
+            sent.append(ans.tx(160)); ans.rx(np.zeros(160))
+        self.assertTrue(any('repeating INFO0a' in text for _, text in ans.events))
+        frames = vi.InfoDemodulator('answer', phases=8).decode(np.concatenate(sent) / 32768 * 32768, 'info0')
+        self.assertTrue(frames)
+        self.assertEqual(frames[-1]['ack'], 1)
+
+    def test_gives_up_after_bounded_retrains(self):
+        ans = self.waiting_answerer()
+        for _ in range(v34_ans.V34Answerer.PHASE2_RETRAINS):
+            ans._phase2_retrain()
+        ans._phase2_retrain()
+        self.assertEqual(ans.stage, 'failed')
+
+    def test_a_missed_caller_b_reversal_after_l2_still_reaches_data(self):
+        call = v34_call.V34Caller(symbol_rates=[2400], data_rate=4800)
+        ans = v34_ans.V34Answerer(symbol_rates=[2400], data_rate=4800)
+        d = int(25 * 8)
+        to_ans, to_call = [np.zeros(d)], [np.zeros(d)]
+        blank_until, reached = None, None
+        for tick in range(int(30 * 50)):
+            to_ans.append(call.tx(160)); to_call.append(ans.tx(160))
+            xa = np.concatenate(to_ans)[:160]; xc = np.concatenate(to_call)[:160]
+            to_ans = [np.concatenate(to_ans)[160:]]; to_call = [np.concatenate(to_call)[160:]]
+            if blank_until is None and ans.stage == 'wait_b_rev':
+                blank_until = tick + 25                    # 500 ms: the caller's B reversal never reaches us
+            if blank_until is not None and tick < blank_until:
+                xa = np.zeros(160)
+            call.rx(xc); ans.rx(xa)
+            if call.stage == 'data' and ans.stage == 'data':
+                reached = tick * 0.02
+                break
+        texts = [text for _, text in ans.events]
+        self.assertTrue(any('11.2.2.2.4' in t for t in texts), texts[-15:])
+        self.assertIsNotNone(reached, (call.stage, ans.stage, texts[-15:]))
+
+
+class InFlightInfo0cTests(unittest.TestCase):
+    def test_only_a_frame_started_after_our_info0a_round_trip_is_a_repeat(self):
+        ans = v34_ans.V34Answerer()
+        ans.info0c = {'ack': 0}
+        ans._info0c_at = -8000
+        ans.rtd_samples = 1600                                 # 200 ms
+        frame = vi.InfoModulator('call', amplitude=1200, guard=False).modulate(vi.build_info0(ack=0), tail_bits=0)
+        ans._info0a_end_rx = 4000
+        in_flight = np.zeros(6000); in_flight[4400:4400 + len(frame)] = frame     # starts 50 ms after our INFO0a
+        ans._rx = in_flight; ans.rx_t = len(in_flight)
+        self.assertFalse(ans._info0c_repeated())
+        late = np.zeros(8000); late[6400:6400 + len(frame)] = frame               # starts 300 ms after: RTD + a frame
+        ans._rx = late; ans.rx_t = len(late); ans._info0c_rep_checked = 0
+        self.assertTrue(ans._info0c_repeated())

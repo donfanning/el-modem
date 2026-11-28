@@ -40,7 +40,8 @@ class V90AnaloguePhase3Session:
         return self.controller.start(at)
 
     def feed_downstream_g711(self, codewords, *, at: int,
-                             sequence_at: int | None = None) -> list[dict]:
+                             sequence_at: int | None = None,
+                             erasure: int = 0) -> list[dict] | None:
         """Consume contiguous G.711 chunks and react to qualified protocol events."""
         if not self.started:
             raise RuntimeError("start caller Phase 3 before feeding downstream audio")
@@ -69,11 +70,23 @@ class V90AnaloguePhase3Session:
                 self._arm_s_response(actions)
             actions_by_id[id(event)] = actions
 
-        events = self.receiver.feed(codewords, at=at, sequence_at=sequence_at,
-                                     on_event=react)
+        if codewords is None:                       # an erasure (see conceal_downstream)
+            events = self.receiver.conceal(erasure, at=at, sequence_at=sequence_at,
+                                           on_event=react)
+            if events is None:
+                return None
+        else:
+            events = self.receiver.feed(codewords, at=at, sequence_at=sequence_at,
+                                         on_event=react)
         return [{"event": event["event"], "at": event["at"],
                  "details": event, "actions": actions_by_id.get(id(event), [])}
                 for event in events]
+
+    def conceal_downstream(self, count: int, *, at: int,
+                           sequence_at: int | None = None) -> list[dict] | None:
+        """Erase ``count`` lost downstream codewords; None if the receiver's state can't."""
+        return self.feed_downstream_g711(None, at=at, sequence_at=sequence_at,
+                                         erasure=int(count))
 
     def notify_caller_s_sent(self, at: int) -> None:
         """Arm J′d parsing at the sample where caller S starts transmitting."""

@@ -70,5 +70,15 @@ class ResidentPreparationTests(unittest.TestCase):
         serve.assert_not_called()
 
 
+
+class PreimportTests(unittest.TestCase):
+    def test_the_v92_digital_session_loads_before_media(self):
+        # v90_dce_factory imports it when the answerer commits to V.92 PCM; cold, that import was 86 ms of CPU on
+        # the RTP thread (the >40 ms step in every V.92 split-gate run, 2026-11-27).
+        import sys
+        modem_dce.preimport_v34_modules()
+        for name in ('v92_digital_session', 'v92_info', 'v92_equaliser'):
+            self.assertIn(name, sys.modules)
+
 if __name__ == '__main__':
     unittest.main()

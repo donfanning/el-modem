@@ -486,3 +486,37 @@ class RetrainTriggerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(np is None, "numpy not installed")
+class PeerToneUnderOwnEchoTests(unittest.TestCase):
+    """A digital modem still sending data hears its own broadband signal as echo under the peer's retrain tone
+    (2026-11-28: our answerer, downstream echoed at 0.25, never heard the caller's Tone A)."""
+
+    def feed(self, x):
+        from v90_retrain import RetrainPreamble
+        p = RetrainPreamble("digital", initiating=False, peak=800)
+        for i in range(0, len(x), 160):
+            p.feed(x[i:i + 160])
+        return p
+
+    def test_the_peer_tone_is_heard_under_broadband_echo(self):
+        rng = np.random.default_rng(1)
+        n = np.arange(8000)
+        echo = rng.normal(0, 2000.0, len(n))                              # own data, echoed: rms ~2000
+        tone = 846 * np.sqrt(2) * np.cos(2 * np.pi * 2400 * n / 8000)     # the caller's Tone A, rms 846
+        p = self.feed(echo + tone)
+        self.assertIsNotNone(p.peer_heard_at)
+        self.assertLess(p.peer_heard_at, 2400)                            # within 0.3 s
+
+    def test_data_alone_is_not_a_tone(self):
+        rng = np.random.default_rng(2)
+        p = self.feed(rng.normal(0, 2000.0, 60 * 8000))                   # a minute of broadband data
+        self.assertIsNone(p.peer_heard_at)
+
+    def test_pcm_like_data_is_not_a_tone(self):
+        rng = np.random.default_rng(3)
+        levels = np.array([24, 80, 148, 212, 340, 524, 716, 988, 1372, 1884, 2876, 4092, 5628, 7420], float)
+        x = rng.choice(levels, 60 * 8000) * rng.choice((-1.0, 1.0), 60 * 8000)
+        p = self.feed(x)
+        self.assertIsNone(p.peer_heard_at)

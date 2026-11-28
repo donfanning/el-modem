@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import v34_tx
 import math
 import os
 from collections import deque
@@ -11,6 +12,7 @@ import numpy as np
 from v34_ans import V34Answerer
 from v42_layer import V42Layer, _Framer
 from v34_retrain_budget import RetrainBudget, observe as observe_retrain_budget
+from call_ladder import ladder_of
 
 FS = 8000
 SETUP_TIMEOUT = 90.0
@@ -19,10 +21,15 @@ SETUP_TIMEOUT = 90.0
 class V34AnswerModem(V42Layer):
     is_v32 = False
     is_v34 = True
+
+    def measured_round_trip(self):
+        """(seconds, source, resolution) from Phase 2 (11.2.1.2.4), or None: CallMeasurements' engine hook."""
+        rtd = getattr(getattr(self, "answerer", None), "rtd_samples", None) or 0
+        return (rtd / 8000, "v34 phase 2 rtde", 0.0025) if rtd else None
     capture_detect_bits = False
 
     def __init__(self, fs: int = FS, data_rate: int | None = None, min_data_rate: int = 2400,
-                 debug: bool = False, rms: float = 900.0, with_v8: bool = True,
+                 debug: bool = False, rms: float = v34_tx.NOMINAL_TX_RMS, with_v8: bool = True,
                  v8_protocols: int = 0):
         if fs != FS:
             raise ValueError("the V.34 engine runs at 8 kHz")
@@ -40,6 +47,7 @@ class V34AnswerModem(V42Layer):
         self._retrain_counts = dict(local_started=0, peer_started=0, automatic_started=0,
                                     completed=0, failed=0)
         self._retrain_budget = RetrainBudget(self.RETRAIN_MAX)
+        ladder_of(self)                                  # step 4: every rung's limit and one history
         self._retraining = False
         self._retrain_t0 = 0
         self._tone_b_run = 0
@@ -67,7 +75,12 @@ class V34AnswerModem(V42Layer):
 
     def _new_answerer(self):
         self._rate_epoch_seen = 0
+        previous = getattr(self, "answerer", None)
         answerer = V34Answerer(**self._answerer_args)
+        # A retrain replaces the DSP core; what this call's phase 3 actually measured stays known to the next J choice.
+        measured = getattr(previous, "_p3_mse_measured", None)
+        if measured is not None:
+            answerer._p3_mse_measured = measured
         # Lab-only control for reproducing asymmetric MP negotiation through
         # the real DCE/RTP path. AT+MS has one overall ceiling; this test hook
         # lowers only the answerer's answer-to-call transmit offer while
@@ -92,9 +105,19 @@ class V34AnswerModem(V42Layer):
         self._ev_seen = 0
         return answerer
 
-    def begin_v90_v34_fallback(self, info1d: dict, symbol_rate_index: int) -> None:
-        """Start the V.34 answer Phase 3 selected by a V.90 INFO1a."""
+    def begin_v90_v34_fallback(self, info1d: dict, symbol_rate_index: int, round_trip_samples: int | None = None) -> None:
+        """Start the V.34 answer Phase 3 selected by a V.90 INFO1a. ``round_trip_samples`` is the round trip V.90
+        Phase 2 measured: this core runs no Phase 2 of its own, and its timers (11.4.1.2.2 bounds our phase-4 TRN to
+        2000 ms plus the round trip) need it -- without it the bound was a bare 2 s, and Astound's phase-4 TRN, a
+        734 ms round trip away over our SIP trunk (2026-11-24), never arrived inside it."""
         self.answerer.begin_v90_v34_fallback(info1d, symbol_rate_index)
+        if round_trip_samples:
+            self.answerer.rtd_samples = int(round_trip_samples)
+        # V.90 Phase 2 already exchanged the peer's capabilities (INFO0d/INFO1d), so this V.34 core never sees an
+        # INFO0c. Retrains only need to know capabilities were retained (they restart at tone A, 11.5.2), so mark
+        # them as such; without it every retrain of a V.90 call that fell back to V.34 ended the call
+        # ("retrain has no retained INFO0c capabilities", Astound over our SIP trunk 2026-11-24).
+        self.answerer.info0c = {"retained_from": "v90-phase2", "ack": 1}
         self._phase = "p2"
         self.state = "listen"
 
@@ -107,16 +130,30 @@ class V34AnswerModem(V42Layer):
         line = abs(np.dot(x, np.exp(-2j*np.pi*1200*np.arange(n)/FS)))**2*2/n
         return line >= .9*float(np.dot(x, x))
 
+    # The caller may initiate a retrain (11.5.1.1) during training too: its phase 4 stall retrain and its retry on 4
+    # points after an undecodable 16-point MP both start in phase 4, before any connect or inside a retrain. There
+    # the caller sends only QAM (S, S-bar, PP, TRN, J, MP), so 80 ms of 1200 Hz is its tone B. Without this an
+    # El-Modem answerer never answered them and the call ran out its 45 s retrain timer (linesim V.56bis 8a).
+    TRAINING_STAGES = ("p3_tx", "p4")
+    # After our E and B1 the core is in "data" but the line only connects when the caller's B1 arrives. A caller that
+    # stalls in phase 4 there (its MP' or E lost) sends tone B to an answerer that had stopped listening, and the call
+    # ran out its 45 s retrain timer (a forced-stall probe, 2026-11-27). Inside a retrain it is the same window
+    # and the same request; the retrain budget bounds a caller that keeps asking.
+    AWAITING_CALLER_STAGES = ("data",)
+
+    def _caller_may_retrain(self) -> bool:
+        if self.connected and not self._retraining:
+            return True
+        stage = getattr(self.answerer, "stage", None)
+        return stage in self.TRAINING_STAGES or stage in getattr(self, "AWAITING_CALLER_STAGES", ())
+
     def _watch_for_caller_retrain(self, x):
         if ((os.environ.get('V34_CALLER_RETRAIN') != '1'
                 and not getattr(self.answerer, '_connected_rate_enabled', False))
-                or not self.connected or self._retraining):
+                or not self._caller_may_retrain()):
             return
         self._tone_b_run = self._tone_b_run+len(x) if self._is_tone_b(x) else 0
         if self._tone_b_run < .080*FS:
-            return
-        if self._retrain_budget.used >= self.RETRAIN_MAX:
-            self._fail(f'caller retrained again (after {self._retrains} retrains)')
             return
         # Keep the original ceiling and exchanged INFO0 capabilities. Replace
         # only the DSP core: LAPM queues, sequence numbers and DCD remain alive.
@@ -124,27 +161,70 @@ class V34AnswerModem(V42Layer):
         if info0c is None:
             self._fail('caller retrain has no retained INFO0c capabilities')
             return
-        self._retrain_budget.take()
+        if self._ladder.admit_retrain('caller initiated a retrain', t=self._t / self.fs,
+                                      peer_after_stable=self._peer_retrain_after_stable_data()) is None:
+            self._fail(f'caller retrained again (after {self._retrains} retrains)')
+            return
         self._retrains += 1
         self._retrain_counts['peer_started'] += 1
         self._retraining, self._retrain_t0 = True, self._t
         self._tone_b_run = 0
-        self._ev(f'caller initiated a retrain: answering it, retrain {self._retrain_budget.used}/{self.RETRAIN_MAX} (total {self._retrains}) (the V.42 link stays up)')
+        self._ev(f'caller initiated a retrain: answering it, retrain {self._retrain_budget.used}/{self.RETRAIN_MAX} (total {self._retrains})'
+                 + (' (the V.42 link stays up)' if self.connected else ' (before the first connect)'))
         self.answerer = self._new_answerer()
         self.answerer.respond_to_retrain(info0c)
+
+    def _peer_retrain_after_stable_data(self) -> bool:
+        """See V34Modem._peer_retrain_after_stable_data: answer a caller retrain once the last one completed and data
+        mode has held for the budget's stable period; a caller looping without stabilising still exhausts it."""
+        done = getattr(self, "_retrain_done_t", None)
+        return (not self._retraining and done is not None
+                and (self._t - done) / self.fs >= self._retrain_budget.stable_seconds)
+
+    def _b1_retrain(self, why: str) -> bool:
+        """Our receiver could not qualify the caller's B1 (V.34 11.5.1.1): retrain, offering one step (2400 bit/s) less
+        in our receive direction, instead of ending the call. False when the budget or the capabilities say no."""
+        info0c = getattr(self.answerer, "info0c", None)
+        if info0c is None:
+            return False
+        tx = getattr(self.answerer, "data_rate", None)
+        rx = getattr(self.answerer, "rx_rate", None)
+        q = getattr(self.answerer, "rx_qualification", None) or {}
+        import v34_rate_select
+        new = v34_rate_select.rate_after_b1(q.get("held_out_nmse"), getattr(self.answerer, "call_baud", None), rx or 0,
+                                            **v34_rate_select.trn_args(self.answerer, "answer"))
+        if tx and new:
+            try:
+                from v34_negotiation import directional_offer
+                directional_offer(self.answerer._local_mp, "answer", (tx, new))
+                self._rate_fallback_rates = (tx, new)
+            except (ValueError, KeyError, AttributeError):
+                new = None
+        # A retrain that lowers the rate always makes progress, so a few run beyond the shared budget.
+        if self._ladder.admit_retrain(why, t=self._t / self.fs, lowers_rate=bool(tx and new),
+                                      max_stepdowns=v34_rate_select.B1_STEPDOWNS) is None:
+            return False
+        self._retrains += 1
+        self._retrain_counts['automatic_started'] += 1
+        self._retraining, self._retrain_t0 = True, self._t
+        self._tone_b_run = 0
+        self._ev(f"{why}: retrain {self._retrain_budget.used}/{self.RETRAIN_MAX} (total {self._retrains})"
+                 + (f", offering {new} bit/s receive (was {rx}; B1 NMSE {q.get('held_out_nmse')})" if tx and new else ""))
+        self.answerer = self._new_answerer()
+        self.answerer.begin_retrain(info0c)
+        return True
 
     def request_retrain(self, reason='host requested full retrain'):
         """Bounded 11.5.2.1 initiation retaining LAPM and queued bytes."""
         if not self.connected or self._retraining:
             raise RuntimeError('not in connected data mode')
-        if self._retrain_budget.used >= self.RETRAIN_MAX:
-            self._fail(f'{reason} (after {self._retrains} retrains)')
-            return
         info0c = self.answerer.info0c
         if info0c is None:
             self._fail('retrain has no retained INFO0c capabilities')
             return
-        self._retrain_budget.take()
+        if self._ladder.admit_retrain(reason, t=self._t / self.fs) is None:
+            self._fail(f'{reason} (after {self._retrains} retrains)')
+            return
         self._retrains += 1
         self._retrain_counts['local_started'] += 1
         self._retraining, self._retrain_t0 = True, self._t
@@ -152,6 +232,10 @@ class V34AnswerModem(V42Layer):
         self._ev(f'{reason}: retrain {self._retrain_budget.used}/{self.RETRAIN_MAX} (total {self._retrains}) (the V.42 link stays up)')
         self.answerer = self._new_answerer()
         self.answerer.begin_retrain(info0c)
+
+    @property
+    def _ladder(self):
+        return ladder_of(self)
 
     @property
     def connected(self) -> bool:
@@ -243,13 +327,19 @@ class V34AnswerModem(V42Layer):
         # Preserve existing direct callers of the older answerer-only name.
         self.note_concealed_rx(n)
 
+    def prime_info0c_preroll(self, pcm: bytes, *, rx_at: int) -> bool:
+        """Hand the chain's pre-Phase-2 receive history to the answerer core (see V34Answerer.prime_info0c_history)."""
+        if self._phase != "p2" or not pcm:
+            return False
+        return self.answerer.prime_info0c_history(np.frombuffer(pcm, dtype="<i2"), rx_at=rx_at)
+
     def feed_pcm(self, pcm: bytes) -> bytes:
         x = np.frombuffer(pcm, dtype="<i2")
         concealed = getattr(self, "_conceal_pending", 0)
         self._conceal_pending = 0
         if len(x) == 0:
             return b""
-        if self.connected and not self._retraining:
+        if self._caller_may_retrain():
             self._watch_for_caller_retrain(x.astype(float))
         if self._phase == "failed":return b""
         if self.receive_dsp is not None:x=self.receive_dsp.process(x)
@@ -288,13 +378,21 @@ class V34AnswerModem(V42Layer):
             if reason and not self._retraining:
                 self.request_retrain('connected rate failed: ' + reason)
                 return b''
+            if self.state == "data" and not self._retraining:
+                lost = self.v42_receive_lost()
+                if lost:
+                    self.request_retrain(lost)
+                    return b""
             if getattr(self.answerer, "failed_reason", None):
+                if getattr(self.answerer, "b1_failed", False) and self._b1_retrain(self.answerer.failed_reason):
+                    return b""
                 self._fail(self.answerer.failed_reason)
                 return b""
             if self._retraining:
                 if self.answerer.stage == "data" and self.answerer._rx_state is not None:
                     self._retraining = False
                     self._retrain_counts['completed'] += 1
+                    self._retrain_done_t = self._t
                     self.bit_rate = self.answerer.data_rate
                     self.rx_bit_rate = self.answerer.rx_rate
                     self.set_v42_rate(self.bit_rate)
@@ -315,6 +413,7 @@ class V34AnswerModem(V42Layer):
         return out
 
     def _fail(self, why: str) -> None:
+        self._ladder.clear_down(why, t=self._t / self.fs)
         if self._retraining:
             self._retrain_counts['failed'] += 1
             self._retraining = False

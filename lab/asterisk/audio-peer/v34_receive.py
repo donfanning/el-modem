@@ -149,12 +149,22 @@ def refine_taps(receiver, windows, observed, prior, *, fit_symbols=None,
     A=np.asarray(windows)[:first]
     ridge=float(ridge_scale)*float(np.linalg.norm(A,ord=2)**2)
     normal=A.conj().T@A+ridge*np.eye(A.shape[1])
+    # Half a B1 is 60-64 symbols. With fewer rows than taps (an equalizer widened for a dispersive line: span 62 is
+    # 124 taps) the least-squares refit is underdetermined and only the ridge holds it: it reproduces the fitted
+    # half and is wrong everywhere else (V.56bis 7a: phase-4 TRN NMSE 0.010, B1 held-out 0.18 with 153 errors). There
+    # the phase-4 taps, trained on ~1500 TRN symbols, keep their shape and only one complex gain is refitted.
+    gain_only=A.shape[0]<=A.shape[1]
+    Ap=A@np.asarray(prior) if gain_only else None
     def fit(log_energy):
         energy=math.exp(log_energy)
         ref=projection(receiver.linear,energy) if receiver.profile.nonlinear else receiver.linear
         g=np.vdot(ref[:first],observed[:first])/np.vdot(ref[:first],ref[:first])
         target=g*ref[:first]
-        taps=np.linalg.solve(normal,A.conj().T@target+ridge*prior)
+        if gain_only:
+            c=np.vdot(Ap,target)/max(float(np.vdot(Ap,Ap).real),1e-30)
+            taps=c*np.asarray(prior)
+        else:
+            taps=np.linalg.solve(normal,A.conj().T@target+ridge*prior)
         error=float(np.mean(abs(A@taps-target)**2)/np.mean(abs(target)**2))
         return error,taps
     if not receiver.profile.nonlinear:
@@ -739,6 +749,7 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
             record_total_timing()
             receiver.diagnostics['initialization_timing_cpu_ns'] = init_timing
         engine.rx_qualification={**receiver.diagnostics,'reason':str(exc)}
+        engine.b1_failed=True
         engine.failed_reason=str(exc)
         return False
     yield False
@@ -759,7 +770,14 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         and not any(state) and shift==margin)
     engine._dbg_b1=(observed.copy(),ref.copy(),g)
     engine._ev(f"B1: errors={receiver.diagnostics['bit_errors']} held-out NMSE={receiver.diagnostics['held_out_nmse']:.6g}")
+    rcv = getattr(engine, "_p4rcv", None)
+    if rcv is not None and getattr(rcv, "trn_errors", None):
+        end = rcv.trn_end if rcv.trn_end is not None else None
+        windows = [(a, b, rcv.trn_nmse(a, b)) for a, b in ((128, 384), (384, 768), (768, end)) if b is None or a < b]
+        engine._ev("phase-4 TRN NMSE (calibration, symbols): "
+                   + ", ".join(f"{a}-{b or 'end'} {v:.5g}" for a, b, v in windows if v is not None))
     if not receiver.diagnostics['qualified']:
+        engine.b1_failed=True                 # V34Modem retrains on this (11.5.1.1) instead of ending the call
         engine.failed_reason='B1 receive qualification failed'
         return False
     eq.h=(refined_h if refined_h is not None else eq.h)/g

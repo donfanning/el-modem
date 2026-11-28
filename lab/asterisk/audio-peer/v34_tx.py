@@ -13,6 +13,15 @@ import math
 import numpy as np
 
 FS = 8000
+# Transmit level. V.2 (11/88) 2.3(i): the one-minute mean power on the switched network shall not exceed -13 dBm0,
+# 2.3(ii) instantaneous power no more than a 0 dBm0 sine. 0 dBm0 is 16,141 rms on 16-bit PCM (a full-scale sine is
+# +3.14 dBm0, the G.711 convention; lab/V22_LEVEL_DECISION_2026_10_11.md). V.34 sent 900 rms (-24.9 dBm0) since the
+# first import: 11.4 dB under the cap, so against fixed noise every line read that much worse (linesim, -50 dBm0
+# added noise: 25 dB SNR and 21600 where 36 dB was there to have). -13.5 dBm0 keeps V.22's margin under the cap and
+# leaves 16 dB to the 0 dBm0 peak limit; the answerer's INFO0/INFO1 power reduction still applies on top.
+ZERO_DBM0_RMS = 32768.0 / math.sqrt(2.0) * 10 ** (-3.14 / 20.0)
+NOMINAL_TX_DBM0 = -13.5
+NOMINAL_TX_RMS = ZERO_DBM0_RMS * 10 ** (NOMINAL_TX_DBM0 / 20.0)
 P0 = complex(1, 1)
 ROT_CW = {0: 1, 1: -1j, 2: -1, 3: 1j}                      # clockwise rotation by n * 90 degrees
 # 16-point constellation: labels 0..3 of the quarter superconstellation (Figure 5), each rotated by

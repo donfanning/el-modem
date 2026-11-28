@@ -188,7 +188,7 @@ class CpdTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build(constellations=[[10, 20], [], [5]], interval_sets=(0, 0, 2, 0, 0, 2))
         with self.assertRaises(ValueError):
-            self.build(constellations=[list(range(1, 66))], interval_sets=(0,) * 6)
+            self.build(constellations=[list(range(1, 130))], interval_sets=(0,) * 6)   # 129 > 128
         with self.assertRaises(ValueError):
             self.build(drn=20)
         with self.assertRaises(ValueError):
@@ -235,3 +235,31 @@ class CpdGainTests(unittest.TestCase):
             cp.with_cpd_gain(bits, 0)
         with self.assertRaises(ValueError):
             cp.with_cpd_gain(cp.build_cpu(drn=22, constellations=[UCODES_A], interval_sets=(0,) * 6), 261)
+
+
+class CpdLargeSetTests(unittest.TestCase):
+    """A set lists up to 128 positive points (LC). Capping LC at 64 rejected Astound's CRC-valid 45,333 bit/s CPd
+    (moduli 66, LC 66) and stalled its renegotiation for 45 s (2026-11-21)."""
+
+    def test_a_66_point_set_round_trips(self):
+        points = tuple(range(24, 24 + 66 * 4, 4))
+        bits = cp.build_cpd(drn=17, gain4=0x4000, interval_sets=(0,) * 6, constellations=[points],
+                            moduli=(66, 66, 66, 33) * 3)
+        parsed = cp.parse_cpd(bits)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["constellations"][0], points)
+        self.assertEqual(parsed["drn"], 17)
+
+    def test_more_than_128_points_is_still_rejected(self):
+        with self.assertRaises(ValueError):
+            cp.build_cpd(drn=17, gain4=0x4000, interval_sets=(0,) * 6, constellations=[tuple(range(1, 130))])
+
+    @unittest.skipUnless((__import__("pathlib").Path(__file__).with_name("testdata")
+                          / "v92_astound_cpd_45333.bits").exists(), "private capture fixture not present")
+    def test_the_captured_astound_cpd_parses(self):
+        from pathlib import Path
+        bits = [int(c) for c in (Path(__file__).with_name("testdata") / "v92_astound_cpd_45333.bits").read_text().strip()]
+        parsed = cp.parse_cpd(bits)
+        self.assertIsNotNone(parsed)
+        self.assertEqual((parsed["drn"], parsed["moduli"][:4]), (17, (66, 66, 66, 33)))
+        self.assertEqual(len(parsed["constellations"][0]), 66)

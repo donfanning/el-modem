@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """V42Layer: two engines wired bit-for-bit, one calling and one answering."""
+import os
 import unittest
+from unittest import mock
 import time
 from collections import deque
 from unittest.mock import patch
@@ -86,6 +88,7 @@ class V42LayerTests(unittest.TestCase):
         answerer.start_v42(False, rate=9600)
         self.assertFalse(answerer._v42_ever_established)
 
+    @mock.patch.dict(os.environ, {"V42_XID_COMPACT": "0"})     # TEST is advertised only by the full XID
     def test_test_loopback_primitive_is_exposed_through_control_function_layer(self):
         caller, answerer = BitEngine(), BitEngine()
         caller.start_v42(True, rate=9600)
@@ -649,11 +652,12 @@ class V42LayerTests(unittest.TestCase):
         self.assertEqual(bytes(b.out),b'direct originator payload')
 
     def test_answerer_flags_without_establishment_still_have_finite_deadline(self):
+        # Finite still; but a caller in flags runs V.42, so the end is a release, never raw data (2026-11-22).
         from v42_lapm import FLAG_BITS
         b=BitEngine();b.start_v42(False,rate=9600,establish_seconds=2.)
         for i in range(9600*3):
             b.v42_rx_bits([FLAG_BITS[i%8]]);b.v42_tx_bit()
-        self.assertEqual(b.v42_mode,'failed')
+        self.assertEqual(b.v42_mode,'lost')
 
     def test_isolated_flags_do_not_extend_raw_detection_deadline(self):
         from v42_lapm import FLAG_BITS
@@ -718,7 +722,7 @@ class V42LayerTests(unittest.TestCase):
         a, b = BitEngine(), BitEngine()
         a.start_v42(True, rate=9600)                 # the peer never starts V.42
         a.v42_feed_bytes(b"raw data please\r\n")
-        pump(a, b, 9600 * 3)
+        pump(a, b, 9600 * 6)                         # a silent peer: T400 plus the 4 s unmeasured-round-trip bound
         self.assertEqual(a.v42_mode, "failed")
         self.assertIn(b"raw data please\r\n", bytes(b.out))
 
@@ -787,9 +791,40 @@ class DetectionWindowTests(unittest.TestCase):
         delayed_pump(a, b, 9600 * 9, int(one_way_seconds * 9600))
         return a, b
 
-    def test_a_return_trip_longer_than_the_default_window_fails_without_the_extension(self):
-        a, b = self.run_delayed(0.5, extra=0.0)              # ADP is back after about 1.0 s, beyond T400
+    def test_a_silent_peers_late_adp_is_caught_without_any_extension(self):
+        # 2026-11-22: no knob. The ADP is back after about 1.0 s, beyond T400; the peer sent only marks before it,
+        # so detection keeps listening (up to the round-trip bound) and catches it.
+        a, b = self.run_delayed(0.5, extra=0.0)
+        self.assertEqual((a.v42_mode, b.v42_mode), ("lapm", "lapm"))
+
+    def text_peer(self, text):
+        a, b = BitEngine(), BitEngine()
+        a.start_v42(True, rate=9600)
+        b.v42_mode = "off"
+        b._plain_feed_bytes(text)
+        return a, b
+
+    def test_a_peer_that_talks_without_an_adp_still_falls_back_at_t400(self):
+        a, b = self.text_peer(b"\r\nWelcome. login: " * 4)
+        delayed_pump(a, b, int(9600 * 1.2), int(0.05 * 9600))
+        self.assertEqual(a.v42_mode, "failed")                  # within T400 plus a little, not the 4 s bound
+
+    def test_a_silent_peer_without_v42_falls_back_at_the_round_trip_bound(self):
+        a, b = self.text_peer(b"")
+        delayed_pump(a, b, int(9600 * 4.5), int(0.05 * 9600))
+        self.assertEqual(a.v42_mode, "detect")                  # still listening inside T400 + 4 s
+        delayed_pump(a, b, int(9600 * 0.6), int(0.05 * 9600))
         self.assertEqual(a.v42_mode, "failed")
+
+    def test_a_caller_hearing_flag_fill_enters_the_protocol_phase_without_an_adp(self):
+        a = BitEngine()
+        a.start_v42(True, rate=9600)
+        flags = [0, 1, 1, 1, 1, 1, 1, 0] * 40
+        for _ in range(100):
+            a.v42_tx_bit()
+        a.v42_rx_bits(flags)
+        self.assertEqual(a._v42._phase, "protocol")
+        self.assertIn("peer idles in V.42 flags without our seeing its ADP: beginning the protocol phase", a._v42.events)
 
     def test_default_detection_deadline_is_v42_t400(self):
         engine = BitEngine(rate=9600)
@@ -847,7 +882,7 @@ class DetectionWindowTests(unittest.TestCase):
         a = BitEngine()
         a.v42_detect_extra_seconds = 1.5
         a.start_v42(True, rate=9600)
-        for _ in range(9600 * 6):
+        for _ in range(9600 * 7):                    # silent peer: T400 2.25 s plus the 4 s unmeasured-round-trip bound
             a.v42_tx_bit()
             a.v42_rx_bits([1])
         self.assertEqual(a.v42_mode, "failed")
@@ -863,6 +898,183 @@ class DetectionWindowTests(unittest.TestCase):
         self.assertAlmostEqual(modem.v42_detect_extra_seconds, 0.4875 + V34Modem.V42_RX_LAG_MARGIN_S)
         with patch.dict(os.environ, {"V42_DETECT_EXTRA_S": "0"}):
             self.assertEqual(modem.v42_detect_extra_seconds, 0.0)
+
+
+class PeerFlagFillTests(unittest.TestCase):
+    """2026-11-22: a Patton 3120 idled in V.42 flags while our XIDs never reached it; the establish deadline then
+    fell back to raw data and the DTE got 36 KB of flags. A peer in flags runs V.42: never fall back to raw."""
+
+    FLAG = [0, 1, 1, 1, 1, 1, 1, 0]
+
+    def link(self):
+        from v90_lapm import V90LapmLink
+        return V90LapmLink(rate=2400, calling_party=True, detect=False)
+
+    def run_bits(self, lapm, seconds, rx):
+        for _ in range(int(seconds * 2400 / 240)):
+            lapm.read_tx_bits(240)
+            lapm.feed_line_bits(rx(240))
+
+    def test_flags_from_the_peer_hold_off_the_raw_fallback_until_n400_then_release(self):
+        lapm = self.link()
+        self.run_bits(lapm, 12.0, lambda n: (self.FLAG * (n // 8 + 1))[:n])
+        self.assertTrue(lapm._v42.peer_flag_fill)
+        self.assertTrue(lapm._v42.peer_unanswering)
+        self.assertEqual(lapm.v42_mode, "detect")                     # 12 s in (the old fixed deadline), still trying
+        for _ in range(200):
+            if lapm.v42_mode != "detect":
+                break
+            self.run_bits(lapm, 1.0, lambda n: (self.FLAG * (n // 8 + 1))[:n])
+        self.assertEqual(lapm.v42_mode, "lost")                       # N400, then release: never raw data
+
+    def test_marks_from_the_peer_still_fall_back_at_the_deadline(self):
+        lapm = self.link()
+        # The deadline is N400 + 1 rounds of T401 (step 2: a count of a measured unit), not a fixed 10 s.
+        self.run_bits(lapm, lapm._v42_window_seconds() + 2.0, lambda n: [1] * n)
+        self.assertFalse(lapm._v42.peer_flag_fill)
+        self.assertEqual(lapm.v42_mode, "failed")
+
+    def test_random_data_is_not_flag_fill(self):
+        import random
+        rng = random.Random(5)
+        lapm = self.link()
+        self.run_bits(lapm, 4.0, lambda n: [rng.getrandbits(1) for _ in range(n)])
+        self.assertFalse(lapm._v42.peer_flag_fill)
+
+    def test_an_answerer_hearing_the_callers_flags_does_not_fall_back_to_raw(self):
+        from v90_lapm import V90LapmLink
+        lapm = V90LapmLink(rate=2400, calling_party=False, detect=False)
+        self.run_bits(lapm, lapm._v42_window_seconds() + 2.0, lambda n: (self.FLAG * (n // 8 + 1))[:n])
+        self.assertTrue(lapm._v42.peer_flag_fill)
+        self.assertEqual(lapm.v42_mode, "lost")                       # past its deadline: released, not raw
+
+    def test_restarting_establishment_resets_the_retry_count(self):
+        lapm = self.link()
+        self.assertFalse(lapm.v42_restart_establishment())             # nothing sent yet
+        self.run_bits(lapm, 6.0, lambda n: (self.FLAG * (n // 8 + 1))[:n])
+        lapm._v42._tries = 7                                          # well into N400
+        self.assertTrue(lapm.v42_restart_establishment())
+        self.assertEqual(lapm._v42._tries, 0)
+        self.assertIn("establishment restarted after a physical-layer change", lapm._v42.events)
+
+
+class ReceivePathLostTests(unittest.TestCase):
+    """V.8 agreed LAPM; the peer's LAPM never decodes and the received bits are scrambler noise: retrain."""
+
+    def run_link(self, received, seconds=20, direct=True):
+        a = BitEngine(9600)
+        a.start_v42(calling_party=True, detect=not direct, frame_size=128)
+        reasons = []
+        for _ in range(seconds * 9600 // 96):
+            for _ in range(96):
+                a.v42_tx_bit()
+            a.v42_rx_bits(received(96))
+            why = a.v42_receive_lost()
+            if why:
+                reasons.append(why)
+        return a, reasons
+
+    def test_noise_with_no_valid_frame_across_three_t401_rounds_asks_for_a_retrain(self):
+        import random
+        rnd = random.Random(5)
+        a, reasons = self.run_link(lambda n: [rnd.getrandbits(1) for _ in range(n)])
+        self.assertTrue(reasons)
+        self.assertIn("receive path lost", reasons[0])
+        self.assertIn("3 T401 rounds", reasons[0])
+        self.assertLess(len(reasons), 4)                  # once per episode of three T401 rounds, not every poll
+
+    def test_a_peer_idling_in_marks_or_flags_is_not_lost(self):
+        a, reasons = self.run_link(lambda n: [1] * n)                        # marks: LAPM not started yet
+        self.assertEqual(reasons, [])
+        flag = [0, 1, 1, 1, 1, 1, 1, 0]
+        a, reasons = self.run_link(lambda n: (flag * (n // 8 + 1))[:n])      # flags (75 % ones)
+        self.assertEqual(reasons, [])
+
+    def test_too_few_received_bits_are_not_evidence(self):
+        # Three T401 rounds pass with almost nothing received: "half ones" from a handful of bits says nothing
+        # about the receive path (review-11-27). The floor is three maximum-length frames.
+        sent = [False]
+        def sparse(n):
+            if sent[0]:
+                return []
+            sent[0] = True
+            return [0, 1]
+        a, reasons = self.run_link(sparse)
+        self.assertGreaterEqual(a._v42.stats["t401_expiries"], 3)
+        self.assertEqual(reasons, [])
+
+    def test_without_a_v8_lapm_agreement_detection_decides_instead(self):
+        import random
+        rnd = random.Random(5)
+        a, reasons = self.run_link(lambda n: [rnd.getrandbits(1) for _ in range(n)], direct=False)
+        self.assertEqual(reasons, [])
+
+    def test_a_valid_frame_from_the_peer_ends_the_watch(self):
+        a, b = BitEngine(9600), BitEngine(9600)
+        a.start_v42(calling_party=True, detect=False, frame_size=128)
+        b.start_v42(calling_party=False, detect=False, frame_size=128)
+        pump(a, b, 9600 * 2)
+        self.assertEqual(a.v42_mode, "lapm")
+        self.assertIsNone(a.v42_receive_lost())
+
+
+
+class EstablishedReceiveLostTests(unittest.TestCase):
+    """Established LAPM whose every received frame now fails its FCS (a degraded receiver after a retrain)."""
+
+    def established(self):
+        a, b = BitEngine(9600), BitEngine(9600)
+        a.start_v42(calling_party=True, detect=False, frame_size=128)
+        b.start_v42(calling_party=False, detect=False, frame_size=128)
+        pump(a, b, 9600 * 2)
+        self.assertEqual((a.v42_mode, b.v42_mode), ("lapm", "lapm"))
+        return a, b
+
+    def run_damaged(self, a, b, seconds, damage):
+        import random
+        rnd = random.Random(7)
+        reasons = []
+        for _ in range(seconds * 9600 // 96):
+            ta = [a.v42_tx_bit() for _ in range(96)]
+            tb = [b.v42_tx_bit() for _ in range(96)]
+            if damage:
+                tb = [bit ^ (rnd.random() < 0.02) for bit in tb]   # every frame b sends arrives damaged
+            a.out += a.v42_rx_bits(tb)
+            b.out += b.v42_rx_bits(ta)
+            why = a.v42_receive_lost()
+            if why:
+                reasons.append(why)
+        return reasons
+
+    def test_every_frame_damaged_on_an_established_link_asks_for_a_retrain(self):
+        a, b = self.established()
+        b.v42_feed_bytes(bytes(range(256)) * 40)
+        reasons = self.run_damaged(a, b, 20, damage=True)
+        self.assertTrue(reasons)
+        self.assertIn("established link", reasons[0])
+        self.assertLess(len(reasons), 6)                          # once per episode, not every poll
+
+    def test_our_own_retransmission_backoff_does_not_postpone_it(self):
+        # Line simulator 2026-11-28: a 1.5 dB fade in 0.6 s lost the V.34 caller's receiver while it was sending too;
+        # its unacknowledged I frames backed T401 off 50,400 -> 806,400 bits, and 3 x the backed-off T401 ran ahead
+        # of the received bits for the rest of the call (136 FCS errors, no retrain).
+        a, b = self.established()
+        a.v42_feed_bytes(bytes(range(256)) * 80)
+        b.v42_feed_bytes(bytes(range(256)) * 80)
+        reasons = self.run_damaged(a, b, 30, damage=True)
+        link = a._v42
+        self.assertGreater(link._t401_effective_bits(), link._t401_bits)     # our timer did back off
+        self.assertTrue(reasons)
+        self.assertIn("established link", reasons[0])
+
+    def test_an_idle_peer_is_not_lost(self):
+        a, b = self.established()
+        self.assertEqual(self.run_damaged(a, b, 20, damage=False), [])
+
+    def test_a_clean_busy_link_is_not_lost(self):
+        a, b = self.established()
+        b.v42_feed_bytes(bytes(range(256)) * 40)
+        self.assertEqual(self.run_damaged(a, b, 20, damage=False), [])
 
 if __name__ == "__main__":
     unittest.main()

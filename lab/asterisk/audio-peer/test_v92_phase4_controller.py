@@ -188,6 +188,27 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(side.diagnostic_metadata["cpd_constellation"]["level_gaps"],
                          [196, 200, 224, 272, 256, 256, 256, 224, 256])
 
+    def test_adaptive_cpd_with_1_over_lu_designs_to_the_measured_lu(self):
+        # V.92: design for mean-square(G x prefilter output) = 1, the analogue modem's desired power. With G = 1/LU
+        # the budget follows the measured LU (Astound's 40,000 ran at ~0.94 LU, 2026-11-27), not below the fixed cap.
+        for law in ("pcmu", "pcma"):
+            rates = {}
+            for lu in (1000.0, 4000.0):
+                with self.subTest(law=law, lu=lu):
+                    side = ctl.digital_side(
+                        profile(law), law, drn=1, empty_precoder_policy="omit", b1u_rx_mode="trn2u-fit-viterbi",
+                        cpd_constellation_mode="adaptive", cpd_gain4=None)
+                    side._decoder.eq_residual, side._decoder.fit_target_rms = 0.009, 1.0
+                    side._decoder.lu = lu
+                    side._build_cp(False)
+                    final = side.diagnostic_metadata["cpd_constellation"]
+                    self.assertTrue(final["final"])
+                    budget = max(lu, ctl.ADAPTIVE_MAX_RMS)           # never below the validated cap
+                    self.assertEqual(final["max_rms"], budget)
+                    self.assertLessEqual(final["rms"], budget)
+                    rates[lu] = final["rate_bps"]
+            self.assertGreaterEqual(rates[4000.0], rates[1000.0])
+
     def test_adaptive_cpd_designs_from_the_trn2u_fit_with_peer_safe_moduli(self):
         import v34_g711
         for law in ("pcmu", "pcma"):
@@ -779,10 +800,10 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(d.lu_gain4, gain4)
                 self.assertEqual(d.diagnostic_metadata["cpd_gain"]["gain4"], gain4)
                 self.assertEqual(v92_cp.parse_cpd(d._build_cp(False))["gain"], gain4 / 65536 / 4)
-                # analogue_side's LU is 2000: the line carries the CPd points times G*LU, about 1 (LU as
-                # measured over the G.711-quantised TRN2u)
-                self.assertAlmostEqual(a.upstream_scale, gain4 / 65536 / 4 * 2000.0)
-                self.assertAlmostEqual(a.upstream_scale, 1.0, delta=0.03)
+                # The line carries the CPd points times G times the TRN2u level as it left the codec (measured on the
+                # analogue side's own output, the level the digital side measured), so very nearly 1. With the nominal
+                # LU it was off by the TRN2u rounding (2.6 % at LU 1000: Astound's 44,000 top points on neighbours).
+                self.assertAlmostEqual(a.upstream_scale, 1.0, delta=0.01)
 
     def test_a_fixed_cpd_gain_is_sent_as_given(self):
         side = ctl.digital_side(profile("pcmu"), "pcmu", cpd_gain4=0x0300)
@@ -965,6 +986,87 @@ class UpstreamRateMarginTests(unittest.TestCase):
                 np.testing.assert_allclose(np.abs(received - target), best)
                 self.assertLess(np.mean(np.abs(received - target)), np.mean(np.abs(plain - target)))
 
+    # Astound's 44,000 upstream constellation (CPd, 2026-11-19): from 1884 up it takes every G.711 level.
+    C44 = (24, 80, 148, 212, 276, 340, 396, 460, 524, 588, 652, 716, 780, 844, 924, 988, 1052, 1116, 1180, 1244,
+           1308, 1372, 1436, 1500, 1564, 1628, 1692, 1756, 1820, 1884, 1980, 2108, 2236, 2364, 2492, 2620, 2748, 2876,
+           3004, 3132, 3260, 3388, 3516, 3644, 3772, 3900, 4092, 4348, 4604, 4860, 5116, 5372, 5628, 5884, 6140, 6396,
+           6652, 6908, 7164, 7420)
+
+    def _path_bit_errors(self, margin):
+        """Bit errors of 44,000 data sent through a 1.19 digital gain with pad-aware samples, read by an ideal far
+        receiver. The prefilter is the gain's inverse two samples late, with a later tap the receiver removes."""
+        gain = 1.19
+        z2 = (0.0, 0.0, 1 / gain, 0.002)
+        prof = pu.PcmUpstreamProfile(constellations=(self.C44,), interval_set=(0,) * 12,
+                                     moduli=(60, 60, 60, 30) * 3, bits=66, prefilter_z2=z2)
+        landing = ctl.pad_landing(gain, "pcmu", 1.0) if margin else None
+        tx = pu.PcmUpstreamTransmitter(prof, landing=landing, landing_margin=margin)
+        rng = np.random.default_rng(5)
+        frames = [[int(b) for b in rng.integers(0, 2, 66)] for _ in range(151)]
+        v = np.asarray([s for bits in frames for s in tx.encode_frame(bits)])    # the last frame flushes the delay
+        frames = frames[:-1]
+        received = v34_g711.roundtrip(np.rint(np.asarray(ctl.pad_aware_samples(v, gain, "pcmu")) * gain), "pcmu")
+        x = np.zeros(len(v) - 2)
+        for n in range(len(x)):
+            x[n] = received[n + 2] / gain / z2[2] - (z2[3] / z2[2] * x[n - 1] if n else 0.0)
+        rx = pu.PcmUpstreamReceiver(prof)
+        errors = 0
+        for k, bits in enumerate(frames):
+            try:
+                got = rx.decode_frame(list(x[12 * k:12 * k + 12]))
+            except ValueError:
+                return None
+            errors += sum(a != b for a, b in zip(got, bits))
+        return errors
+
+    def test_landing_choice_carries_44000_through_the_path_gain(self):
+        plain = self._path_bit_errors(0.0)
+        self.assertTrue(plain is None or plain > 100)
+        self.assertEqual(self._path_bit_errors(0.7), 0)
+
+    def test_landing_is_off_by_default_and_bounded(self):
+        prof = pu.PcmUpstreamProfile(constellations=(self.C44,), interval_set=(0,) * 12,
+                                     moduli=(60, 60, 60, 30) * 3, bits=66)
+        bits = [int(b) for b in np.random.default_rng(1).integers(0, 2, 66 * 20)]
+        frames = [bits[i:i + 66] for i in range(0, len(bits), 66)]
+
+        def run_tx(**kwargs):
+            tx = pu.PcmUpstreamTransmitter(prof, **kwargs)
+            return [s for f in frames for s in tx.encode_frame(f)]
+        self.assertEqual(run_tx(), run_tx(landing=ctl.pad_landing(1.19, "pcmu", 1.0), landing_margin=0.0))
+        with self.assertRaises(ValueError):
+            pu.PcmUpstreamTransmitter(prof, landing=float, landing_margin=1.5)
+        with self.assertRaises(ValueError):
+            ctl.analogue_side(profile("pcmu"), "pcmu", upstream_landing_margin=-0.1)
+
+    def test_pad_landing_is_where_pad_aware_samples_arrive(self):
+        samples = np.linspace(-7000, 7000, 501)
+        for law in ("pcmu", "pcma"):
+            for gain in (1.19, None):
+                with self.subTest(law=law, gain=gain):
+                    scale = 0.5
+                    land = ctl.pad_landing(gain, law, scale)
+                    got = np.asarray([land(s) for s in samples])
+                    if gain is None:
+                        expected = v34_g711.roundtrip(np.rint(samples * scale), law) / scale
+                    else:
+                        wire = np.asarray(ctl.pad_aware_samples(samples * scale, gain, law))
+                        expected = v34_g711.roundtrip(np.rint(wire * gain), law) / (scale * gain)
+                    np.testing.assert_allclose(got, expected)
+
+    def test_pair_carries_data_with_the_landing_margin(self):
+        make = ctl.analogue_side
+
+        def with_options(prof, law, **kwargs):
+            return make(prof, law, pad_aware_upstream=True, upstream_landing_margin=0.7, **kwargs)
+
+        for law in ("pcmu", "pcma"):
+            with self.subTest(law=law), mock.patch.object(ctl, "analogue_side", with_options):
+                analogue, digital, done = run(law)
+                self.assertIsNotNone(done)
+                self.assertEqual(digital.data_rx.payload()[:len(UP)], UP)
+                self.assertEqual(analogue.data_rx.payload()[:len(DOWN)], DOWN)
+
     def test_cpd_path_gain_comes_from_the_prefilter_main_tap(self):
         self.assertAlmostEqual(ctl.cpd_path_gain({"precoder": {"z2": (0.0, -0.84, 0.001)}}), 1 / 0.84)
         self.assertIsNone(ctl.cpd_path_gain({"precoder": {"z2": (0.995,)}}))
@@ -1083,6 +1185,18 @@ class EBoundaryCutTests(unittest.TestCase):
         self.assertEqual(rx.alignment, 0)
         self.assertIsNone(rx._calibrate_gain)
 
+
+
+class CpdGainPolicyTests(unittest.TestCase):
+    def test_the_adaptive_constellation_sends_the_measured_1_over_lu(self):
+        import v92_digital_session as ds
+        with mock.patch.dict("os.environ", {}, clear=False):
+            __import__('os').environ.pop("EL_MODEM_V92_CPD_GAIN4", None)
+            self.assertIsNone(ds._cpd_gain4("adaptive"))       # G = 1/LU: the line carries the points themselves
+            self.assertEqual(ds._cpd_gain4("expanded10"), 0x0300)
+            self.assertIsNone(ds._cpd_gain4("default"))
+        with mock.patch.dict("os.environ", {"EL_MODEM_V92_CPD_GAIN4": "0x0200"}):
+            self.assertEqual(ds._cpd_gain4("adaptive"), 0x0200)
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,8 +5,10 @@ is_settled, v42_*...). V.8 is how V.34 / V.90 / V.92 are reached (V.34 11.1: Pha
 V.22bis and V.21 need no V.8 and are reached by the older automode. The calling side decides from what it hears, not
 from clocks counted since the call began:
 
-* ANSam (2100 Hz with 15 Hz AM): a V.8 answerer. Run V.8 to completion and take the best common modulation; if CM
-  draws no JM (V.8's own timeout, counted from CM), try legacy V.34, then V.32, then V.22.
+* ANSam (2100 Hz with 15 Hz AM): a V.8 answerer. Run V.8 to completion and take the best common modulation. If CM
+  draws no JM within V.8's window, what the answerer sends next decides: still its answer tone or the JM carrier
+  means it is still in V.8, so CM continues; anything else means no V.8, and V.34 (reached only through V.8) is
+  ruled out: listen as a V.32 bis Annex A calling modem, where AC means V.32 and USB1 means V.22bis.
 * Plain ANS (no AM): a legacy answerer, no V.8. With V.32 allowed, send AA at once (V.32 5.4.1: after at least 1 s
   of answer tone), which lets an automode answerer pick V.32 straight away; if it sends USB1 instead, it has chosen
   V.22bis and so do we. V8CHAIN_PLAIN_ANS_AA=0 restores waiting for AC.
@@ -32,6 +34,13 @@ from autodetect import AnsGate
 
 # How long past `patience` a present answer tone may hold off the legacy fallback (V.25 tones last <= 3.3 s).
 ANSWER_TONE_GRACE_S = 8.0
+# The far end's "first sound" must last this long: one loud 20 ms block (a click) moved the patience clock
+# and still fell back before a late ANSam (review #992).
+SUSTAINED_SOUND_S = 0.1
+# V.32 bis A.2.1.2: a calling automode modem that hears USB1 takes V.22bis only if USB1 is still there after Tc > 3100 ms;
+# an automode answerer sends USB1 for Ta = 3000 +- 50 ms and then AC. Both clocks run from the same USB1, so the window
+# needs no round trip.
+USB1_TC_S = 3.1
 
 class _LegacyUSB1:
     """Two independent 200 ms blocks of V.22 answer-side unscrambled ones.
@@ -95,6 +104,7 @@ class V8Chain:
                  pcm_availability: int | bool = 0,
                  v90_engine_factory=None,
                  v34_no_v8_fallback: bool | None = None,
+                 measurements=None,
                  v92_quick_connect: bool = False,
                  v92_quick_connect_law: str | None = None,
                  v92_quick_connect_level_code: int = 0b01):
@@ -155,6 +165,9 @@ class V8Chain:
         # completed and the peers did not negotiate a common protocol.
         self.negotiated_protocols: int | None = None
         self.engine = None
+        # What this call has measured (step 2 of the dynamic adaptation plan), shared by every engine it runs.
+        from call_measurements import CallMeasurements  # noqa: PLC0415
+        self.measurements = measurements if measurements is not None else CallMeasurements()
         self._engine_events_seen = 0
         self.kind = "v8"
         self._lock = threading.RLock()
@@ -189,8 +202,6 @@ class V8Chain:
         self._legacy_probe_at = None
         self._tone_gate: AnsGate | None = None      # set when plain ANS (not ANSam) ended V.8: hide the 2100 Hz tone
         self._choose_t = 0
-        self._no_v8_legacy_stage = 0
-        self._no_v8_legacy_next_at = None
         self.b103_fallback = b103_fallback if b103_fallback is not None else os.environ.get('V8CHAIN_B103_FALLBACK') == '1'
         self.v22_attempt_seconds = v22_attempt_seconds if v22_attempt_seconds is not None else float(os.environ.get('V8CHAIN_V22_ATTEMPT_S', '8'))
         self._no_common_logged = False
@@ -198,6 +209,18 @@ class V8Chain:
         self._usb1 = _LegacyUSB1() if calling_party and allow & V8_MOD_V22 and np is not None else None
         self._plain_ans_aa = os.environ.get("V8CHAIN_PLAIN_ANS_AA", "1") != "0"
         self._aa_probe = False          # V.32 AA sent on plain ANS; USB1 from the answerer still switches to V.22bis
+        # USB1 answering a CM that drew no JM: offer V.32 (AA) first, and accept V.22bis only if USB1 outlasts Tc
+        # (V.32 bis A.2.1.2). A Patton 2960 (1771) offers USB1 to a CM, connects at 2400, yet goes straight to V.32 and
+        # 14400 when it hears AA (2026-11-22).
+        self._usb1_aa = os.environ.get("EL_MODEM_USB1_AA", "1") != "0"
+        self._usb1_aa_window = int(USB1_TC_S * 8000)
+        # CM drew no JM and the answerer has left V.8: silent, AC/USB1 detectors armed (V.32 bis A.2.1).
+        self._automode_listen = False
+        self.cm_extensions = 0          # CM windows added because the answerer was still in V.8
+        self._aa_probe_wait = 0         # received samples still inside the AA answer window
+        self._aa_probe_t = 0            # received samples since the AA probe started
+        self._usb1_onset = None         # _aa_probe_t when USB1 was first detected in the probe
+        self._usb1_onset_detector = None
 
     # -- helpers ---------------------------------------------------------------------------------------------------
     def _log(self, text: str) -> None:
@@ -216,6 +239,27 @@ class V8Chain:
         while self._engine_events_seen < len(ev):
             self.events.append(ev[self._engine_events_seen])
             self._engine_events_seen += 1
+        self._note_engine_round_trip(eng)
+
+    def _note_engine_round_trip(self, eng) -> None:
+        """Record the engine's round-trip measurement in the call's state as soon as it has one (step 2). The
+        uncertainty is the method's resolution with the path's measured jitter: a reading taken through a jittery
+        path is worth less, and the cross-check in CallMeasurements weighs it that way."""
+        hook = getattr(eng, "measured_round_trip", None)
+        reading = hook() if callable(hook) else None
+        if reading and reading != getattr(self, "_last_engine_round_trip", None):
+            self._last_engine_round_trip = reading
+            seconds, source, resolution = reading
+            self.measurements.note_rtt(seconds, source, self.measurements.timing_uncertainty(resolution))
+
+    def _note_v8_response(self) -> None:
+        """How long the peer took to answer V.8: our CM to its JM (we then send CJ), or its ANSam to our hearing its
+        CM (we then send JM). Transmit-clock samples on both ends, so the receive path's lag is included."""
+        times = getattr(self._v8, "stage_times", None) or {}
+        start, end = ("cm", "cj_pending") if self.calling else ("ansam", "jm")
+        if start in times and end in times and times[end] >= times[start]:
+            self.measurements.note_response("v8 cm->jm" if self.calling else "v8 ansam->cm",
+                                            (times[end] - times[start]) / 8000)
 
     def _check_b103_fallback(self) -> None:
         """Opt-in (``b103_fallback`` / ``V8CHAIN_B103_FALLBACK=1``): a V.22 attempt that has not connected after
@@ -274,6 +318,15 @@ class V8Chain:
             self.engine = (V34Modem if calling else V34AnswerModem)(data_rate=self.v34_rate,
                                                                     min_data_rate=self.v34_min_rate, debug=self.debug,
                                                                     with_v8=False)
+            primer = getattr(self.engine, "prime_info0c_preroll", None)
+            if not calling and callable(primer) and self._v90_rx_preroll_samples:
+                raw = b"".join(chunk for _, chunk in self._v90_rx_preroll)
+                rx_at = self._v90_rx_preroll[0][0] - self._rx_sample_cursor
+                if primer(raw, rx_at=rx_at):
+                    self._log(f"V.34 answerer found INFO0c in the V.8 handoff history "
+                              f"({self._v90_rx_preroll_samples} samples, relative RX start {rx_at})")
+            self._v90_rx_preroll.clear()
+            self._v90_rx_preroll_samples = 0
         elif kind == "v32":
             if calling:
                 from v32_stream import V32Modem  # noqa: PLC0415
@@ -296,6 +349,10 @@ class V8Chain:
             from v22 import V22Modem  # noqa: PLC0415
 
             self.engine = V22Modem(calling, self.v22_rate, min_rate=self.v22_min_rate)
+        try:
+            self.engine.call_measurements = self.measurements
+        except AttributeError:
+            pass                                            # an engine with no V.42 layer has no use for it
         if self._v8 is not None:
             self._v8.close()
             self._v8 = None
@@ -307,41 +364,6 @@ class V8Chain:
         if self._queued and not probe:
             self.engine.feed_bytes(bytes(self._queued))
             self._queued.clear()
-
-    def _advance_no_v8_legacy_fallback(self) -> None:
-        """Advance bounded legacy V.34 -> V.32 -> V.22 startup attempts."""
-        if not self._no_v8_legacy_stage or self.engine is None:
-            return
-        if getattr(self.engine, "connected", False):
-            self._no_v8_legacy_stage = 0
-            self._no_v8_legacy_next_at = None
-            return
-        if self._no_v8_legacy_next_at is None or self._t < self._no_v8_legacy_next_at:
-            return
-        if self._no_v8_legacy_stage == 1:
-            if self.allow & V8_MOD_V32:
-                self._log("legacy V.34 unanswered: falling back to V.32")
-                self._choose("v32", probe=not self.calling)
-                self._no_v8_legacy_stage = 2
-                # Give the legacy V.32 startup a real bounded window. The
-                # former two-second slot was shorter than its acquisition
-                # sequence and caused an automatic V.22 switch before V.32
-                # could complete.
-                self._no_v8_legacy_next_at = self._t + 12 * 8000
-            elif self.allow & V8_MOD_V22:
-                self._log("legacy V.34 unanswered: falling back to V.22/V.22bis")
-                self._choose("v22")
-                self._no_v8_legacy_stage = 0
-                self._no_v8_legacy_next_at = None
-            else:
-                self._no_v8_legacy_stage = 0
-                self._no_v8_legacy_next_at = None
-        elif self._no_v8_legacy_stage == 2:
-            if self.allow & V8_MOD_V22:
-                self._log("legacy V.32 unanswered: falling back to V.22/V.22bis")
-                self._choose("v22")
-            self._no_v8_legacy_stage = 0
-            self._no_v8_legacy_next_at = None
 
     def _pick(self, mods: int) -> str | None:
         mods &= self.allow
@@ -356,8 +378,19 @@ class V8Chain:
         start (an answerer may play something, then wait seconds before its answer tone: a Patton 3120 dial-in
         3120 sounded at 2.0 s and began ANSam at 5.2 s), and never while an answer tone is under way."""
         now = self._t / 8000.0
-        if self._live_at is None and self._heard_signal():
-            self._live_at = now
+        if self._live_at is None:
+            if not self._heard_signal():
+                self._loud_since = None
+            elif getattr(self, "_loud_since", None) is None:
+                self._loud_since = now
+            elif now - self._loud_since >= SUSTAINED_SOUND_S:
+                self._live_at = self._loud_since
+        plain_ans = bool(getattr(self._v8, "plain_ans", False))
+        if self._live_at is None and self.calling and not plain_ans:
+            # Calling, nothing sustained heard yet: a separate, longer no-signal bound. Counting silence as
+            # patience fell back at 6 s on a line whose ANSam came after 8 s of quiet (review #992). The answering
+            # side and a caller that has already heard plain ANS keep counting from the call's start.
+            return now > self.patience + ANSWER_TONE_GRACE_S
         since = now - (self._live_at if self._live_at is not None else 0.0)
         if since <= self.patience:
             return False
@@ -370,6 +403,22 @@ class V8Chain:
             return False
         x = np.asarray(buf[-160:], dtype=float)
         return math.sqrt(float(np.mean(x * x))) > 100              # well above a silent G.711 line
+
+    def _answerer_in_v8(self) -> bool:
+        """The answerer is still in V.8: its answer tone, or the V.21 high channel (1650/1850 Hz) that carries JM,
+        dominates the last 100 ms received."""
+        if self._answer_tone_now():
+            return True
+        rx = getattr(self._v8, "_rx", None)
+        buf = getattr(rx, "buf", None)
+        if buf is None or len(buf) < 800:
+            return False
+        x = np.asarray(buf[-800:], dtype=float)
+        x = x - x.mean()
+        if float(x @ x) / 800 < 40 ** 2:
+            return False
+        spectrum = np.abs(np.fft.rfft(x * np.hanning(800))) ** 2   # 10 Hz bins; JM puts 98 % in this band, noise 11 %
+        return float(spectrum[155:196].sum()) / (float(spectrum.sum()) + 1e-30) > 0.8
 
     def _answer_tone_now(self) -> bool:
         """2100 Hz dominates the last 100 ms received (read-only; V8's own detector keeps voting state).
@@ -407,8 +456,16 @@ class V8Chain:
             self._choose("v32")
             self.engine.state, self.engine._tone_n = "aa", 0
             self._aa_probe = self._usb1 is not None
+            if self._aa_probe:
+                # USB1 sent before our AA reached the answerer is not its answer to AA: a 1771 replay took USB1 at
+                # 1.9 s after AA (1.3 s round trip) as V.22bis, where the live Patton goes to V.32 on AA (2026-11-22).
+                self._usb1 = _LegacyUSB1()
+                self._aa_probe_wait = self._usb1_aa_window
+                self._aa_probe_t, self._usb1_onset = 0, None
+                self._usb1_onset_detector = _LegacyUSB1()
             return
         if st == 2:
+            self._note_v8_response()
             self.negotiated_protocols = int(self._v8.result.get("protocols", V8_PROTOCOL_NONE))
             result = self._v8.result
             kind = self._pick(result["modulations"])
@@ -440,20 +497,23 @@ class V8Chain:
             elif not self._no_common_logged:
                 self._no_common_logged = True       # _step_v8 runs on every receive block; log once
                 self._log("V.8 completed without an allowed common modulation and V.22 is not allowed")
-        elif st == 4:
-            # Status 4 means ANSam was detected and CM was sent, but no JM
-            # arrived. This is the one no-completion case where a legacy V.34
-            # Phase 1 attempt is justified. A plain ANS/no-ANS timeout is not
-            # evidence of a V.34 peer and must retain the legacy V.32/V.22
-            # startup order.
-            if self.allow & V8_MOD_V34:
-                # V.8 already waited for JM (8 s from CM); no further clock counted from the call's start.
-                self._log("ANSam received but no V.8 menu completed: starting legacy V.34")
-                self._choose("v34")
-                self._no_v8_legacy_stage = 1
-                self._no_v8_legacy_next_at = self._t + 12 * 8000
-                return
-        elif (st == 3 or plain_now
+        elif st == 4 and self.calling:
+            # CM drew no JM within V.8's window. What the answerer sends now decides, not a clock. V.8 8.2.2: an answerer
+            # that hears no CM ends ANSam after 5 +- 1 s and continues per V.32 bis Annex A, so a tone or JM carrier
+            # still present means it is in V.8 and simply has not heard us (8.1.2: CM goes on until JM). Four Astound calls
+            # (2026-11-19/20) spent 12 s on legacy V.34 and 12 s on V.32 while the answerer kept sending ANSam for
+            # 40 s; it had never heard our CM, so no other modulation could have reached it either.
+            if self._v8._stage == "cj_pending" or self._answerer_in_v8():
+                if self._v8.continue_cm():
+                    self.cm_extensions += 1
+                    self._log("CM drew no JM, but the answerer is still in V.8 (answer tone or JM carrier): "
+                              "CM continues")
+            elif not self._automode_listen:
+                # V.34 is reached only through V.8 (V.34 11.1): without it, V.32 and V.22bis are what is left.
+                self._automode_listen = True
+                self._log("CM drew no JM and the answerer has left V.8: V.34 ruled out; listening as a "
+                          "V.32 bis Annex A calling modem (AC means V.32, USB1 means V.22bis)")
+        elif (st == 3 or st == 4 or plain_now
               or (st == 0 and self._patience_over())):
             # No ANSam or plain V.25 ANS follows the direct legacy path. In
             # particular, don't spend another 12 seconds on undefined V.34
@@ -554,7 +614,16 @@ class V8Chain:
         method = None if engine is None else getattr(engine, "feed_g711", None)
         if engine is None and self._qc_answerer is not None:
             return self._feed_qc_g711
-        return method if callable(method) else None
+        if not callable(method):
+            return None
+
+        def feed(payload, codec, context):
+            # The DCE feeds a raw-G.711 engine (V.90) directly, past feed_pcm's engine sync, so take its
+            # round-trip measurement here; _note_engine_round_trip records a reading only when it changes.
+            out = method(payload, codec, context)
+            self._note_engine_round_trip(engine)
+            return out
+        return feed
 
     @property
     def feed_gap(self):
@@ -595,7 +664,6 @@ class V8Chain:
             cpu_acquired = time.thread_time() if self._trace_tx else None
             try:
                 self._t += count
-                self._advance_no_v8_legacy_fallback()
                 if self._failed:
                     return [0] * count
                 if self.engine is None and self._qc_answerer is not None:
@@ -656,8 +724,10 @@ class V8Chain:
         if len(pcm) % 2:
             raise ValueError("linear PCM input must contain complete samples")
         samples = list(struct.unpack(f"<{len(pcm) // 2}h", pcm))
-        if (self.pcm_availability == V8_PCM_DIGITAL
-                and self.v90_engine_factory is not None):
+        # An answerer keeps about a second of receive history: V.8 can finish after the caller has already begun
+        # its first Phase 2 frame (INFO0a for the V.90 digital answerer, INFO0c for V.34).
+        if not self.calling or (self.pcm_availability == V8_PCM_DIGITAL
+                                and self.v90_engine_factory is not None):
             start = self._rx_sample_cursor
             self._rx_sample_cursor += len(samples)
             self._v90_rx_preroll.append((start, bytes(pcm)))
@@ -721,10 +791,22 @@ class V8Chain:
                 # USB1 is the answerer choosing V.22bis, so it also settles a CM that drew no JM: a weak-AM tone can
                 # be either a V.8 answerer (another Patton line at 2.9% AM, two commercial references at 1.6-1.9%) or
                 # a legacy one (1771, which sends USB1 right after its tone), and only what follows tells them apart.
-                usb1_open = (self._v8.status == 0 or
+                usb1_open = (self._v8.status == 0 or self._automode_listen or
                              (self._v8.status == 1 and getattr(self._v8, "_stage", None) == "cm"))
                 if self._usb1 is not None and usb1_open and self._usb1.feed(samples):
-                    if self._v8.status == 1:
+                    if (self._v8.status in (1, 4) and self.calling and self._usb1_aa
+                            and self.allow & V8_MOD_V32):
+                        self._log("legacy V.22 USB1 after our CM drew no JM: offering V.32 AA first "
+                                  f"(V.22bis if USB1 outlasts {self._usb1_aa_window / 8000:.1f} s)")
+                        self._choose("v32")
+                        self.engine.state, self.engine._tone_n = "aa", 0
+                        self._usb1 = _LegacyUSB1()
+                        self._aa_probe = True
+                        self._aa_probe_wait = self._usb1_aa_window
+                        self._aa_probe_t, self._usb1_onset = 0, 0   # AA answers USB1: its onset is now
+                        self._usb1_onset_detector = None
+                        return b""
+                    if self._v8.status in (1, 4):
                         self._log("legacy V.22 USB1 detected after our CM drew no JM: the answerer chose V.22bis")
                     else:
                         self._log("legacy V.22 USB1 detected: sustained 2250 Hz")
@@ -733,7 +815,7 @@ class V8Chain:
                 # ANS phase reversals can look like ANSam. A dominant AC
                 # pair can resolve an unanswered CM attempt, but cannot
                 # override a completed menu exchange.
-                awaiting_legacy = (self._v8.status == 0 or
+                awaiting_legacy = (self._v8.status == 0 or self._automode_listen or
                                    (self._v8.status == 1 and self._v8._stage == "cm"))
                 if self._ac is not None and awaiting_legacy and self._ac.feed(samples):
                     self._log("legacy V.32 AC detected: sustained 600/3000 Hz")
@@ -753,11 +835,27 @@ class V8Chain:
             if self._aa_probe:
                 if self.kind != "v32" or getattr(self.engine, "state", "") != "aa":
                     self._aa_probe = False                   # the answerer took V.32 (AC reversal) or we moved on
-                elif self._usb1.feed(list(struct.unpack(f"<{len(pcm) // 2}h", pcm))):
-                    self._aa_probe = False
-                    self._log("legacy V.22 USB1 detected after our AA: the answerer chose V.22bis")
-                    self._choose("v22")
-                    return b""
+                else:
+                    block = list(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+                    self._aa_probe_t += len(block)
+                    # Tc runs from USB1's own onset (V.32 bis A.2.1.2), not from our AA. On plain ANS our AA goes out
+                    # into the answerer's post-tone silence; a Patton (a dial-in pool, 2026-11-27) began USB1 2.6 s
+                    # later, heard our AA during it and switched to AC 1.2 s after USB1 began, but a window counted
+                    # from our AA had already run out and the chain took V.22bis (a V.22 call that never trained).
+                    if (self._usb1_onset is None and self._usb1_onset_detector is not None
+                            and self._usb1_onset_detector.feed(block)):
+                        self._usb1_onset = self._aa_probe_t
+                    if self._aa_probe_wait > 0:
+                        self._aa_probe_wait -= len(block)    # AA still on its way: USB1 here is the old offer
+                    elif self._usb1.feed(block):
+                        onset = self._usb1_onset if self._usb1_onset is not None else self._aa_probe_t
+                        if self._aa_probe_t - onset < self._usb1_aa_window:
+                            self._usb1 = _LegacyUSB1()       # USB1 has not yet lasted Tc: keep offering AA
+                        else:
+                            self._aa_probe = False
+                            self._log("legacy V.22 USB1 detected after our AA: the answerer chose V.22bis")
+                            self._choose("v22")
+                            return b""
             if selected_engine is None:
                 out = self.engine.feed_pcm(pcm)
                 self._sync_engine_events()

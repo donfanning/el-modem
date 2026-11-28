@@ -11,6 +11,7 @@ except ImportError:
 if numpy is not None:
     import v34_ans
     import v34_call
+    import v34_negotiation
     import v34_data
     import v34_info
     import v34_loop
@@ -119,14 +120,17 @@ class StartupTests(unittest.TestCase):
                     engine._mp_z = 0
                     engine._mp_ack = 1
                     engine._mp_ack_sent = False
+                    engine._mp_ack_frames = 0
                     engine.e_sent = True
                     engine._p4_c = c
                     bits_per_symbol = c.bit_length() - 1          # 4 points -> 2 bits, 16 -> 4
                     qam = Mock()
                     with patch.object(engine, '_start_data_mode') as start:
-                        engine._fill_mp(qam)
-                        start.assert_not_called()
-                        self.assertEqual(len(qam.push.call_args.args[0]), 188 // bits_per_symbol)
+                        # MP_ACK_MIN_FRAMES MP' frames, then E (a single MP' was missed by real peers)
+                        for _ in range(v34_negotiation.MP_ACK_MIN_FRAMES):
+                            engine._fill_mp(qam)
+                            start.assert_not_called()
+                            self.assertEqual(len(qam.push.call_args.args[0]), 188 // bits_per_symbol)
                         engine._fill_mp(qam)
                         start.assert_called_once_with(qam)
                         self.assertEqual(len(qam.push.call_args.args[0]), 20 // bits_per_symbol)
@@ -466,9 +470,20 @@ class StartupTests(unittest.TestCase):
         ran to 20915 symbols).  Once the answerer's TRN has ended and a generous symbol budget past it
         is exhausted without an MP, the caller must fail with a reason, not hang."""
         caller, rcv = self._phase4_caller(40 + 3001)      # 3001 symbols past TRN end -> over budget
+        rcv.c16 = False                                   # we asked for 4 points: nothing else to try
         caller._phase4_rx()
         self.assertIsNotNone(caller.failed_reason)
         self.assertIn("no decodable MP", caller.failed_reason)
+
+    def test_an_undecodable_16_point_mp_asks_for_a_retrain_on_4_points_first(self):
+        """V.56bis 8a at -13.5 dBm0: phase 3 (4 points) read 0.004, the 16-point phase-4 receiver 0.035 and the MP
+        never decoded. The first time, the caller stalls phase 4 (V34Modem retrains) and keeps to 4 points after."""
+        caller, rcv = self._phase4_caller(40 + 3001)
+        rcv.c16 = True
+        caller._phase4_rx()
+        self.assertIsNone(caller.failed_reason)
+        self.assertIn("retraining on 4", caller.p4_stalled)
+        self.assertEqual(caller._rx_p4_max, 4)
 
     def test_phase4_does_not_fail_before_the_mp_budget_is_exhausted(self):
         caller, rcv = self._phase4_caller(40 + 500)       # well within budget
@@ -599,7 +614,7 @@ class StartupTests(unittest.TestCase):
         # there is no real preference and the fallback may legitimately fire. What must hold is that
         # a role is only chosen after actually fitting, so assert the result matches a real fit.
         import v34_tx as _tx
-        pp = _tx.pp_signal()[:288]
+        pp = v34_rx.pp_reference()[:288]           # PP at the level it is transmitted (sqrt(2))
         fits = {}
         for r in ("call", "answer"):
             trn, _ = _tx.trn_symbols(700, r)
@@ -640,6 +655,25 @@ class StartupTests(unittest.TestCase):
         c3.info1a = dict(caller.info1a, power_min=99)
         c3._setup_phase3()
         self.assertAlmostEqual(c3.rms, 1000.0 / (10 ** (7 / 20.0)), places=6)
+
+    def test_answer_carrier_is_the_one_our_info1c_asked_for(self):
+        """INFO1c's per-symbol-rate hi_carrier bit picks the answerer's transmit carrier (Table 10); INFO1a's is the
+        caller's. The caller assumed the low carrier below 3429 baud even when its own INFO1c had asked for the
+        high one (V.56bis 7a at 3200: answerer at 1920 Hz, caller listening at 1828.6, phase 3 never found)."""
+        info1a = {"sym_call": 4, "sym_ans": 4, "hi_carrier": 0, "max_rate": 7,
+                  "power_min": 0, "power_extra": 0, "freq_offset": 0}
+        for hi, want in ((1, 1920.0), (0, 1828.5714285714287)):
+            c = v34_call.V34Caller(rms=1000.0)
+            c._info1c_blocks = [{"max_rate": 6, "hi_carrier": 0}] * 4 + [{"max_rate": 7, "hi_carrier": hi},
+                                                                        {"max_rate": 7, "hi_carrier": 0}]
+            c.info1a = dict(info1a)
+            self.assertTrue(c._setup_phase3())
+            self.assertAlmostEqual(c.ans_fc, want, places=6)
+            self.assertAlmostEqual(c.call_fc, 1828.5714285714287, places=6)
+        c = v34_call.V34Caller(rms=1000.0)             # no INFO1c on record: the low carrier, as before
+        c.info1a = dict(info1a)
+        c._setup_phase3()
+        self.assertAlmostEqual(c.ans_fc, 1828.5714285714287, places=6)
 
     def test_info1c_is_sent_as_soon_as_tone_a_is_heard(self):
         """INFO1c follows tone A detection directly -- it must NOT be deferred until our own L2 has

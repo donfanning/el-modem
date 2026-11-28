@@ -35,6 +35,38 @@ class Pair:
         return all(m.state=='data' and not m._retraining for m in (self.c,self.a))
 
 
+class NoisyPair(Pair):
+    """A Pair whose line toward one modem can carry noise at the received signal's own level."""
+    def __init__(self, seed=7):
+        super().__init__()
+        self.noise_to = None
+        self.rng = random.Random(seed)
+
+    def step(self):
+        c_tx, a_tx = self.c.tx_samples(160), self.a.tx_samples(160)
+        if self.noise_to is not None:
+            line = a_tx if self.noise_to is self.c else c_tx
+            rms = (sum(v * v for v in line) / len(line)) ** 0.5 or 1000.0
+            noisy = [max(-32768, min(32767, int(v + self.rng.gauss(0, rms)))) for v in line]
+            if self.noise_to is self.c:
+                a_tx = noisy
+            else:
+                c_tx = noisy
+        self.to_a.extend(c_tx); self.to_c.extend(a_tx)
+        self.got_c.extend(self.c.feed_pcm(struct.pack('<160h', *(self.to_c.popleft() for _ in range(160)))))
+        self.got_a.extend(self.a.feed_pcm(struct.pack('<160h', *(self.to_a.popleft() for _ in range(160)))))
+
+    def lapm(self):
+        self.until(self.ready)
+        self.c.start_v42(True, detect=False)
+        self.a.start_v42(False, detect=False)
+        self.until(lambda: self.c.v42_mode == self.a.v42_mode == 'lapm')
+
+
+def sync_retrains(modem):
+    return [e for _, e in modem.events if 'receive sync lost' in str(e)]
+
+
 class RetrainTests(unittest.TestCase):
     def test_lifecycle_counters_survive_completion_and_failure(self):
         modem = V32Modem.__new__(V32Modem)
@@ -62,6 +94,85 @@ class RetrainTests(unittest.TestCase):
         modem._fail('test timeout')
         self.assertEqual(modem.retrain_stats['failed'], 1)
         self.assertEqual(modem.retrain_stats['attempts'], 1)
+
+    # -- loss of receive sync in data mode (dynamic adaptation: the live-correction ladder's retrain rung) --------
+    def test_sustained_loss_of_sync_retrains_and_keeps_the_lapm_link_in_both_roles(self):
+        # 1772, 2026-11-23: after a jump in the received signal the equaliser settled at 0.65-0.75 of the decision
+        # distance, every HDLC frame failed, and the call sat there for 18 s until the far end hung up.
+        for role in ('call', 'answer'):
+            with self.subTest(role=role):
+                p = NoisyPair()
+                p.lapm()
+                links = (p.c._v42, p.a._v42)
+                affected = p.c if role == 'call' else p.a
+                p.noise_to = affected
+                p.until(lambda: affected.retrain_stats['active'], limit=400)
+                p.noise_to = None
+                self.assertEqual(len(sync_retrains(affected)), 1, affected.events[-5:])
+                p.until(p.ready, carrier=True)
+                self.assertIs(p.c._v42, links[0])
+                self.assertIs(p.a._v42, links[1])
+                p.got_c.clear(); p.got_a.clear()
+                sent_c = bytes((i * 29 + 0x31) & 0xff for i in range(1024))
+                sent_a = bytes((i * 47 + 0x73) & 0xff for i in range(1024))
+                p.c.feed_bytes(sent_c); p.a.feed_bytes(sent_a)
+                p.until(lambda: len(p.got_a) == len(sent_c) and len(p.got_c) == len(sent_a), carrier=True)
+                self.assertEqual(bytes(p.got_a), sent_c)
+                self.assertEqual(bytes(p.got_c), sent_a)
+
+    def test_short_bursts_are_ridden_out_and_data_still_flows(self):
+        # Before the decision-confidence gate, even a 60 ms burst left the equaliser at 0.7 of the decision distance
+        # for good and nothing got through (the 1772 signature). Bursts this short must cost nothing.
+        for steps in (3, 15):                       # 60 ms and 300 ms of noise at the signal's own level
+            with self.subTest(burst_ms=steps * 20):
+                p = NoisyPair()
+                p.lapm()
+                for _ in range(100):
+                    p.step()
+                p.noise_to = p.c
+                for _ in range(steps):
+                    p.step()
+                p.noise_to = None
+                for _ in range(100):
+                    p.step()
+                p.got_c.clear()
+                sent = bytes((i * 31 + 7) & 0xff for i in range(600))
+                p.a.feed_bytes(sent)
+                p.until(lambda: len(p.got_c) >= len(sent), limit=600, carrier=True)
+                self.assertEqual(bytes(p.got_c[:len(sent)]), sent)
+                self.assertEqual(sync_retrains(p.c), [])
+                self.assertEqual(p.c.retrain_stats['attempts'], 0)
+
+    def test_silence_is_not_a_loss_of_sync(self):
+        # the far end going quiet (a hangup, a long gap) is not something a retrain fixes
+        p = NoisyPair()
+        p.lapm()
+        for _ in range(120):                 # 2.4 s of nothing toward the caller
+            p.to_a.extend(p.c.tx_samples(160)); p.a.tx_samples(160)
+            p.c.feed_pcm(struct.pack('<160h', *([0] * 160)))
+            p.a.feed_pcm(struct.pack('<160h', *(p.to_a.popleft() for _ in range(160))))
+        self.assertEqual(sync_retrains(p.c), [])
+
+    def test_the_window_comes_from_the_trained_equaliser_and_the_path(self):
+        m = V32Modem(use_v8=False, echo=False)
+        m._train_converge_symbols = 1200
+        self.assertEqual(m._sync_window_samples(), 2 * 1200 * 8000 // 2400)
+
+        class Path:
+            max_gap = 0.25
+        m.call_measurements = Path()
+        self.assertEqual(m._sync_window_samples(), 2 * 1200 * 8000 // 2400 + 2000)
+
+    def test_fresh_line_dsp_keeps_the_call_measurements(self):
+        # The path's measured gaps and round trip bound every later timer; a retrain must not drop them.
+        m = V32Modem(use_v8=False, echo=False)
+        path = object()
+        m.call_measurements = path
+        m.connected, m.state, m.bit_rate = True, 'data', 9600
+        self.assertTrue(m._restart_line('local request'))
+        self.assertIs(m.call_measurements, path)
+        m._swap_in_fresh_line(m.my_rates)
+        self.assertIs(m.call_measurements, path)
 
     def test_concealed_media_uses_160ms_single_gap_threshold_only_in_lapm(self):
         with patch.dict('os.environ', {'V32_AUTO_LOSS_RETRAIN_MS': '160'}):
@@ -239,3 +350,157 @@ class RetrainTests(unittest.TestCase):
         m._retrain_budget.take();m._retrain_budget.take()
         self.assertFalse(m.request_retrain())
         self.assertEqual(m.state,'failed');self.assertFalse(m.connected)
+
+
+class LostAnswererETests(unittest.TestCase):
+    """After our E the caller waits for the answerer's single E word; a burst could take it for good (line
+    simulator, 9 % loss in 200 ms bursts, seed 3: the caller sat for 60 s with the answerer connected)."""
+
+    def caller_after_e(self, bits):
+        m = V32Modem(use_v8=False, echo=False)
+        m._phase = 'wait'                                  # past R1: our training is out
+        m._r3, m._rate, m._e3_word = 0x0999, 14400, 0xF000 | 0x0111
+        m._e_deadline, m._t = 100, 200                      # past the deadline
+        m._bits = type(m._bits)(bits, *( [m._bits.maxlen] if getattr(m._bits, 'maxlen', None) else []))
+        m._nbits = len(bits)
+        return m
+
+    def test_ones_without_e_do_not_connect(self):
+        # V.32bis 5.3.2 / 6.2: the receive rate comes from the answerer's E; ones alone are not grounds to connect.
+        m = self.caller_after_e([1] * 64)
+        with patch.object(V32Modem, '_restart_line', return_value=True) as restart:
+            m._scan_words()
+        restart.assert_called_once()
+        self.assertFalse(m.connected)
+        self.assertNotEqual(m.state, 'data')
+
+    def test_the_restart_from_initial_training_keeps_carrier_off(self):
+        rnd = random.Random(3)
+        m = self.caller_after_e([rnd.getrandbits(1) for _ in range(64)])
+        m._configured_rates = (14400, 9600, 4800)
+        m._scan_words()
+        self.assertFalse(m.connected)                  # no carrier / CONNECT before a real E
+        self.assertTrue(m._retraining)
+        self.assertIn("E not decoded", m._retrain_history[-1]["reason"])
+
+    def test_no_e_and_no_ones_retrains(self):
+        rnd = random.Random(3)
+        m = self.caller_after_e([rnd.getrandbits(1) for _ in range(64)])
+        with patch.object(V32Modem, '_restart_line', return_value=True) as restart:
+            m._scan_words()
+        restart.assert_called_once()
+        self.assertIn("E not decoded", restart.call_args[0][0])
+        self.assertFalse(m.connected)
+
+    def test_the_e_wait_is_two_round_trips_plus_64T_plus_blocks_plus_the_measured_gap(self):
+        from types import SimpleNamespace
+        from v32_stream import BAUD
+        m = V32Modem(use_v8=False, echo=False)
+        m._round_trip_samples = lambda: 4000                       # 0.5 s measured
+        base = 2 * 4000 + 64 * m.fs / BAUD + 2 * m.blk
+        # A recorded ACTS answerer's E came 0.88 s after ours on a 0.53 s round trip: inside this budget.
+        self.assertGreater((2 * 0.53 + 64 / BAUD) * m.fs + 2 * m.blk, 0.88 * m.fs)
+        self.assertEqual(m._e_wait_samples(), int(base))
+        m.call_measurements = SimpleNamespace(packets=50, max_gap=0.12)
+        self.assertEqual(m._e_wait_samples(), int(base + 0.12 * m.fs))
+        m._round_trip_samples = lambda: None                       # nothing measured: the R3 word budget
+        from v32_stream import R3_WORD_BUDGET
+        self.assertEqual(m._e_wait_samples(), int(R3_WORD_BUDGET * m.fs))
+
+    def test_an_exhausted_budget_clears_down_without_connecting(self):
+        rnd = random.Random(5)
+        m = self.caller_after_e([rnd.getrandbits(1) for _ in range(64)])
+        m._configured_rates = (14400, 9600, 4800)
+        from call_ladder import ladder_of
+        with patch.object(type(ladder_of(m)), 'admit_retrain', return_value=None):
+            m._scan_words()
+        self.assertFalse(m.connected)
+        self.assertEqual(m.state, 'failed')
+        self.assertIn('budget exhausted', m.failed_reason)
+
+    def test_an_e_shaped_word_counts_only_right_after_r3(self):
+        # A real E follows the answerer's R3 word (V.32bis 5.4); a random data word passes the structural match
+        # about once in 2^10, which gave false Es after a lost one (line simulator, 2026-11-28).
+        e_word = 0xF000 | 0x0999 | 0x0100
+        for before, connects in ((0x0999, True), (0x5A3C, False)):
+            with self.subTest(before=hex(before)):
+                m = self.caller_after_e([0] * 64)
+                m._r3, m._e_deadline = 0x0999, None
+                words = {0: e_word, 16: before}
+                with patch.object(m, '_word_at_end', side_effect=lambda k=0: words.get(k)), \
+                        patch.object(V32Modem, '_restart_line', return_value=True):
+                    m._scan_words()
+                self.assertEqual(m.connected, connects)
+
+    def test_before_the_deadline_it_keeps_waiting(self):
+        rnd = random.Random(4)
+        m = self.caller_after_e([rnd.getrandbits(1) for _ in range(64)])
+        m._t = 50
+        with patch.object(V32Modem, '_restart_line') as restart:
+            m._scan_words()
+        restart.assert_not_called()
+        self.assertFalse(m.connected)
+
+
+class LostAnswererTrainingTests(unittest.TestCase):
+    """The answerer's TRN never located: restart through the ladder rather than clear down at once."""
+
+    def caller_searching(self):
+        m = V32Modem(use_v8=False, echo=False)
+        m._rev2_at, m._locate1_shift = 8000, 10 ** 6                       # the search window is spent
+        m._round_trip_samples = lambda: 800
+        m._locate = lambda *a, **k: None
+        return m
+
+    def test_a_lost_answerer_training_restarts(self):
+        m = self.caller_searching()
+        with patch.object(V32Modem, '_restart_line', return_value=True) as restart:
+            m._locate1()
+        restart.assert_called_once()
+        self.assertEqual(restart.call_args.args[0], "answerer TRN not found")
+        self.assertFalse(restart.call_args.kwargs["connected"])
+        self.assertNotEqual(m.state, 'failed')
+
+    def test_when_the_restart_is_refused_it_clears_down(self):
+        m = self.caller_searching()
+        with patch.object(V32Modem, '_restart_line', return_value=False):
+            m._locate1()
+        self.assertEqual(m.state, 'failed')
+        self.assertIn("answerer TRN not found", m.failed_reason)
+
+
+class LostCallerTrainingTests(unittest.TestCase):
+    """Answerer side: the caller's TRN never located restarts with AC (V.32 Figure 5b) through the ladder."""
+
+    def answerer_searching(self):
+        from v32_answer import V32Answerer
+        m = V32Answerer(use_v8=False, echo=False)
+        m._s_seen_at, m._mt = 1.0, 360
+        m._locate = lambda *a, **k: None
+        return m
+
+    def test_a_lost_caller_training_restarts_with_ac(self):
+        m = self.answerer_searching()
+        m._locate_caller()
+        self.assertNotEqual(m.state, 'failed')
+        self.assertEqual(m.state, 'gap')
+        self.assertTrue(any("restarting with AC" in str(e) for e in m.events))
+
+    def test_an_exhausted_budget_clears_down(self):
+        from call_ladder import ladder_of
+        m = self.answerer_searching()
+        with patch.object(type(ladder_of(m)), 'admit_retrain', return_value=None):
+            m._locate_caller()
+        self.assertEqual(m.state, 'failed')
+        self.assertIn("caller's TRN not found", m.failed_reason)
+
+
+class EWordTests(unittest.TestCase):
+    def test_e_is_matched_by_structure_not_by_our_own_word(self):
+        from v32_caller import is_e_word
+        self.assertTrue(is_e_word(0xF591, 4800))          # Patton 1771: R3 0x0591 (B4 clear)
+        self.assertTrue(is_e_word(0xF000 | 0x0991 | 0x0400, 4800))
+        self.assertFalse(is_e_word(0x0591, 4800))         # R3 itself is not E
+        self.assertFalse(is_e_word(0xF591, 14400))        # E for another rate
+        self.assertFalse(is_e_word(0xF581, 4800))         # sync bit B11 missing
+        self.assertFalse(is_e_word(0xFFFF, 4800))         # the scrambled ones after E

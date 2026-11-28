@@ -112,6 +112,43 @@ class TrnClockTests(unittest.TestCase):
             self.assertEqual(eq.vel, fitted)
             self.assertEqual(clock.model['gate'], 'passed')
 
+    def test_gate_keeps_the_fit_when_it_validated_better_than_the_carrier_velocity(self):
+        # linesim, far clock 100 ppm off: the fit (2.2e-4) is right and the carrier loop reads low (9e-5) because the
+        # taps absorb part of the rotation; scored on the held-out TRN the fit wins
+        import os
+        from unittest import mock
+        eq = self._gate_eq(-1.4e-4)                      # carrier-derived 9.1e-5
+        clock = self._accepted_clock(2.2e-4)
+        clock.model.update(carrier_velocity_at_fit=9.1e-5, validation_mse=1e-4, carrier_validation_mse=6e-4)
+        clock.carrier_taps = np.full(24, 3j)
+        with mock.patch.dict(os.environ, {'V34_CLOCK_FIT_GATE': '1'}):
+            clock.apply(eq, 16)
+        self.assertEqual(eq.vel, 2.2e-4)
+        self.assertEqual(eq.h[0], 2j)                    # the fit's own taps
+        self.assertEqual(clock.model['gate'], 'kept')
+
+    def test_gate_replaces_with_the_carrier_taps_when_the_carrier_velocity_validated_better(self):
+        import os
+        from unittest import mock
+        eq = self._gate_eq(-4.9e-4)
+        clock = self._accepted_clock(2.33e-4)
+        clock.model.update(carrier_velocity_at_fit=3.18e-4, validation_mse=6e-4, carrier_validation_mse=2e-4)
+        clock.carrier_taps = np.full(24, 3j)
+        with mock.patch.dict(os.environ, {'V34_CLOCK_FIT_GATE': '1'}):
+            clock.apply(eq, 16)
+        self.assertEqual(eq.vel, 3.18e-4)
+        self.assertEqual(eq.h[0], 3j)                    # taps fitted for the velocity applied
+        self.assertEqual(clock.model['gate'], 'replaced')
+
+    def test_the_carrier_velocity_counts_the_offset_already_in_the_receive_carrier(self):
+        # dialup.world 2026-11-26: the probe moved the receive carrier by -0.23 Hz (most of a 130 ppm clock's offset)
+        # and the carrier loop then read only -1e-5 rad/symbol
+        eq = self._gate_eq(-1.0e-5)
+        eq.R.fc = 1959.1836734693877 - 0.23
+        v = TrnClock.carrier_derived_velocity(eq)
+        self.assertAlmostEqual(v, 0.23/1959.18*eq.R.spl + 1.0e-5*0.6499, delta=0.03e-4)
+        self.assertGreater(v, 2.5e-4)
+
     def test_gate_uses_an_absolute_floor_when_the_carrier_offset_is_tiny(self):
         import os
         from unittest import mock

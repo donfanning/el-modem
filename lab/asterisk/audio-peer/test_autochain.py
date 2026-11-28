@@ -89,31 +89,135 @@ class ChainTests(unittest.TestCase):
         finally:
             chain.close()
 
-    def test_no_v8_falls_back_legacy_v34_then_v32_then_v22(self):
-        allow = V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22
-        for calling in (True, False):
-            with self.subTest(calling=calling):
-                chain = V8Chain(calling, allow=allow)
+    # -- CM that drew no JM (V.8 status 4): the answerer's signal decides (dynamic adaptation step 3) --------
+    @staticmethod
+    def _rx(chain, signal):
+        for i in range(0, len(signal), 160):
+            chain.feed_pcm(struct.pack("<160h", *signal[i:i + 160]))
+
+    @staticmethod
+    def _ansam(seconds, start=0):
+        n = range(start, start + int(seconds * 8000))
+        return [int(3000 * (1 + 0.2 * math.sin(2 * math.pi * 15 * k / 8000)) * math.sin(2 * math.pi * 2100 * k / 8000))
+                for k in n]
+
+    def test_cm_without_jm_while_ansam_continues_keeps_v8_going(self):
+        # Astound 2026-11-20 call2: ANSam for 40 s, our CM never reached it; the chain spent 24 s on legacy V.34/V.32.
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            ansam = self._ansam(12)
+            for i in range(0, len(ansam), 160):                     # real ANSam until V.8 is sending CM
+                chain.tx_samples(160)
+                chain.feed_pcm(struct.pack("<160h", *ansam[i:i + 160]))
+                if chain._v8._stage == "cm":
+                    break
+            self.assertEqual(chain._v8._stage, "cm")
+            chain._v8.status = 4
+            chain._step_v8()
+            self.assertEqual((chain.kind, chain._v8.status, chain.cm_extensions), ("v8", 1, 1))
+            self.assertFalse(chain._automode_listen)
+            self.assertTrue(any(chain.tx_samples(160)), "CM must still be sent")
+            self.assertTrue(any("CM continues" in e[1] for e in chain.events))
+        finally:
+            chain.close()
+
+    def test_cm_without_jm_while_the_jm_carrier_is_present_keeps_v8_going(self):
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            jm = v8._Fsk(v8.V21_H, 3000)
+            jm.bits = [(k * 7 // 3) % 2 for k in range(200)]
+            self._rx(chain, [int(v) for v in jm.read(4000)])
+            chain._v8.status, chain._v8._stage = 4, "cm"
+            chain._step_v8()
+            self.assertEqual((chain.kind, chain._v8.status), ("v8", 1))
+        finally:
+            chain.close()
+
+    def test_a_jm_decoded_after_the_cm_window_still_gets_its_cj(self):
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            chain._v8.status, chain._v8._stage = 4, "cj_pending"
+            chain._step_v8()
+            self.assertEqual(chain._v8.status, 1)
+        finally:
+            chain.close()
+
+    def test_cm_without_jm_after_the_answerer_left_v8_rules_out_v34_and_listens(self):
+        for signal, expected in (("ac", ("v32", None)), ("usb1", ("v32", "aa"))):
+            with self.subTest(signal=signal):
+                chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
                 try:
-                    # Status 4 is the ANSam-seen, CM/JM-incomplete case;
-                    # only that case may enter legacy V.34 Phase 1.
-                    chain._v8.status = 4
-                    chain._t = 12 * 8000         # V.8's own JM timeout decides; no call-start gate
+                    self._rx(chain, [0] * 1600)
+                    chain._v8.status, chain._v8._stage = 4, "cm"
+                    chain._t = 40 * 8000                 # however long the call has run: no clock decides this
                     chain._step_v8()
-                    self.assertEqual(chain.kind, "v34")
-                    self.assertEqual(chain._no_v8_legacy_next_at, 24 * 8000)
-
-                    chain._t = 24 * 8000
-                    chain._advance_no_v8_legacy_fallback()
-                    self.assertEqual(chain.kind, "v32")
-                    self.assertEqual(chain._no_v8_legacy_next_at, 36 * 8000)
-
-                    chain._t = 36 * 8000
-                    chain._advance_no_v8_legacy_fallback()
-                    self.assertEqual(chain.kind, "v22")
-                    self.assertEqual(chain._no_v8_legacy_stage, 0)
+                    self.assertEqual(chain.kind, "v8")
+                    self.assertTrue(chain._automode_listen)
+                    self.assertFalse(any(chain.tx_samples(160)), "a V.32 bis Annex A calling modem listens silently")
+                    self.assertTrue(any("V.34 ruled out" in e[1] for e in chain.events))
+                    if signal == "ac":
+                        x = [int(1000 * (math.cos(2 * math.pi * 600 * k / 8000) + math.cos(2 * math.pi * 3000 * k / 8000)))
+                             for k in range(1920)]
+                    else:
+                        x = [int(3000 * math.cos(2 * math.pi * 2250 * k / 8000)) for k in range(4000)]
+                    for i in range(0, len(x), 160):
+                        chain.feed_pcm(struct.pack("<160h", *x[i:i + 160]))
+                        if chain.kind != "v8":
+                            break
+                    self.assertEqual(chain.kind, expected[0])
+                    if expected[1]:
+                        self.assertEqual(chain.engine.state, expected[1])
                 finally:
                     chain.close()
+
+    def test_an_answer_tone_back_after_the_listen_resumes_cm(self):
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            self._rx(chain, [0] * 1600)
+            chain._v8.status, chain._v8._stage = 4, "cm"
+            chain._step_v8()
+            self.assertTrue(chain._automode_listen)
+            self._rx(chain, self._ansam(0.5))
+            self.assertEqual((chain.kind, chain._v8.status), ("v8", 1))
+        finally:
+            chain.close()
+
+    def test_answerer_side_status_4_takes_the_legacy_probe(self):
+        chain = V8Chain(False, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            chain._v8.status = 4
+            chain._step_v8()
+            self.assertEqual(chain.kind, "v32")
+            self.assertEqual(chain._legacy_probe_at, chain._t)
+        finally:
+            chain.close()
+
+    def test_cm_continues_until_a_deaf_answerer_hears_it_then_v8_completes(self):
+        # The answerer hears nothing from us for 14 s and holds its ANSam meanwhile (Astound held it 40 s). The old
+        # chain went to legacy V.34 at CM + 8 s; now CM continues and V.8 completes once CM gets through.
+        allow = V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22
+        a, b = V8Chain(True, allow=allow), V8Chain(False, allow=allow, patience=60.0)
+        try:
+            to_a, to_b = [0] * 40, [0] * 40
+            for tick in range(30 * 50):
+                sa, sb = a.tx_samples(160), b.tx_samples(160)
+                deaf = tick < 14 * 50
+                if deaf and b._v8 is not None and b._v8._stage == "ansam":
+                    b._v8._stage_t = b._v8.t
+                to_a += sb
+                to_b += [0] * 160 if deaf else sa
+                pa, pb = to_a[:160], to_b[:160]
+                del to_a[:160], to_b[:160]
+                a.feed_pcm(struct.pack("<160h", *[int(max(-32768, min(32767, v))) for v in pa]))
+                b.feed_pcm(struct.pack("<160h", *[int(max(-32768, min(32767, v))) for v in pb]))
+                if a.kind != "v8" and b.kind != "v8":
+                    break
+            self.assertGreaterEqual(a.cm_extensions, 1)
+            self.assertEqual((a.kind, b.kind), ("v34", "v34"))
+            self.assertFalse(a._automode_listen)
+        finally:
+            a.close()
+            b.close()
 
     def test_no_ansam_skips_legacy_v34_and_uses_v32_or_v22(self):
         for calling, expected in ((True, "v22"), (False, "v32")):
@@ -285,28 +389,102 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(chain.kind, "v32")
             self.assertEqual(chain.engine.state, "aa")
             self.assertTrue(chain._aa_probe)
-            usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(4000)]
-            for i in range(0, 4000, 160):
+            # USB1 inside the answer window (3 s, AA's round trip) is the answerer's offer from before it heard AA
+            # (1771 replay, 2026-11-22); USB1 that outlasts it is the answerer choosing V.22bis.
+            usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(8000 * 5)]
+            for i in range(0, len(usb1), 160):
                 chain.feed_pcm(struct.pack("<160h", *usb1[i:i + 160]))
+                if i == 8000 * 2:
+                    self.assertEqual(chain.kind, "v32")
+                if chain.kind == "v22":
+                    break
             self.assertEqual(chain.kind, "v22")
             self.assertTrue(any("chose V.22bis" in e[1] for e in chain.events))
         finally:
             chain.close()
 
-    def test_usb1_settles_a_cm_that_drew_no_jm(self):
-        # A Patton dial-in line (2026-11-21): its weak-AM tone was taken for ANSam, CM went out, no JM came, and the
-        # chain waited for AC at 9 s instead of answering the USB1 sent right after the tone. A V.8 answerer never
-        # sends USB1, so USB1 while CM is outstanding is the answerer choosing V.22bis.
+    def test_usb1_that_begins_after_an_aa_sent_into_silence_gets_its_own_tc(self):
+        # A Patton dial-in pool (2026-11-27): plain ANS, our AA into the answerer's post-tone silence, USB1 only 3.5 s
+        # later. That USB1 is the answerer's automode offer made without hearing AA: answer it with AA again, and go
+        # V.22bis only if USB1 then outlasts Tc. (It was taken as V.22bis at once; the V.22 call never trained.)
         chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
         try:
-            chain._v8.status, chain._v8._stage = 1, "cm"
-            usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(4000)]
-            for i in range(0, 4000, 160):
+            chain._v8.status = 0
+            chain._v8.plain_ans = True
+            chain._step_v8()
+            self.assertEqual((chain.kind, chain.engine.state), ("v32", "aa"))
+            for i in range(0, int(8000 * 3.5), 160):
+                chain.feed_pcm(struct.pack("<160h", *([0] * 160)))
+            usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(8000 * 8)]
+            for i in range(0, len(usb1), 160):
                 chain.feed_pcm(struct.pack("<160h", *usb1[i:i + 160]))
-                if chain.kind != "v8":
+                if i == 8000 * 2:
+                    self.assertEqual((chain.kind, chain.engine.state), ("v32", "aa"))
+                if chain.kind == "v22":
+                    break
+            self.assertEqual(chain.kind, "v22")                   # USB1 outlasted Tc after the second AA
+        finally:
+            chain.close()
+
+    def _usb1_after_cm(self, chain, seconds):
+        chain._v8.status, chain._v8._stage = 1, "cm"
+        n_total = int(seconds * 8000)
+        usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(n_total)]
+        for i in range(0, n_total, 160):
+            chain.feed_pcm(struct.pack("<160h", *usb1[i:i + 160]))
+            if chain.kind == "v22":
+                break
+
+    def test_usb1_after_a_cm_that_drew_no_jm_offers_v32_aa_first(self):
+        # 1771 (2026-11-21/22): weak-AM tone taken for ANSam, CM drew no JM, USB1 followed. The chain used to take
+        # V.22bis (2400); the same Patton goes straight to V.32 (14400) on AA, so AA is offered first.
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            self._usb1_after_cm(chain, 0.5)
+            self.assertEqual((chain.kind, chain.engine.state), ("v32", "aa"))
+            self.assertTrue(any("offering V.32 AA first" in e[1] for e in chain.events))
+            # USB1 inside the answer window (3 s) is the old offer, not a refusal.
+            usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(8000 * 2)]
+            for i in range(0, len(usb1), 160):
+                chain.feed_pcm(struct.pack("<160h", *usb1[i:i + 160]))
+            self.assertEqual(chain.kind, "v32")
+        finally:
+            chain.close()
+
+    def test_usb1_that_outlasts_the_aa_window_settles_v22bis(self):
+        # V.32 bis A.2.1.2: V.22bis only if USB1 is still there after Tc > 3100 ms.
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            self._usb1_after_cm(chain, 0.5)
+            self.assertEqual(chain.kind, "v32")
+            usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(8000 * 5)]
+            for i in range(0, len(usb1), 160):
+                chain.feed_pcm(struct.pack("<160h", *usb1[i:i + 160]))
+                if i < 8000 * 3.1:
+                    self.assertEqual(chain.kind, "v32", "USB1 inside Tc is the answerer's earlier offer")
+                if chain.kind == "v22":
                     break
             self.assertEqual(chain.kind, "v22")
+            self.assertTrue(any("after our AA" in e[1] for e in chain.events))
+        finally:
+            chain.close()
+
+    def test_usb1_settles_a_cm_that_drew_no_jm_when_aa_first_is_off(self):
+        # EL_MODEM_USB1_AA=0: the previous behaviour (USB1 while CM is outstanding = V.22bis).
+        with patch.dict(os.environ, {"EL_MODEM_USB1_AA": "0"}):
+            chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        try:
+            self._usb1_after_cm(chain, 0.5)
+            self.assertEqual(chain.kind, "v22")
             self.assertTrue(any("CM drew no JM" in e[1] for e in chain.events))
+        finally:
+            chain.close()
+
+        # Without V.32 allowed there is nothing to offer: V.22bis at once.
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V22)
+        try:
+            self._usb1_after_cm(chain, 0.5)
+            self.assertEqual(chain.kind, "v22")
         finally:
             chain.close()
 
@@ -321,7 +499,6 @@ class ChainTests(unittest.TestCase):
             chain._step_v8()
             self.assertEqual(chain.kind, "v22")
             self.assertIsNotNone(chain._tone_gate)
-            self.assertEqual(chain._no_v8_legacy_stage, 0)
         finally:
             chain.close()
 
@@ -343,31 +520,6 @@ class ChainTests(unittest.TestCase):
             self.assertIsNotNone(chain.engine)
             self.assertTrue(any("plain ANS (no V.8 partner)" in message
                                 for _, message in chain.events))
-        finally:
-            chain.close()
-
-    def test_late_legacy_v34_deadline_is_relative_to_actual_start(self):
-        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
-        try:
-            chain._v8.status = 4
-            chain._t = 15 * 8000
-            chain._step_v8()
-            self.assertEqual(chain.kind, "v34")
-            self.assertEqual(chain._no_v8_legacy_next_at, 27 * 8000)
-        finally:
-            chain.close()
-
-    def test_ansam_with_missed_cm_does_not_skip_legacy_v34(self):
-        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
-        try:
-            chain._v8.status = 4
-            chain._v8._stage = "cm"  # ANSam was recognized; JM/CM response was missed.
-            # V.8 already waited 8 s for JM after CM: legacy V.34 follows at once, whatever the call's age.
-            chain._t = 8 * 8000
-            chain._step_v8()
-            self.assertEqual(chain.kind, "v34")
-            self.assertTrue(any("starting legacy V.34" in str(event)
-                                for event in chain.events))
         finally:
             chain.close()
 
@@ -845,6 +997,74 @@ class LateAnswerToneTests(unittest.TestCase):
             self.assertFalse(any("no V.8 partner" in str(e) for e in chain.events), (lead, chain.events))
             self.assertIsNotNone(chain._v8, lead)
             self.assertEqual(chain._v8.status, 1, lead)          # ANSam heard, CM going out
+
+    @staticmethod
+    def _ansam(seconds, amplitude=3000.0):
+        import numpy as np
+        t = np.arange(int(seconds * 8000)) / 8000.0
+        phase = np.pi * (np.floor(t / 0.45) % 2)                       # V.25 ANSam: reversal every 450 ms
+        return amplitude * (1 + 0.2 * np.sin(2 * np.pi * 15 * t)) * np.sin(2 * np.pi * 2100 * t + phase)
+
+    def _run(self, x):
+        import numpy as np
+        chain = V8Chain(True)
+        x = np.asarray(x, dtype=float).clip(-32768, 32767).astype("<i2")
+        for i in range(0, len(x) - 160, 160):
+            chain.tx_samples(160)
+            chain.feed_pcm(x[i:i + 160].tobytes())
+        return chain
+
+    def test_silence_before_a_late_ansam_does_not_spend_the_patience(self):
+        # Review #992: 8 s of quiet, then clean ANSam, used to fall back at 6.02 s.
+        import numpy as np
+        chain = self._run(np.concatenate([np.zeros(8 * 8000), self._ansam(3.0)]))
+        self.assertFalse(any("no V.8 partner" in str(e) for e in chain.events), chain.events)
+        self.assertEqual(chain._v8.status, 1)                              # ANSam heard, CM going out
+
+    def test_a_click_does_not_start_the_patience_clock(self):
+        # ... and a single 20 ms pulse at 1 s only moved that fallback to 7.04 s, still before the ANSam.
+        import numpy as np
+        x = np.zeros(8 * 8000)
+        x[8000:8160] = 800 * np.sin(2 * np.pi * 1000 * np.arange(160) / 8000)
+        chain = self._run(np.concatenate([x, self._ansam(3.0)]))
+        self.assertFalse(any("no V.8 partner" in str(e) for e in chain.events), chain.events)
+        self.assertEqual(chain._v8.status, 1)
+
+    def test_a_silent_line_still_gives_up_within_the_no_signal_bound(self):
+        import numpy as np
+        from autochain import ANSWER_TONE_GRACE_S
+        chain = V8Chain(True)
+        bound = chain.patience + ANSWER_TONE_GRACE_S
+        chain = self._run(np.zeros(int((bound + 1.0) * 8000)))
+        self.assertTrue(any("no V.8 partner" in str(e) for e in chain.events), chain.events)
+
+
+class V34AnswerHandoffHistoryTests(unittest.TestCase):
+    def test_an_info0c_sent_before_v8_completed_reaches_the_v34_answer_core(self):
+        # 2026-11-22: a SmartLink caller began INFO0c before our V.8 reported completion; the V.34 core never saw
+        # it, took the caller's Tone B for a lost INFO0c, repeated INFO0a, and the two modems looped in Phase 2.
+        import struct
+        import numpy as np
+        import v34_info as vi
+        chain = V8Chain(False)
+        try:
+            bits = vi.build_info0(rate2743=1, rate2800=1, rate3429=1, lo3000=1, hi3000=1, lo3200=1, hi3200=1,
+                                  allow3429=1)
+            info = vi.InfoModulator("call", amplitude=3000.0, guard=True).modulate(bits, tail_bits=0)
+            pcm = np.concatenate([np.zeros(800), info, np.zeros(400)])
+            chain._feed_pcm_negotiating(struct.pack(f"<{len(pcm)}h", *np.clip(pcm, -32767, 32767).astype(int)))
+            chain._choose("v34")
+            core = chain.engine.answerer
+            self.assertIsNotNone(core.info0c)
+            self.assertLess(core._info0c_at, 0)                       # before the core's receive origin
+            self.assertEqual(core.rx_t, 0)                            # round-trip timing untouched
+            self.assertEqual(core._info0a_ack(), 0)                   # the first INFO0a is unacknowledged (11.2.1.2.1)
+            core._info0a_sent = 1
+            self.assertEqual(core._info0a_ack(), 1)                   # INFO0a answering INFO0c acknowledges it
+        finally:
+            if chain.engine is not None and hasattr(chain.engine, "close"):
+                chain.engine.close()
+
 
 if __name__ == "__main__":
     unittest.main()

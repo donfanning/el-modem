@@ -87,6 +87,14 @@ class _SymbolEqStepProfile:
         self.phase4_feed_rows.append(row)
 
 
+def pp_reference() -> np.ndarray:
+    """PP as transmitted: tx.pp_signal() is unit-magnitude, and every V.34 phase-3 transmitter here (v34_ans, v34_call,
+    v90_analogue_phase3_tx) sends it scaled by sqrt(2), the power of the 4-point S/TRN points it sits between
+    (|point 0|^2 = 2). Training against the unscaled PP asked one linear equalizer for two gains, PP at 1/sqrt(2) of
+    TRN, which floors the PP + 700 TRN fit at mse 0.0207 on a perfect line (an ideal pair measured 0.021)."""
+    return tx.pp_signal() * math.sqrt(2)
+
+
 def phase4_equalizer_span() -> int:
     """Qualified Phase 4 equalizer support; span 12 remains a rollback option.
 
@@ -162,6 +170,14 @@ def interp_pair(z: np.ndarray, pos: np.ndarray, half: int = 6, second: bool = Fa
     return value, derivative, curvature
 
 
+# Phase-3 carrier-offset correction: tried when the static PP+TRN fit is worse than CARRIER_FIT_MIN_MSE.
+CARRIER_FIT_MIN_MSE = 0.02
+CARRIER_FIT_ROUNDS = 3
+CARRIER_FIT_MAX_HZ = 10.0
+# Widen the phase-3 trainer beyond 12 symbols only when the 12-symbol PP+TRN fit is worse than this.
+P3_WIDEN_MSE = 0.05
+
+
 class Phase3Rx:
     """Receiver for the answer modem's S, S-bar, PP, TRN, J at ``baud`` with carrier ``fc`` (sender role 'answer')."""
 
@@ -195,6 +211,7 @@ class Phase3Rx:
         context. The storage grows geometrically; callers retain the same
         absolute sample coordinates used by acquisition and the equalizer.
         """
+        self._bb_x, self._bb_x_origin = x, origin       # kept (by reference) so a carrier correction can remix
         previous = getattr(self, "_bb_input_len", 0)
         old_origin = getattr(self, '_bb_origin', 0)
         if origin < old_origin or origin > old_origin + previous:
@@ -233,16 +250,22 @@ class Phase3Rx:
 
     # -- acquisition -----------------------------------------------------------------------------------------------
     def acquire(self, x: np.ndarray, search: int | None = None, delays=(0.0, 0.25, 0.5, 0.75), seq=None,
-                min_metric: float = 0.6) -> dict | None:
-        """Find the start of S (128T) + S-bar (16T) + PP (288T) in x by correlation. Returns lag/delay/gain or None."""
+                min_metric: float = 0.6, channel: dict | None = None) -> dict | None:
+        """Find the start of S (128T) + S-bar (16T) + PP (288T) in x by correlation. Returns lag/delay/gain or None.
+
+        ``channel`` (passband frequency -> complex response, bulk delay removed; v34_call.channel_from_probe): when the
+        ideal reference misses on a dispersive line, the reference passed through the probed channel is correlated
+        too. That lock is accepted only where the ideal correlation also peaks (within two symbols), and lag/delay/gain
+        come from that ideal peak, so everything downstream is aligned exactly as before."""
         z = to_baseband(x, self.fc, self.bw)
         if seq is None:
-            seq = np.concatenate([tx.s_signal(128), tx.s_signal(16, True), tx.pp_signal()])
+            seq = np.concatenate([tx.s_signal(128), tx.s_signal(16, True), pp_reference()])
         best = None
         n_ref = int((len(seq) + 2 * self.LEAD) * self.spl)
         if len(z) < n_ref + 100:
             return None
         zz = z[:search] if search else z
+        plain_metrics = {}
         for d in delays:
             ref = tx.qam_modulate(seq, self.baud, 0, 1, delay=d, baseband=True)
             ref = ref[:n_ref]
@@ -250,9 +273,17 @@ class Phase3Rx:
             c = np.fft.ifft(np.fft.fft(zz, nfft) * np.conj(np.fft.fft(ref, nfft)))[:len(zz) - len(ref) + 1]
             e = np.convolve(np.abs(zz) ** 2, np.ones(len(ref)), mode="valid")
             m = np.abs(c) / np.sqrt(e * np.sum(np.abs(ref) ** 2) + 1e-9)
+            plain_metrics[d] = (m, c, np.sum(np.abs(ref) ** 2))
             i = int(np.argmax(m))
             if best is None or m[i] > best[0]:
                 best = (float(m[i]), i, d, c[i] / np.sum(np.abs(ref) ** 2))
+        if (best is None or best[0] < min_metric) and channel and best is not None:
+            shaped = self._acquire_shaped(zz, seq, n_ref, delays, channel, plain=plain_metrics)
+            if shaped is not None and shaped[0] >= min_metric:
+                metric, (pm, i, d, g) = shaped[0], shaped[1]
+                self.lag, self.delay, self.gain, self.metric = i, d, g, metric
+                self._z = z
+                return {"metric": metric, "lag": i, "delay": d, "gain": abs(g), "shaped": True, "plain_metric": pm}
         if best is None or best[0] < min_metric:
             # Keep the best correlation we saw even when we reject it, so a peer we fail to acquire
             # can be diagnosed (how far below the threshold, and at which delay) instead of the
@@ -263,6 +294,37 @@ class Phase3Rx:
         self.metric = best[0]
         self._z = z
         return {"metric": best[0], "lag": self.lag, "delay": self.delay, "gain": abs(self.gain)}
+
+    def _acquire_shaped(self, zz, seq, n_ref, delays, channel, plain):
+        """Correlate against the reference passed through ``channel``; return (metric, (plain metric, lag, delay,
+        gain)) with lag/delay/gain from the ideal correlation's own peak within two symbols, or None."""
+        fk = np.array(sorted(channel), dtype=float)
+        hk = np.array([channel[k] for k in sorted(channel)], dtype=complex)
+        best = None
+        for d in delays:
+            ref = tx.qam_modulate(seq, self.baud, 0, 1, delay=d, baseband=True)[:n_ref]
+            nfft = 1 << int(math.ceil(math.log2(len(zz) + len(ref))))
+            fb = np.fft.fftfreq(nfft, 1.0 / FS) + self.fc
+            hb = np.interp(fb, fk, hk.real, left=0.0, right=0.0) + 1j * np.interp(fb, fk, hk.imag, left=0.0, right=0.0)
+            shaped = np.fft.ifft(np.fft.fft(ref, nfft) * hb)[:len(ref)]
+            c = np.fft.ifft(np.fft.fft(zz, nfft) * np.conj(np.fft.fft(shaped, nfft)))[:len(zz) - len(shaped) + 1]
+            e = np.convolve(np.abs(zz) ** 2, np.ones(len(shaped)), mode="valid")
+            m = np.abs(c) / np.sqrt(e * np.sum(np.abs(shaped) ** 2) + 1e-9)
+            i = int(np.argmax(m))
+            if best is None or m[i] > best[0]:
+                best = (float(m[i]), i, d)
+        if best is None:
+            return None
+        metric, i_s, d_s = best
+        pm, pc, pe = plain[d_s]
+        span = int(2 * self.spl)
+        lo, hi = max(0, i_s - span), min(len(pm), i_s + span + 1)
+        if lo >= hi:
+            return None
+        i_p = lo + int(np.argmax(pm[lo:hi]))
+        if i_p in (lo, hi - 1) and hi - lo > 2:
+            return None                                          # the ideal peak must be a real local peak
+        return metric, (float(pm[i_p]), i_p, d_s, pc[i_p] / pe)
 
     # -- symbol sampling (two samples per symbol) ------------------------------------------------------------------
     def samples(self, k0: int, count: int) -> np.ndarray:
@@ -280,7 +342,7 @@ class Phase3Rx:
         k_start = 128 + 16                                  # PP begins after S + S-bar
         n = n_pp + n_trn
         trn, _ = tx.trn_symbols(n_trn, self.role)
-        known = np.concatenate([tx.pp_signal()[:n_pp], trn])
+        known = np.concatenate([pp_reference()[:n_pp], trn])
         L = 2 * span
         self._span, self._L = span, L
         A = self._design(k_start, n)
@@ -310,17 +372,103 @@ class Phase3Rx:
         detects rather than hardcodes. Returns (mse, role_used).
         """
         k_start = 128 + 16
-        pp = tx.pp_signal()[:288]
+        pp = pp_reference()[:288]
         order = [self.role] + [r for r in ("answer", "call") if r != self.role]
         best: tuple[float, str] | None = None
+        last = None
         for role in order:
             trn, _ = tx.trn_symbols(n_trn, role)
             mse = self.train_known(np.concatenate([pp, trn]), k_start, span=span, reg=reg)
+            last = role
             if best is None or mse < best[0]:
                 best = (mse, role)
             if mse <= bad_mse:
                 break                       # conformant fit: stop, do not second-guess the peer
+        if best[0] > CARRIER_FIT_MIN_MSE:
+            known = np.concatenate([pp, tx.trn_symbols(n_trn, best[1])[0]])
+            if last != best[1]:
+                self.train_known(known, k_start, span=span, reg=reg)     # the taps in place are the losing role's
+            got = self._correct_carrier(known, k_start, span, reg, best[0])
+            if got is not None:
+                best = (got, best[1])
+        elif last != best[1]:
+            self.train_known(np.concatenate([pp, tx.trn_symbols(n_trn, best[1])[0]]), k_start, span=span, reg=reg)
         return best
+
+    def train_trn_widening(self, wide_span: int, poor_mse: float = P3_WIDEN_MSE) -> tuple[float, str, int]:
+        """train_trn_auto at the standard 12-symbol span; only if that fit is poor (a dispersive line) and
+        ``wide_span`` is wider, train again at ``wide_span`` and keep whichever fits better. Returns (mse, role, span)."""
+        mse, role = self.train_trn_auto(span=12)
+        if mse <= poor_mse or wide_span <= 12:
+            return mse, role, 12
+        mse_w, role_w = self.train_trn_auto(span=wide_span)
+        if mse_w < mse:
+            return mse_w, role_w, wide_span
+        mse, role = self.train_trn_auto(span=12)
+        return mse, role, 12
+
+    def train_known_widening(self, known: np.ndarray, k_start: int, span: int, wide_span: int,
+                             poor_mse: float = P3_WIDEN_MSE, reg: float = 1e-3) -> tuple[float, int]:
+        """train_known at ``span``; a fit above CARRIER_FIT_MIN_MSE also gets the carrier fit, and one still above
+        ``poor_mse`` (a dispersive line) is retrained at ``wide_span`` if that is wider, keeping the better.
+        The phase-4 counterpart of train_trn_widening for a receiver that starts cold on S-bar + TRN. Returns (mse, span)."""
+        def fit(sp):
+            mse = self.train_known(known, k_start, span=sp, reg=reg)
+            if mse > CARRIER_FIT_MIN_MSE:
+                got = self._correct_carrier(known, k_start, sp, reg, mse)
+                if got is not None:
+                    mse = got
+            return mse
+        fc0 = self.fc
+        mse = fit(span)
+        if mse <= poor_mse or wide_span <= span:
+            return mse, span
+        fc_n, off_n = self.fc, getattr(self, "carrier_offset_hz", None)
+        if fc_n != fc0:
+            self._remix(fc0, self._bb_x, getattr(self, "_bb_x_origin", 0))
+        mse_w = fit(wide_span)
+        if mse_w < mse:
+            return mse_w, wide_span
+        if self.fc != fc_n:
+            self._remix(fc_n, self._bb_x, getattr(self, "_bb_x_origin", 0))
+        if off_n is not None:
+            self.carrier_offset_hz = off_n
+        elif hasattr(self, "carrier_offset_hz"):
+            del self.carrier_offset_hz
+        return self.train_known(known, k_start, span=span, reg=reg), span
+
+    def _correct_carrier(self, known, k_start, span, reg, mse0):
+        """Remove a carrier frequency offset the static fit cannot follow (V.56bis allows several Hz; 7a has 0.8 Hz,
+        84 degrees across PP + 700 TRN symbols). The phase slope of the fitted output against ``known`` is the offset;
+        move the demodulation carrier by it, remix, refit, and keep the change only if the fit improves. Returns the
+        new mse, or None (carrier and taps restored)."""
+        x, origin = getattr(self, "_bb_x", None), getattr(self, "_bb_x_origin", 0)
+        if x is None:
+            return None
+        fc0, taps0, z0 = self.fc, self.taps.copy(), self._z
+        mse, shift = mse0, 0.0
+        for _ in range(CARRIER_FIT_ROUNDS):
+            A = self._design(k_start, len(known))
+            ph = np.unwrap(np.angle((A @ self.taps) * np.conj(known)))
+            df = float(np.polyfit(np.arange(len(ph)), ph, 1)[0]) * self.baud / (2 * math.pi)
+            if abs(df) < 0.02 or abs(shift + df) > CARRIER_FIT_MAX_HZ:
+                break
+            shift += df
+            self._remix(fc0 + shift, x, origin)
+            mse = self.train_known(known, k_start, span=span, reg=reg)
+        if shift and mse < 0.9 * mse0:
+            self.carrier_offset_hz = shift
+            return mse
+        self._remix(fc0, x, origin)
+        self.taps, self._z = taps0, z0
+        return None
+
+    def _remix(self, fc, x, origin):
+        self.fc = fc
+        for k in ("_bb_storage", "_bb_input_len", "_bb_origin"):
+            if hasattr(self, k):
+                delattr(self, k)
+        self._z = self.update_baseband(x, origin=origin)
 
     def train_known(self, known: np.ndarray, k_start: int, span: int = 12, reg: float = 1e-3) -> float:
         """Least-squares T/2 equalizer from an arbitrary known symbol sequence starting at symbol ``k_start``."""
@@ -422,6 +570,15 @@ def trn_end_from_mismatch(mismatch, min_run: int = 64, last: bool = False) -> in
     last long run is the TRN's tail and its end is the true end. See ``Phase4Rx._rearm_end_estimate``.
     """
     m = np.asarray(mismatch)
+    erased = m == TRN_ERASED
+    if erased.any():
+        # Erased symbols (decided while the input guard held a lost frame) are evidence of neither sign: drop them,
+        # find the run on what was observed, and report the end just past the last observed agreement. Counted as
+        # agreement, an erasure after the true end manufactured a later run (true 1000, hold [1050,1150) -> 1150;
+        # review-11-27).
+        keep = np.flatnonzero(~erased)
+        end = trn_end_from_mismatch(m[keep], min_run, last)
+        return None if end is None else int(keep[end - 1]) + 1
     n = m.size
     if n == 0:
         return None
@@ -435,6 +592,30 @@ def trn_end_from_mismatch(mismatch, min_run: int = 64, last: bool = False) -> in
     if last:
         return int(ends[np.flatnonzero(lens >= min_run)[-1]])
     return int(ends[int(np.argmax(lens))])                 # first of the longest: the TRN, not a later echo
+
+
+# Symbols after an estimated TRN end that decide it: still matching TRN there means it was not the end.
+TRN_END_CONFIRM = 128
+# A TRN mismatch-list entry for a symbol decided while the input guard held (a lost frame): neither agreement nor
+# mismatch. The known sequence and the symbol clock still advance past it.
+TRN_ERASED = 2
+
+
+def trn_errors(window) -> int:
+    """Observed TRN mismatches in a mismatch-list slice (erasures are not errors)."""
+    return sum(1 for m in window if m == 1)
+
+
+def trn_change_point(mismatch, lo: int, hi: int, p_trn: float = 0.05, p_after: float = 0.75) -> int | None:
+    """Most likely symbol in [lo, hi] where the TRN decisions (mismatch rate ~p_trn) give way to symbols that are
+    not TRN (~3/4 mismatch for 4-point): argmax of the cumulative log-likelihood ratio. None when [lo, hi) is empty."""
+    m = np.asarray(mismatch[lo:hi], dtype=float)
+    if m.size == 0:
+        return None
+    agree, disagree = math.log((1 - p_trn) / (1 - p_after)), math.log(p_trn / p_after)
+    step = np.where(m == TRN_ERASED, 0.0, np.where(m > 0, disagree, agree))   # an erasure moves neither way
+    c = np.concatenate(([0.0], np.cumsum(step)))
+    return lo + int(np.argmax(c))
 
 
 class TrnEndTracker:
@@ -454,9 +635,11 @@ class TrnEndTracker:
         self.longest_end: int | None = None
 
     def append(self, mismatch: int) -> int | None:
-        """Append one 0/1 mismatch and return the current qualifying end, if any."""
+        """Append one 0/1 mismatch (or TRN_ERASED: no evidence) and return the current qualifying end, if any."""
         self.count += 1
-        if mismatch == 0:
+        if mismatch == TRN_ERASED:
+            pass                                             # neither extends nor breaks the run
+        elif mismatch == 0:
             self.current_run += 1
             # np.argmax chooses the first run on ties. Replace only when this
             # run becomes strictly longer, including while it is still open.
@@ -575,7 +758,8 @@ def _s_flip_reference(baud, ref_len):
     return ref
 
 
-def detect_s_flip(x: np.ndarray, fc: float, baud: float, ref_len: int = 40, threshold: float = S_FLIP_THRESHOLD):
+def detect_s_flip(x: np.ndarray, fc: float, baud: float, ref_len: int = 40, threshold: float = S_FLIP_THRESHOLD,
+                  *, channel: dict | None = None):
     """Look for S (alternating point 0 / point 0 + 90 degrees) followed by the inversion that starts S-bar.
 
     Returns None when no S is found, ("S", sample_index_where_S_starts) while S is still running, or
@@ -596,6 +780,13 @@ def detect_s_flip(x: np.ndarray, fc: float, baud: float, ref_len: int = 40, thre
     modem send S for 128T, then condition to detect J-prime, and only then send S-bar -- so the
     S-to-S-bar transition is separated by the *caller's* J-prime. A caller that waits for the flip
     before sending J-prime is waiting for a transition it is itself responsible for causing.
+
+    ``channel`` (v34_call.channel_from_probe): S is three tones, fc and fc +/- baud/2, and a dispersive line (V.56bis
+    7a/8a: AD-9 + EDD-3) changes their relative level and phase enough that the ideal reference scores ~0.57. When the
+    ideal correlation misses, the reference passed through the probed channel is tried, and the S-bar inversion is then
+    judged against the received S itself (each symbol against the mean of the S symbols of the same parity), since the
+    ideal S points no longer describe what arrives. Without a channel, or when the ideal reference already matches,
+    nothing changes.
     """
     spl = FS / baud
     z = to_baseband(x, fc, max(1700.0, 0.62 * baud))
@@ -611,7 +802,9 @@ def detect_s_flip(x: np.ndarray, fc: float, baud: float, ref_len: int = 40, thre
     m = np.abs(c) / np.sqrt(e * np.sum(np.abs(ref) ** 2) + 1e-9)
     good = np.nonzero(m > threshold)[0]
     if len(good) == 0:
-        return None
+        if not channel:
+            return None
+        return _detect_s_flip_shaped(z, fc, baud, ref_len, threshold, channel, ref, lead)
     L0 = int(good[0])
     g = c[L0] / np.sum(np.abs(ref) ** 2)
     # symbols after the reference: compare with the continued S pattern
@@ -623,6 +816,63 @@ def detect_s_flip(x: np.ndarray, fc: float, baud: float, ref_len: int = 40, thre
             break
         s = interp(z, np.array([t]))[0]
         expect = g * tx.s_signal(k + 1)[k]
+        r = (s * np.conj(expect)).real / (abs(expect) ** 2 + 1e-9)
+        run = run + 1 if r < 0 else 0
+        if run >= 3:
+            return ("flip", int(L0 + (lead + k - 2) * spl))
+        k += 1
+    return ("S", int(L0 + lead * spl))
+
+
+_S_SHAPED_CACHE: dict = {}
+
+
+def _shaped_reference(ref: np.ndarray, fc: float, channel: dict) -> np.ndarray:
+    """``ref`` (baseband) passed through ``channel`` (passband frequency -> complex response), linear convolution."""
+    key = (len(ref), round(fc, 3), tuple(sorted((float(f), complex(h)) for f, h in channel.items())))
+    got = _S_SHAPED_CACHE.get(key)
+    if got is not None:
+        return got
+    fk = np.array(sorted(channel), dtype=float)
+    hk = np.array([channel[k] for k in sorted(channel)], dtype=complex)
+    nfft = 1 << int(math.ceil(math.log2(2 * len(ref))))
+    fb = np.fft.fftfreq(nfft, 1.0 / FS) + fc
+    hb = np.interp(fb, fk, hk.real, left=0.0, right=0.0) + 1j * np.interp(fb, fk, hk.imag, left=0.0, right=0.0)
+    shaped = np.fft.ifft(np.fft.fft(ref, nfft) * hb)[:len(ref)]
+    shaped.flags.writeable = False
+    if len(_S_SHAPED_CACHE) > 16:
+        _S_SHAPED_CACHE.clear()
+    _S_SHAPED_CACHE[key] = shaped
+    return shaped
+
+
+def _detect_s_flip_shaped(z, fc, baud, ref_len, threshold, channel, ref, lead):
+    """detect_s_flip against the channel-shaped S reference; see detect_s_flip."""
+    spl = FS / baud
+    shaped = _shaped_reference(ref, fc, channel)
+    nfft = 1 << int(math.ceil(math.log2(len(z) + len(shaped))))
+    c = np.fft.ifft(np.fft.fft(z, nfft) * np.conj(np.fft.fft(shaped, nfft)))[:len(z) - len(shaped) + 1]
+    e = np.convolve(np.abs(z) ** 2, np.ones(len(shaped)), mode="valid")
+    m = np.abs(c) / np.sqrt(e * np.sum(np.abs(shaped) ** 2) + 1e-9)
+    good = np.nonzero(m > threshold)[0]
+    if len(good) == 0:
+        return None
+    L0 = int(good[0])
+    # The received S template: S has period 2, so after the channel each parity is one fixed complex point.
+    # Use the second half of the matched span, clear of the onset's channel transient.
+    ks = np.arange(ref_len // 2, ref_len)
+    pts = interp(z, L0 + (lead + ks) * spl)
+    tmpl = [np.mean(pts[ks % 2 == p]) for p in (0, 1)]
+    if min(abs(t) for t in tmpl) < 1e-9:
+        return None
+    k = ref_len
+    run = 0
+    while True:
+        t = L0 + (lead + k) * spl
+        if t + 8 >= len(z):
+            break
+        s = interp(z, np.array([t]))[0]
+        expect = tmpl[k % 2]
         r = (s * np.conj(expect)).real / (abs(expect) ** 2 + 1e-9)
         run = run + 1 if r < 0 else 0
         if run >= 3:
@@ -739,6 +989,20 @@ def decode_after_trn(idx: np.ndarray, end_estimate: int, role: str, sync_ones: i
         frame_bits = _descramble_at(idx, role, n, 188 + 4, c16=c16, qidx=qidx)
         if frame_bits.size >= 88 and v34_mp.parse_mp(frame_bits) is not None:
             return n, _full_descramble(idx, role, n, c16=c16, qidx=qidx)[bpn * n:].tolist()
+    # The first MP frame after TRN can be damaged -- by our own echo landing on it (a far-end hybrid and a long
+    # round trip: V.56bis 1c-like lines failed exactly here), or by a burst -- while the repeats behind it are
+    # clean. MP frames follow each other back to back, so accept the estimated boundary once any frame within
+    # the next few frame lengths parses with a valid CRC. The descrambler resynchronises on its own and the
+    # frame parser resyncs on the sync pattern; B1/E positions are counted from this boundary, so they stay
+    # consistent with it.
+    n = min(max(end_estimate, 2), n_sym - 1)
+    window = 4 * (188 + 4)
+    bits = _descramble_at(idx, role, n, window, c16=c16, qidx=qidx)
+    if bits.size >= 2 * (188 + 4):
+        b = np.asarray(bits, dtype=np.int64)
+        for p in range(0, b.size - 88):
+            if np.array_equal(b[p:p + span], sync) and v34_mp.parse_mp(b[p:p + 188 + 4]) is not None:
+                return n, _full_descramble(idx, role, n, c16=c16, qidx=qidx)[bpn * n:].tolist()
     return None
 
 
@@ -764,6 +1028,37 @@ class InputPowerGuard:
         self.return_count = 0
         self.events = self.held_symbols = self.longest_hold = self.current_hold = 0
         self.power_returns = 0
+        self.edge_band = False      # training receivers: hold band from the reference's own measured spread
+        self.edge_floor = None
+        self.rereferences = 0
+        self._steady = []           # energies of a hold that sees steady, non-silent power (a level step, not a loss)
+
+    def use_edge_band(self, window_symbols):
+        """Hold on any window the silence has reached, not only a fully silent one.
+
+        The band stays on into data mode. Going back to the silence thresholds there (release 8 symbols after
+        4e-4 power) let edge windows adapt on a data-mode gap and the caller decoded noise for the rest of the
+        call (gaps at 7-8 s: 115 -> 100/115; 2 % loss 12 -> 7/12; 2026-11-27).
+        A training signal (phase-3/4 TRN, J) arrives at a steady power. A window straddling a lost frame's edge is
+        part silence: far above the ~-40 dB silence ratio, so the decision-directed update ran on it, the normalised
+        step swung the taps, and the centroid loop then slipped the clock by whole symbols (4-7 per loss, seed 6 at
+        2 % loss toward the caller, 2026-11-27). With the band taken from the TRN's own clean power spread, hold
+        below half that floor and release only once the whole window has been back at the floor.
+        """
+        self.edge_band = True
+        self.RETURN_SYMBOLS = max(type(self).RETURN_SYMBOLS, int(window_symbols))
+        if self.reference is not None:
+            self._set_edge_ratios()
+
+    def _set_edge_ratios(self):
+        if self.edge_floor is None:
+            self.edge_floor = float(min(self._reference_samples)) / self.reference
+        self.ENTER_RATIO = 0.5 * self.edge_floor
+        self.EXIT_RATIO = 0.9 * self.edge_floor
+
+    def ready(self):
+        """Enough input-power samples for a reference: arming now gives a guard that can hold."""
+        return len(self.training) >= self.MIN_REFERENCE_SAMPLES
 
     def observe_training(self, energy):
         if not self.armed and math.isfinite(energy) and energy > 0:
@@ -776,6 +1071,16 @@ class InputPowerGuard:
         self.reference_samples = len(self.training)
         if len(self.training) >= self.MIN_REFERENCE_SAMPLES:
             self.reference = float(np.median(self.training))
+            self._reference_samples = tuple(self.training)
+            if self.edge_band and self.reference > 0:
+                # A lost frame during collection must not set the floor (or, with enough of it, the reference):
+                # keep the samples near the median. Clean TRN windows sit at 0.95-1.08 of it.
+                kept = [x for x in self.training if 0.5 * self.reference <= x <= 2.0 * self.reference]
+                if len(kept) >= self.MIN_REFERENCE_SAMPLES // 2:
+                    self.reference = float(np.median(kept))
+                    self._reference_samples = tuple(kept)
+            if self.edge_band and self.reference > 0:
+                self._set_edge_ratios()
         self.training.clear()
         self.holding = bool(hold)
         self.release_enabled = not hold
@@ -797,6 +1102,8 @@ class InputPowerGuard:
             self.holding = True
             self.events += 1
             self.current_hold = 0
+        if self.holding and self.edge_band and self.release_enabled and self._level_step(energy):
+            return self.holding
         if self.holding:
             if not self.release_enabled:
                 self.current_hold += 1
@@ -816,11 +1123,37 @@ class InputPowerGuard:
                 self.longest_hold = max(self.longest_hold, self.current_hold)
         return self.holding
 
+    def _level_step(self, energy):
+        """True after re-referencing: the hold has seen steady, non-silent power for longer than any lost-frame edge.
+
+        A lost frame takes the window to silence within half a window; a window straddling its edge ramps. Power that
+        stays above the silence ratio and within a factor of 1.5 of itself for two half-windows is the line at a new
+        level; without this a lasting drop of more than ~3 dB would hold the receiver for the rest of the call."""
+        if not math.isfinite(energy) or energy < type(self).EXIT_RATIO * self.reference:
+            self._steady = []
+            return False
+        self._steady.append(float(energy))
+        mid = float(np.median(self._steady))
+        if not all(mid / 1.5 <= x <= mid * 1.5 for x in self._steady):
+            self._steady = [float(energy)]
+            return False
+        if len(self._steady) < 2 * self.RETURN_SYMBOLS:
+            return False
+        self.reference = mid
+        self._steady = []
+        self.rereferences += 1
+        self.holding = False
+        self.return_count = 0
+        self.power_returns += 1
+        self.current_hold = 0
+        return True
+
     def report(self):
         return dict(mode=self.mode, armed=self.armed, reference_window_energy=self.reference,
             reference_samples=self.reference_samples,
-            reference_source='median positive pre-data adaptive window energy; sampled every 16 symbols',
+            reference_source='median positive pre-data adaptive window energy',
             reference_available=self.reference is not None, feedback_held=self.holding,
+            edge_band=self.edge_band, edge_floor=self.edge_floor, rereferences=self.rereferences,
             release_enabled=self.release_enabled,
             events=self.events, held_symbols=self.held_symbols, longest_hold_symbols=self.longest_hold,
             power_returns=self.power_returns, entry_ratio=self.ENTER_RATIO,
@@ -838,6 +1171,8 @@ class SymbolEq:
     window moves by half a symbol (taps shifted) - which follows a sample clock offset of any size.
     """
 
+    decision_stats = None                 # set by begin_data_tracking
+
     def __init__(self, R: Phase3Rx, k_start: int, mu: float | None = None, kp: float | None = None, ki: float | None = None,
                  timing_mode: str | None = None):
         import os
@@ -846,10 +1181,10 @@ class SymbolEq:
         mu = float(os.environ.get('V34_MU', 0.2)) if mu is None else mu
         kp = float(os.environ.get('V34_KP', 0.01)) if kp is None else kp
         ki = float(os.environ.get('V34_KI', 5e-6)) if ki is None else ki
-        # Gradient tracking passes controlled clock tests but has not passed
-        # sustained 33600/LAPM SIP qualification. Keep it opt-in until the
-        # live media/detection transition is understood.
-        requested_mode = timing_mode or os.environ.get('V34_TIMING_MODE', 'centroid')
+        # Data mode tracks timing from the decision gradient (data-gradient): the tap-centroid loop follows
+        # noise-driven tap wander below ~22 dB SNR and walks the window off the symbol (V34_CLOCK_ISOLATION.md,
+        # 2026-11-25 addendum). Acquisition still uses the centroid loop in both modes.
+        requested_mode = timing_mode or os.environ.get('V34_TIMING_MODE', 'data-gradient')
         if requested_mode not in ('centroid','gradient','data-gradient'):
             raise ValueError('unknown timing mode')
         self.data_timing_mode = requested_mode
@@ -871,6 +1206,7 @@ class SymbolEq:
         self.freq = 0.0
         self.mu, self.kp, self.ki = mu, kp, ki
         self.adapt = True
+        self.last_window: np.ndarray | None = None
         # V.90's known upstream B1 may freeze feedback while still integrating
         # a stale carrier-frequency estimate. Its complex gain fit can absorb
         # a fixed phase, but not that artificial phase ramp across the burst.
@@ -1176,6 +1512,9 @@ class SymbolEq:
         constellation and gain domain when B1 normalization changes the taps.
         """
         self._gradient_rows=[]
+        # Data-mode decision error, in B1's held-out domain (taps normalized by B1's gain): the live line quality
+        # the rate ladder reads (v34_quality). Symbols the input guard holds are left out.
+        self.decision_stats=[0.0,0.0,0]       # sum |decision - output|^2, sum |decision|^2, symbols
         if self._input_guard is not None:
             self._input_guard.arm()
         # The centered 81-tap input FIR revises its last 40 samples when
@@ -1214,6 +1553,7 @@ class SymbolEq:
         # The diagnostic observer may supply the window it just obtained for
         # this step, before any adaptation. Avoid interpolating it twice.
         w = self.window(self.k) if _window is None else _window
+        self.last_window = w                               # what this symbol was read from (Phase4Receiver.trn_rows)
         if (self._timing_low_power_trace is not None and
                 self._timing_data_window_reference is not None):
             input_power = float(np.vdot(w, w).real)
@@ -1253,7 +1593,7 @@ class SymbolEq:
                 if held:
                     # Do not mix derivative observations from either side of a fade.
                     self._gradient_rows = []
-            elif self.adapt and self.k % 16 == 0:
+            elif self.adapt and self.k % getattr(self, '_guard_sample_every', 16) == 0:
                 self._input_guard.observe_training(power)
         self.last_input_power = power
         transport=getattr(self,'_transport_guard',None)
@@ -1287,6 +1627,11 @@ class SymbolEq:
             fused_decision_feedback=True
         else:
             d = desired if desired is not None else decide(yr)
+        stats = self.decision_stats
+        if stats is not None and desired is None and not held:
+            stats[0] += (d.real - yr.real) ** 2 + (d.imag - yr.imag) ** 2
+            stats[1] += d.real * d.real + d.imag * d.imag
+            stats[2] += 1
         t4 = time.perf_counter_ns() if sampled else 0
         if tracking_timing and self.timing_mode == 'gradient' and self.k % 2 == 0:
             self._gradient_timing(yr,d)
@@ -1573,6 +1918,19 @@ class Phase4Receiver:
             eq = SymbolEq(R, k_trn)
         else:
             eq.k = k_trn                                    # continue with an already running equalizer
+            if constellation == 16:
+                # The running equalizer was trained on phase 3's 4-point signals; a transmitter keeps the phase-4
+                # TRN at the same power (StreamQam.set_constellation), so the 16-point set arrives scaled by
+                # sqrt(P4/P16) relative to that training. Step the taps by the known ratio instead of leaving the
+                # decision-directed loop to learn sqrt(5) from wrong decisions: on a dispersive line (V.56bis 8a at
+                # 2800 baud, span 46, phase-3 mse 0.021) that ramp smeared the equalizer and the caller's 16-point
+                # TRN was never tracked (50 % mismatches); undistorted lines got through the ramp.
+                eq.h = eq.h * math.sqrt(tx.constellation_power(16) / tx.constellation_power(4))
+        if getattr(eq, "_input_guard", None) is None:
+            eq._input_guard = InputPowerGuard("silence")   # as in phase 3: a lost frame must not blow up the taps
+        eq._guard_sample_every = P3_GUARD_SAMPLE_EVERY
+        if not eq._input_guard.armed:
+            eq._input_guard.use_edge_band(eq.L // 2)
         self.eq = eq
         self.k_trn = k_trn
         self.role = role
@@ -1592,6 +1950,15 @@ class Phase4Receiver:
         self.b1_symbol: int | None = None
         self.e_span = None
         self.mp_spans = []
+        # Per TRN symbol: (symbol index, |output - known TRN point|^2 / constellation power), the a-priori error of the
+        # equalizer on symbols whose value we know -- the same kind of measure as B1's held-out NMSE, available before
+        # MP is sent (trn_nmse()).
+        self.trn_errors: list[tuple[int, float]] = []
+        # Per TRN symbol while there is room: (symbol index, equalizer input window derotated by the carrier phase the
+        # symbol was read with, known TRN point). trn_fitted_nmse() fits fixed taps to these, as data mode's B1 refit does.
+        self.trn_rows: list[tuple[int, np.ndarray, complex]] = []
+        # With a DSP capture armed, also the running taps and loop state per kept TRN symbol (dump_trn()).
+        self._trn_state: list | None = [] if os.environ.get('EL_MODEM_DSP_CAPTURE') else None
         self._trn_scan_profile_enabled = os.environ.get(
             'V34_DATA_STAGE_PROFILE') == '1'
         self._trn_scan_profile_calls = 0
@@ -1695,6 +2062,11 @@ class Phase4Receiver:
                 self._rearm_end_estimate()
             observer=getattr(self,'observer',None)
             if observer is not None:observer.before_symbol(self)
+            keep = self.trn_end is None and len(self.trn_rows) < self.TRN_ROWS_MAX
+            derot = complex(math.cos(-self.eq.phase), math.sin(-self.eq.phase)) if keep else 0j
+            guard = getattr(self.eq, "_input_guard", None)
+            if guard is not None and not guard.armed and guard.ready():
+                guard.arm()
             y = self.eq.step(decide=self._dec)
             if self.c16:
                 q, r = slice16(self._last)
@@ -1703,8 +2075,26 @@ class Phase4Receiver:
             self._push(r, q)
             if self.trn_end is None:
                 exp_i, exp_q = self._expected()
-                self.mismatch.append(0 if (r == exp_i and q == exp_q) else 1)
-                if self._end_est is None and len(self.mismatch) >= 16 and sum(self.mismatch[-16:]) >= 8:
+                # A symbol decided while the input guard holds (a lost frame) is an erasure, not evidence that the
+                # TRN ended or how good the line is: count it as agreement and keep it out of the error and
+                # training rows. The clock is kept through the hold, so the TRN carries on in step after it.
+                erased = guard is not None and guard.holding
+                self.mismatch.append(TRN_ERASED if erased else 0 if (r == exp_i and q == exp_q) else 1)
+                if erased:
+                    continue
+                if self.c16:
+                    ref = complex(*tx.C16[exp_q]) * tx.ROT_CW[exp_i]
+                    out = self._last if self._last is not None else y
+                    self.trn_errors.append((len(self.idx) - 1, abs(out - ref) ** 2 / _C16_MEAN_SQ))
+                else:
+                    ref = tx.P0 * tx.ROT_CW[exp_i]
+                    self.trn_errors.append((len(self.idx) - 1, abs(y - ref) ** 2 / abs(tx.P0) ** 2))
+                if keep and self.eq.last_window is not None:
+                    self.trn_rows.append((len(self.idx) - 1, self.eq.last_window * derot, complex(ref)))
+                    if self._trn_state is not None:
+                        self._trn_state.append((self.eq.h.copy(), self.eq.dt, self.eq.phase, self.eq.freq,
+                                                complex(y), complex(self._last)))
+                if self._end_est is None and len(self.mismatch) >= 16 and trn_errors(self.mismatch[-16:]) >= 8:
                     # Only a real run of agreements may set this. The old fallback took
                     # len(idx) - 16 whenever trn_end_from_mismatch found no run of min_run
                     # agreements -- which is exactly the state during the acquisition transient at
@@ -1720,6 +2110,71 @@ class Phase4Receiver:
                 continue
             self._add_symbol(r, q)
             self._parse(parse_mp)
+
+    TRN_RATE_MIN_START = 384                                   # the equalizer is still converging before this
+    TRN_RATE_MIN_SYMBOLS = 384                                 # fewer TRN symbols than this: no rate estimate
+    TRN_RATE_MARGIN = 32                                       # symbols kept clear of the estimated TRN end
+
+    def trn_rate_window(self) -> tuple[int, int] | None:
+        """The TRN stretch the rate estimate uses: the second half of the TRN seen so far (the equalizer has
+        converged), ending clear of the peer's MP if its TRN has ended. None while it is too short."""
+        hi = len(self.idx) if self._end_est is None else min(len(self.idx), self._end_est)
+        if self.trn_end is not None:
+            hi = min(hi, self.trn_end)
+        hi -= self.TRN_RATE_MARGIN
+        lo = max(self.TRN_RATE_MIN_START, hi // 2)
+        return (lo, hi) if hi - lo >= self.TRN_RATE_MIN_SYMBOLS else None
+
+    def trn_nmse(self, start: int, stop: int | None = None) -> float | None:
+        """Mean a-priori TRN error over symbols start..stop-1 (None when there are none)."""
+        vals = [e for k, e in self.trn_errors if k >= start and (stop is None or k < stop)]
+        return float(np.mean(vals)) if vals else None
+
+    def dump_trn(self, path: str) -> None:
+        """Write the kept TRN rows (and, with a DSP capture armed, taps and loop state) for offline analysis."""
+        arrays = dict(k=np.array([x[0] for x in self.trn_rows]), rows=np.array([x[1] for x in self.trn_rows]),
+                      ref=np.array([x[2] for x in self.trn_rows]), c16=np.array(self.c16),
+                      running=np.array([e for _, e in self.trn_errors]), mismatch=np.array(self.mismatch))
+        if self._trn_state:
+            arrays.update(taps=np.array([x[0] for x in self._trn_state]),
+                          loop=np.array([x[1:4] for x in self._trn_state]),
+                          y=np.array([x[4] for x in self._trn_state]), y_scaled=np.array([x[5] for x in self._trn_state]))
+        np.savez(path, **arrays)
+
+    TRN_ROWS_MAX = 6144                                        # TRN symbols kept for the fitted measure
+    TRN_FIT_SKIP = 64                                          # timing and carrier still settling before this
+    TRN_FIT_HOLD_EVERY = 4                                     # every 4th TRN symbol is held out of the fit
+    TRN_FIT_ROWS_PER_UNKNOWN = 3                               # fewer fitted rows per unknown than this: no estimate
+    TRN_FIT_RIDGE = 1e-4
+
+    def trn_fitted_nmse(self, start: int, stop: int | None = None) -> float | None:
+        """The TRN error of the line rather than of our running equalizer: taps that vary linearly over the TRN
+        (h0 + t*h1, least squares on symbols TRN_FIT_SKIP..stop-1), error on every TRN_FIT_HOLD_EVERY-th symbol,
+        which the fit never saw.
+
+        trn_nmse() is the running decision-directed equalizer's own a-priori error. Phase 4 does not track timing,
+        so on a line whose far-end clock is off the taps chase that drift and lag it; data mode then removes the
+        drift (the TRN clock fit) and is judged on refitted taps (B1 held-out NMSE). dialup.world 2026-11-26, a
+        3.1e-04 sample/symbol clock offset: running 0.0043-0.0046, static least-squares taps 0.0044, these
+        time-linear taps 0.0003-0.0004, B1 then 0.0003-0.0005; the running error had capped receive at 21600.
+        ``start`` is not used: the fit wants every settled TRN symbol. None when too few rows were kept."""
+        rows = [x for x in self.trn_rows if x[0] >= self.TRN_FIT_SKIP and (stop is None or x[0] < stop)]
+        if len(rows) < 2:
+            return None
+        A = np.array([x[1] for x in rows])
+        t = np.array([x[2] for x in rows])
+        k = np.array([x[0] for x in rows], dtype=float)
+        tau = (k - k.mean()) / max(float(k.max() - k.min()), 1.0)
+        X = np.hstack([A, A * tau[:, None]])
+        unknowns = X.shape[1]
+        held = (np.arange(len(rows)) % self.TRN_FIT_HOLD_EVERY) == self.TRN_FIT_HOLD_EVERY - 1
+        fit = ~held
+        if int(fit.sum()) < self.TRN_FIT_ROWS_PER_UNKNOWN * unknowns or not held.any():
+            return None
+        normal = X[fit].conj().T @ X[fit]
+        ridge = self.TRN_FIT_RIDGE * float(np.trace(normal).real) / unknowns
+        c = np.linalg.solve(normal + ridge * np.eye(unknowns), X[fit].conj().T @ t[fit])
+        return float(np.mean(np.abs(X[held] @ c - t[held]) ** 2) / np.mean(np.abs(t[held]) ** 2))
 
     REARM_AFTER = 300                                          # symbols past the estimate with no MP frame parsed
 
@@ -1805,11 +2260,27 @@ class Phase4Receiver:
             self.mp_spans.append(dict(start_bit=start_bit,end_bit=self.pos,fields=dict(mp)))
 
 
+# The phase-3/4 training receivers arm their silence hold as soon as the guard has its power reference, sampled on
+# every symbol here. A fixed 512-symbol arm point sampled every 16 symbols left the guard one sample short of its
+# reference (31 of 32, because the equalizer starts mid-count), so it armed unable to hold, and a frame lost early in
+# TRN blew up the taps on every retrain (2 % loss toward the caller, line-simulator seed 6, 2026-11-27).
+P3_GUARD_SAMPLE_EVERY = 1
+
+
 class Phase3Receiver:
     """Follow the answerer's TRN (known) after PP with the adaptive equalizer and read J."""
 
     def __init__(self, R: Phase3Rx, k_trn: int = 144 + 288, role: str = "answer"):
         self.eq = SymbolEq(R, k_trn)
+        if self.eq._input_guard is None:
+            # Phase 3 adapts on decisions throughout. A lost frame played as silence makes the normalised update
+            # divide by almost nothing and the taps blow up, so J after it never decodes and both ends wait out
+            # the call (2 % packet loss toward the caller, line-simulator sweep 2026-11-26). Hold on silence,
+            # as the V.90 upstream receiver does; the reference is the TRN's own power.
+            self.eq._input_guard = InputPowerGuard("silence")
+        self.eq._guard_sample_every = P3_GUARD_SAMPLE_EVERY
+        if not self.eq._input_guard.armed:
+            self.eq._input_guard.use_edge_band(self.eq.L // 2)
         self.k_trn, self.role = k_trn, role
         self.idx: list[int] = []
         self._idx_np = np.empty(1024, dtype=np.int64)
@@ -1818,6 +2289,8 @@ class Phase3Receiver:
         self._trn_end_tracker = TrnEndTracker()
         self.j: tuple[int, int, str, int] | None = None
         self._end_est: int | None = None
+        self._false_ends = 0          # estimates that TRN agreement carried on past (an error burst, not the end)
+        self._min_end = 0
 
     def feed(self, max_symbols: int | None = None) -> None:
         if max_symbols is not None and max_symbols < 1:
@@ -1829,6 +2302,9 @@ class Phase3Receiver:
             cpu_started = time.thread_time_ns()
         while (self.j is None and self.eq.k < self.eq.available()
                and (max_symbols is None or self.eq.k - start_symbol < max_symbols)):
+            guard = getattr(self.eq, "_input_guard", None)
+            if guard is not None and not guard.armed and guard.ready():
+                guard.arm()
             y = self.eq.step(decide=decide4)
             r = int(round(-math.atan2((y / tx.P0).imag, (y / tx.P0).real) / (math.pi / 2))) % 4
             k = len(self.idx)
@@ -1839,15 +2315,32 @@ class Phase3Receiver:
             self._idx_np[k] = r
             self.idx.append(r)
             i1, i2 = self.sc.step(1), self.sc.step(1)
-            mismatch = 0 if r == 2 * i2 + i1 else 1
+            # Decided while the input guard held (a lost frame): an erasure, not a TRN-end mismatch. Counted as one,
+            # ~100 garbage symbols per loss latched the TRN end at the loss and kept the false-end check (<= 1/4
+            # mismatches) from ever re-arming, so the J search window passed long before J (seed 6, 2 % loss).
+            erased = guard is not None and guard.holding
+            mismatch = TRN_ERASED if erased else 0 if r == 2 * i2 + i1 else 1
             self.mismatch.append(mismatch)
             tracked_end = self._trn_end_tracker.append(mismatch)
             n = len(self.idx)
-            if self._end_est is None and n >= 16 and sum(self.mismatch[-16:]) >= 8 and (n - 16) > 300:
-                # The TRN is a known sequence, so pin the transition to the exact symbol rather than
-                # leaving it at the granularity of the 16-symbol window that first noticed it.
-                self._end_est = tracked_end or (n - 16 if n >= 512 else None)
-            elif self._end_est is not None and tracked_end is not None:
+            window = self.mismatch[self._end_est:self._end_est + TRN_END_CONFIRM] if self._end_est is not None else ()
+            observed = sum(1 for m in window if m != TRN_ERASED)
+            if (self._end_est is not None and n - self._end_est >= TRN_END_CONFIRM
+                    and observed >= TRN_END_CONFIRM // 2 and trn_errors(window) <= observed // 4):
+                # The peer was still sending TRN well past this "end" (data or J after TRN disagrees with the TRN
+                # sequence on ~3/4 of symbols): it was an error burst inside TRN, which on a dispersive line with
+                # sparse decision errors also ends the longest clean run. Re-arm past it.
+                self._false_ends += 1
+                self._min_end = n - TRN_END_CONFIRM // 2
+                self._end_est = None
+            if self._end_est is None and n >= 16 and trn_errors(self.mismatch[-16:]) >= 8 and (n - 16) > 300:
+                if self._false_ends:
+                    self._end_est = trn_change_point(self.mismatch, self._min_end, n)
+                else:
+                    # The TRN is a known sequence, so pin the transition to the exact symbol rather than
+                    # leaving it at the granularity of the 16-symbol window that first noticed it.
+                    self._end_est = tracked_end or (n - 16 if n >= 512 else None)
+            elif self._end_est is not None and tracked_end is not None and not self._false_ends:
                 # Keep following a longer agreement run if the early estimate
                 # landed on a burst of errors inside the peer's TRN.
                 self._end_est = tracked_end

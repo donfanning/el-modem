@@ -108,6 +108,16 @@ def ridge_taps(matrix, wanted):
 
 
 
+def _nominal_carrier(baud, fc):
+    """The V.34 carrier (Table 2) a receive carrier ``fc`` was offset from: the nearest for this symbol rate. Measured
+    offsets are a few Hz; the carriers of one symbol rate lie 70 Hz or more apart."""
+    try:
+        options = tx.CARRIERS[round(float(baud))]
+    except (KeyError, TypeError, AttributeError):
+        return fc
+    return float(min(options, key=lambda c: abs(c - fc)))
+
+
 class TrnClock:
     def __init__(self):
         self.rows = deque(maxlen=MAX_ROWS)
@@ -192,6 +202,20 @@ class TrnClock:
                           validation_improvement=improvement, benefit_block_bootstrap_1_99=bounds,
                           fit_symbols=[fit_start,fit_stop], validation_symbols=[hold_start,hold_stop],
                           pcm_support_gap_samples=gap, uses_b1_symbols=False, uses_b1_errors=False)
+            # The carrier loop's frequency implies a clock velocity too (carrier_derived_velocity). Score it on the same
+            # held-out block with its own taps, so the gate in apply() can choose by measurement rather than by trust.
+            self.carrier_taps = None
+            expected = self.carrier_derived_velocity(receiver.eq)
+            try:
+                alt = dict(result, samples_per_symbol_correction=expected)
+                alt_windows = windows(source, positions, rotation, clock_shift(alt, ids, dt))
+                alt_h = ridge_taps(alt_windows[fit], desired[fit])
+                alt_err = abs(alt_windows[hold]@alt_h-desired[hold])**2
+                result.update(carrier_velocity_at_fit=expected, validation_mse=float(candidate.mean()),
+                              carrier_validation_mse=float(alt_err.mean()))
+                self.carrier_taps = alt_h
+            except (ValueError, np.linalg.LinAlgError):
+                pass                                   # no comparison: apply() keeps its plain gate
             self.model, self.taps = result, candidate_h
         except (ValueError, np.linalg.LinAlgError) as error:
             self.model = dict(accepted=False, reason=str(error))
@@ -222,9 +246,15 @@ class TrnClock:
     def carrier_derived_velocity(eq):
         """Timing velocity (samples/symbol) implied by the carrier loop's frequency offset.
 
-        A sampling-clock error moves the carrier and the symbol rate by the same fraction, so the carrier loop's offset
-        (radians per symbol) fixes the timing drift: v = -freq * (baud / 2 pi) / fc * samples-per-symbol."""
-        return -eq.freq*(eq.R.baud/(2*math.pi))/eq.R.fc*eq.R.spl
+        A sampling-clock error moves the carrier and the symbol rate by the same fraction, so the carrier's offset fixes
+        the timing drift: v = -offset_hz / fc * samples-per-symbol. The offset is the carrier loop's frequency (radians
+        per symbol) plus however far the receiver already moved its demodulation carrier off the nominal V.34 carrier
+        (the offset measured on the probe, or phase 3's carrier fit): on dialup.world the probe took up -0.23 Hz of the
+        130 ppm clock's 0.25 Hz, the loop then read only -1e-5 and the carrier-derived velocity lost the drift."""
+        fc = float(eq.R.fc)
+        nominal = _nominal_carrier(eq.R.baud, fc)
+        offset_hz = eq.freq*(eq.R.baud/(2*math.pi)) + (fc - nominal)
+        return -offset_hz/nominal*eq.R.spl
 
     FALLBACK_MIN_VELOCITY = 1e-4   # carrier-derived |velocity| below this (about 30 ppm) means no correction is needed
 
@@ -261,15 +291,28 @@ class TrnClock:
                               applied_timing_offset=eq.dt, applied_velocity=eq.vel)
             return
         velocity = self.model['samples_per_symbol_correction']
+        taps = self.taps
         if os.environ.get('V34_CLOCK_FIT_GATE') == '1':
-            # Opt-in plausibility gate (lab/V34_DIALUP_CLOCK_FIT_SWEEP.md): on dialup.world try1 the accepted fit came out
-            # 27% below the carrier-derived value and the data phase never locked, while 15 other fits agreed within 10%.
-            expected = self.carrier_derived_velocity(eq)
+            # Plausibility gate (lab/V34_DIALUP_CLOCK_FIT_SWEEP.md): on dialup.world try1 the accepted fit came out 27%
+            # below the carrier-derived value and the data phase never locked, while 15 other fits agreed within 10%.
+            # But the carrier loop's frequency is not the whole carrier offset -- the equalizer taps absorb part of the
+            # rotation, and a trunk frequency offset moves the carrier without the clock -- so the carrier-derived
+            # velocity reads low on short TRNs: linesim with the far clock 100 ppm off fitted 2.2e-4 (right) and the
+            # gate replaced it by 9e-5, after which data mode never locked. When both were scored on the held-out TRN
+            # (after_feed), the one that validates better is applied, with its own taps.
+            m = self.model
+            expected = m.get('carrier_velocity_at_fit', self.carrier_derived_velocity(eq))
             if abs(velocity-expected) > max(self.GATE_RELATIVE*abs(expected), self.GATE_ABSOLUTE):
-                self.model.update(gate='replaced', gate_fitted_velocity=velocity, gate_carrier_velocity=expected)
-                velocity = expected
+                measured = 'carrier_validation_mse' in m and 'validation_mse' in m
+                if not measured or m['carrier_validation_mse'] < m['validation_mse']:
+                    m.update(gate='replaced', gate_fitted_velocity=velocity, gate_carrier_velocity=expected)
+                    velocity = expected
+                    if measured and getattr(self, 'carrier_taps', None) is not None:
+                        taps = self.carrier_taps
+                else:
+                    m.update(gate='kept', gate_fitted_velocity=velocity, gate_carrier_velocity=expected)
             else:
-                self.model.update(gate='passed', gate_carrier_velocity=expected)
+                m.update(gate='passed', gate_carrier_velocity=expected)
         override = os.environ.get('V34_CLOCK_VELOCITY_OVERRIDE')
         if override:
             # Test-only intervention (lab/V34_NEG_DRIFT_MINUS250_2026_10_12.md): apply this slope instead of the fitted one.
@@ -278,7 +321,7 @@ class TrnClock:
         eq.dt = self.model['offset_samples']+velocity*(
             eq.k-k_trn-self.model['anchor_trn_symbol'])
         eq.vel = velocity
-        eq.h = self.taps.copy()
+        eq.h = taps.copy()
         eq._grid = None
         self.applied = True
         self.model.update(applied_at_symbol=eq.k, applied_timing_offset=eq.dt, applied_velocity=eq.vel)

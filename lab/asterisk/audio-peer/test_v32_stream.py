@@ -121,13 +121,36 @@ class PartsTests(unittest.TestCase):
         lag, ratio = find_echo_delay(tx[:1400], rx, 400)
         self.assertEqual(lag, 230)
 
+    def test_equaliser_step_on_a_near_silent_window_is_bounded(self):
+        # a window over a lost frame: the plain normalised step divided by ~1e-6 and blew the taps up
+        from v32_rx import Equalizer
+        eq = Equalizer(8)
+        unit = [1 + 0j] * 8
+        for _ in range(200):
+            eq.adapt(unit, 0.01 + 0j, 0.05)
+        before = list(eq.w)
+        eq.adapt([1e-3 + 0j] * 8, 1 + 0j, 0.05)
+        moved = max(abs(a - b) for a, b in zip(eq.w, before))
+        self.assertLess(moved, 0.05)                      # no more than an ordinary window's step
+        eq.adapt(unit, 1 + 0j, 0.05)                       # ordinary windows keep the plain NLMS step
+        self.assertAlmostEqual(abs(eq.w[0] - before[0]), 0.05 / 8, delta=0.003)
+
     def test_async_deframer(self):
         d = _AsyncDeframer()
         bits = []
         for b in b"Hi!":
             bits += [0] + [(b >> i) & 1 for i in range(8)] + [1] + [1] * 3
-        out = d.push([1] * 7 + bits[:11]) + d.push(bits[11:])
+        out = d.push([1] * 4) + d.push([1] * 6 + bits[:11]) + d.push(bits[11:])
         self.assertEqual(out, b"Hi!")
+
+    def test_async_deframer_waits_for_idle_before_framing(self):
+        # decoder start-up bits ahead of the first idle run are not characters
+        d = _AsyncDeframer()
+        junk = [0, 1, 1, 1, 1, 1, 1, 0, 0, 1] * 8          # frames as '?' x8 if taken at face value
+        text = []
+        for b in b"ok":
+            text += [0] + [(b >> i) & 1 for i in range(8)] + [1]
+        self.assertEqual(d.push(junk + [1] * 10 + text), b"ok")
 
 
 @unittest.skipUnless(__import__("spandsp_v8").available(), "libspandsp not installed")
@@ -184,3 +207,42 @@ class V42DetectWindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleReversalTests(unittest.TestCase):
+    """Over a ~1.25 s round trip a Patton 1771 restarts its automode: AC->CA, other signals, then a fresh AC.
+    That fresh AC used to "reverse" against the old CA and fake the round trip (review #992)."""
+
+    @staticmethod
+    def _play(m, pattern):
+        import numpy as np
+        from v32_stream import V32Modem  # noqa: F401
+        for (f1, f2), sign, seconds in pattern:
+            for _ in range(round(seconds * 8000 / m.blk)):
+                m._t += m.blk
+                t = (m._t - m.blk + np.arange(m.blk)) / 8000.0
+                x = (0 if sign == 0 else sign) * 1000.0 * (np.cos(2 * np.pi * f1 * t) + np.cos(2 * np.pi * f2 * t))
+                if m.state in ("aa", "cc"):
+                    m._handshake_tones(list(x))
+
+    def _modem(self):
+        from v32_stream import V32Modem
+        m = V32Modem(use_v8=False, capture=False, echo=False)
+        m.state = "aa"
+        return m
+
+    AC = (600, 3000)
+
+    def test_a_fresh_ac_after_other_signals_is_not_a_round_trip(self):
+        for gap in (0.20, 0.49):
+            with self.subTest(gap=gap):
+                m = self._modem()
+                self._play(m, [(self.AC, 1, .2), (self.AC, -1, .8), ((1650, 1850), 1, gap), (self.AC, 1, .3)])
+                self.assertEqual(m.state, "aa")                      # waiting for the fresh attempt's reversal
+                self.assertFalse(any("round trip done" in str(e) for e in m.events))
+
+    def test_a_real_ca_to_ac_reversal_still_completes_after_a_short_dropout(self):
+        m = self._modem()
+        self._play(m, [(self.AC, 1, .2), (self.AC, -1, .6), ((0, 0), 0, .2), (self.AC, -1, .4), (self.AC, 1, .2)])
+        self.assertEqual(m.state, "train1")
+        self.assertTrue(any("round trip done" in str(e) for e in m.events))

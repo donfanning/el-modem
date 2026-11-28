@@ -32,6 +32,7 @@ one codeword downstream, so both directions run at 8000 units/s.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import os
 import threading
@@ -2261,6 +2262,26 @@ def pad_aware_samples(samples, gain: float, law: str) -> list[float]:
     return values[pick].tolist()
 
 
+def pad_landing(gain: float | None, law: str, scale: float):
+    """For ``PcmUpstreamTransmitter(landing=...)``: the value the far side receives for an output sample sent at
+    ``scale`` through a digital ``gain`` (None for none), back in output units. With a gain it is the reachable value
+    nearest the target, which is what ``pad_aware_samples`` sends; without one it is what our G.711 encoder makes of it."""
+    if gain is None:
+        return lambda sample: float(v34_g711.roundtrip(np.rint([sample * scale]), law)[0]) / scale
+    g = float(gain)
+    values = v34_g711.decode(np.arange(256, dtype=np.uint8), law).astype(float)
+    image = np.unique(v34_g711.roundtrip(np.rint(values * g), law).astype(float)).tolist()
+    unit = float(scale) * g
+
+    def land(sample: float) -> float:
+        target = sample * unit
+        i = min(max(bisect.bisect_left(image, target), 1), len(image) - 1)
+        nearest = image[i] if abs(image[i] - target) < abs(image[i - 1] - target) else image[i - 1]
+        return nearest / unit
+
+    return land
+
+
 def cpd_path_gain(peer_cpd: dict) -> float | None:
     """The path gain implied by the CPd prefilter's main tap, or None when it is within 2% of unity."""
     z2 = (peer_cpd.get("precoder") or {}).get("z2") or ()
@@ -2276,7 +2297,8 @@ def analogue_side(profile: dict, law: str, *, points: int = 4, lu: float = 2000.
                   analogue_trn: int = 12096, ack_wait: int = 1200, drn: int = 2,
                   payload: bytes = b"", fast_upstream_profile: pu.PcmUpstreamProfile | None = None,
                   initial_sign: int = 0, fast_upstream_scale: float = 1.0,
-                  trn2u_noise: float = 0.0, pad_aware_upstream: bool = False) -> Side:
+                  trn2u_noise: float = 0.0, pad_aware_upstream: bool = False,
+                  upstream_landing_margin: float = 0.0) -> Side:
     """Upstream: TRN2u, SUVu/CPu, E, then B1u and ``payload`` in PCM-upstream mode. Reads the digital
     modem's codewords; its downstream data mode is set by the CPu it sends.
 
@@ -2286,12 +2308,24 @@ def analogue_side(profile: dict, law: str, *, points: int = 4, lu: float = 2000.
     ``trn2u_noise`` adds Gaussian noise of that fraction of LU to TRN2u and the control sequences. Our TRN2u sits
     exactly on the G.711 grid, so a digital modem that rates the line from it sees no quantisation and picks an
     upstream rate our data cannot reach (Astound's 44,000, 2026-11-19). ``pad_aware_upstream`` aims B1u and data at
-    the far side's grid when the CPd prefilter implies a path gain (see ``pad_aware_samples``)."""
+    the far side's grid when the CPd prefilter implies a path gain (see ``pad_aware_samples``).
+    ``upstream_landing_margin``, when non-zero, has B1u and data prefer points that land on the far side within that
+    fraction of half their spacing (``PcmUpstreamTransmitter``), which a 44,000 upstream needs through Astound's gain."""
     if not 0.0 <= float(trn2u_noise) < 0.5:
         raise ValueError("trn2u_noise must be a fraction of LU in 0..0.5")
+    if not 0.0 <= float(upstream_landing_margin) <= 1.0:
+        raise ValueError("upstream_landing_margin must be in 0..1")
     noise_rng = np.random.default_rng(0x92) if trn2u_noise else None
     coder = up.SymbolCoder(points, initial_sign=initial_sign)
     nb = coder.bits
+    # The TRN2u level the digital modem measures, and so the LU its CPd gain G normalises, is the level that leaves
+    # the codec: our TRN2u points are not G.711 levels, so they arrive rounded (LU 1000 puts out codes 460 and 1372,
+    # rms 1027.1). Scaling PCM upstream by G * nominal LU put Astound's 44,000 constellation (60 exact G.711 levels,
+    # G = 1/1024) 2.6 % low: the top points landed on their neighbours (2026-11-27, replay of sess-20261122).
+    wire = np.array(list(coder._levels.values()), dtype=float) * float(lu)
+    wire_lu = float(np.sqrt(np.mean(v34_g711.decode(
+        v34_g711.encode(np.rint(wire).astype(np.int32), law), law).astype(float) ** 2)))
+    sent_level = [0.0, 0]          # sum of squares and count of the 4-point signals as they left the codec
     carry: list[int] = []
     fast_tx = pu.PcmUpstreamTransmitter(fast_upstream_profile) if fast_upstream_profile is not None else None
     fast_scrambler = v34_tx.Scrambler("answer") if fast_upstream_profile is not None else None
@@ -2329,6 +2363,13 @@ def analogue_side(profile: dict, law: str, *, points: int = 4, lu: float = 2000.
         del carry[:whole]
         if noise_rng is not None and out:
             out = list(np.asarray(out) + noise_rng.normal(0.0, trn2u_noise * lu, len(out)))
+        if out:
+            # What the far codec receives of TRN2u and the control sequences, rounding and dither included: the
+            # level the digital modem measures and its CPd gain normalises (see wire_lu).
+            sent = v34_g711.decode(v34_g711.encode(np.rint(np.asarray(out, dtype=float)).astype(np.int32), law),
+                                   law).astype(float)
+            sent_level[0] += float(np.dot(sent, sent))
+            sent_level[1] += len(sent)
         return out
 
     masks, interval_sets = downstream_cpu_constellations(drn, law)
@@ -2343,7 +2384,8 @@ def analogue_side(profile: dict, law: str, *, points: int = 4, lu: float = 2000.
 
     def data_units(peer_cpd):
         prof = dataclasses.replace(pu.profile_from_cpd(peer_cpd), gain=1.0)
-        scale = float(peer_cpd["gain"]) * lu
+        measured = (sent_level[0] / sent_level[1]) ** 0.5 if sent_level[1] else wire_lu
+        scale = float(peer_cpd["gain"]) * measured
         live["upstream_profile"], live["scale"] = prof, scale
         live["pad_gain"] = cpd_path_gain(peer_cpd) if pad_aware_upstream else None
         if "side" in live:
@@ -2364,7 +2406,8 @@ def analogue_side(profile: dict, law: str, *, points: int = 4, lu: float = 2000.
                 # is called once. Preserve that state after adding diagnostics.
                 fast_side["side"].sent.append("DATA")
                 fast_side["fb1u_marked"] = True
-        tx = pu.PcmUpstreamTransmitter(prof)
+        landing = (pad_landing(live["pad_gain"], law, scale) if upstream_landing_margin else None)
+        tx = pu.PcmUpstreamTransmitter(prof, landing=landing, landing_margin=float(upstream_landing_margin))
         if fast_tx is not None and prof == fast_upstream_profile:
             # FPE's new data phase resets the mapper, trellis and scrambler,
             # but this unchanged CPd keeps using the same causal precoder and
@@ -2552,15 +2595,24 @@ def digital_side(profile: dict, law: str, *, points: int = 4, lu: float | None =
         import v92_modulation_design as modulation_design
         grid = sorted({int(v) for v in v34_g711.decode(np.arange(256), law) if v > 0})
 
-        def adaptive_plan(relative_residual):
-            noise = relative_residual * ADAPTIVE_MAX_RMS
-            plan = modulation_design.design_for_peer(grid, noise, max_rms=ADAPTIVE_MAX_RMS,
+        def adaptive_plan(relative_residual, power_rms=None):
+            # The power budget: with G = 1/LU the line carries the CPd points U, and V.92 has the digital modem design
+            # for mean-square(G x prefilter output) = 1, the analogue modem's desired power, so rms(U) follows the
+            # measured LU (Astound's 40,000 ran at ~0.94 LU, 2026-11-27): a louder caller gets a louder, not a
+            # relatively quieter, constellation (LU 4033 under the fixed cap: 36,000 instead of 38,667). It does not go
+            # below ADAPTIVE_MAX_RMS: the slicer-noise model scales with the budget (relative residual x level), and
+            # the 3-sigma gap was validated at LU ~1029 with this 1328, so a lower budget removes margin the data mode
+            # needs (an ISI test channel lost the upstream at 949 rms). ADAPTIVE_MAX_RMS alone for a fixed gain4.
+            budget = max(float(power_rms), ADAPTIVE_MAX_RMS) if power_rms else ADAPTIVE_MAX_RMS
+            noise = relative_residual * budget
+            plan = modulation_design.design_for_peer(grid, noise, max_rms=budget,
                                                      min_gap_sigmas=ADAPTIVE_GAP_SIGMAS,
                                                      max_drn=19 if adaptive_max_drn is None else adaptive_max_drn)
             if plan is None:
                 return None
             plan["constellation"] = [int(v) for v in plan["constellation"]]
             plan["relative_residual"] = float(relative_residual)
+            plan["max_rms"] = budget
             return plan
 
         adaptive = {"plan": adaptive_plan(ADAPTIVE_PROVISIONAL_RESIDUAL), "final": False, "make_plan": adaptive_plan}
@@ -2575,7 +2627,7 @@ def digital_side(profile: dict, law: str, *, points: int = 4, lu: float | None =
                 "levels_positive": levels, "moduli": moduli, "drn": selected_drn,
                 "rate_bps": float(plan["rate"]), "relative_residual": plan["relative_residual"],
                 "noise_rms": float(plan["noise_rms"]), "gap_sigmas": float(plan["gap_sigmas"]),
-                "fallback_gap_sigmas": plan.get("fallback_gap_sigmas"), "max_rms": ADAPTIVE_MAX_RMS,
+                "fallback_gap_sigmas": plan.get("fallback_gap_sigmas"), "max_rms": plan.get("max_rms", ADAPTIVE_MAX_RMS),
                 "rms": float(plan["rms"]), "trellis": 1, "interval_sets": [0] * 6,
                 "designer": "v92_modulation_design.design_for_peer"}
 
@@ -2618,8 +2670,13 @@ def digital_side(profile: dict, law: str, *, points: int = 4, lu: float | None =
         residual = getattr(decoder, "eq_residual", None)
         target = getattr(decoder, "fit_target_rms", None)
         plan = None
+        power = None
+        if gain["gain4"] is None:                              # 1/LU: the budget is the measured TRN2u level
+            measured = getattr(decoder, "lu", None)
+            if measured is not None and np.isfinite(measured) and measured > 0:
+                power = float(measured)
         if residual is not None and target:
-            plan = adaptive["make_plan"](float(residual) / float(target))
+            plan = adaptive["make_plan"](float(residual) / float(target), power)
         if plan is not None:
             adopt(plan, True)
         else:

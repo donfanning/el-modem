@@ -99,10 +99,9 @@ class V90LapmLinkTests(unittest.TestCase):
             ("direct-both", False, False, True, False, False),
             # The V.42 originator starts directly; the answerer detects ODP.
             ("direct-originator", False, True, True, False, False),
-            # Negative control: the originator waits for ADP while the
-            # answerer starts LAPM directly, so the two startup procedures
-            # cannot synchronize.
-            ("detect-originator", True, False, False, False, False),
+            # The originator waits for an ADP the direct answerer never sends, but hears its flag fill and
+            # enters the protocol phase on that evidence (2026-11-22; this was a negative control).
+            ("detect-originator", True, False, True, False, False),
         )
         for (name, caller_detect, answerer_detect, should_establish,
              expect_odp, expect_adp) in cases:

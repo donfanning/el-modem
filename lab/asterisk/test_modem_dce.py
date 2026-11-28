@@ -162,21 +162,35 @@ class V90DceProfileWiringTests(unittest.TestCase):
         self.assertTrue(profile["v92_rate_renegotiation"])
         from v90_analogue_caller_engine import prepare_v92_analogue_session
         self.assertTrue(prepare_v92_analogue_session(profile, "pcmu")._enable_rate_renegotiation)
+        # Astound inserts 42-bit mark runs at 56k; without the filter the XID response and banner are lost
+        # (offline on four Astound calls, 2026-11-20/21).
+        self.assertTrue(profile["v92_downstream_mark_fill"])
+        self.assertIsNotNone(prepare_v92_analogue_session(profile, "pcmu").mark_fill)
+        self.assertEqual(profile["probe_rms"], "nominal")
         # Our TRN2u is exactly on the G.711 grid; without noise Astound rated it for a 44,000 upstream that our data
         # cannot reach, and with 1.5% of LU it chose 26,667 and carried the login banner (2026-11-19).
-        self.assertEqual(profile["v92_trn2u_noise"], 0.015)
+        # No fixed dither: the digital modem rates a clean TRN2u, and a rejected rate is retried with a small dither
+        # (v90_analogue_caller_engine._V92_RETRY_TRN2U_NOISE). 0.015 held Astound at ~29,333 upstream; clean it
+        # carried 40,000 once the PCM-upstream scale was fixed (313c4c5b, 2026-11-27).
+        self.assertEqual(profile["v92_trn2u_noise"], 0.0)
+        # V.90 6.2: the analogue modem advertises 3000 and 3200 upstream. With only 3429 advertised, a digital modem
+        # that forbids 3429 upstream (Astound's INFO0d) got no V.90 at all: V.34 fallback at 28,800 both ways, where
+        # advertising 3200 gives V.90 31,200 up / 48,000 down (paired runs, 2026-11-27).
+        for field in ("lo3000", "hi3000", "lo3200", "hi3200"):
+            self.assertEqual(profile["info0a_fields"][field], 1, field)
         self.assertTrue(profile["v92_pad_aware_upstream"])
         # DRN 22 (56,000 downstream): Astound's path carries the adjacent-Ucode constellation exactly (B1d error
         # free, login banner, through a rate renegotiation); DRN 10 (40,000) held 3 of 3 (2026-11-20).
         self.assertEqual(profile["v92_downstream_drn"], 22)
         self.assertEqual(prepare_v92_analogue_session(profile, "pcmu")._drn_down, 22)
         self.assertEqual(prepare_v92_analogue_session(profile, "pcmu")._upstream_options,
-                         {"trn2u_noise": 0.015, "pad_aware_upstream": True})
+                         {"trn2u_noise": 0.0, "pad_aware_upstream": True,
+                          "upstream_landing_margin": 0.0})
         # Up to 100 ms of Phase 2 is concealed instead of ending the call: replayed gaps that long in INFO0d,
         # Tone B, L1/L2 and before INFO1d all still reach data (2026-11-20). A gap on INFO1d itself loses it at
         # any length (it did at 40 ms), and a longer outage still fails closed.
         self.assertEqual(profile["phase2_rtp_gap_policy"], "fill_silence")
-        self.assertEqual(profile["phase2_rtp_gap_max_samples"], 800)
+        self.assertEqual(profile["phase2_rtp_gap_max_samples"], 1280)
         # V.92 Phase 3/4 training rides out 160 ms: replayed gaps in TRN1u, TRN2d, SUV/CP and before E all still
         # reach data, and a 60 ms one ended a live Astound call (2026-11-19).
         self.assertEqual(profile["v92_training_rtp_gap_max_samples"], 1280)
@@ -198,7 +212,7 @@ class V90DceProfileWiringTests(unittest.TestCase):
             self.assertTrue(chain.engine._v92_requested)
             self.assertFalse(chain.engine._v92_selected)
             self.assertEqual(chain.engine._phase2_gap_policy, "fill_silence")
-            self.assertEqual(chain.engine._phase2_gap_max_samples, 800)
+            self.assertEqual(chain.engine._phase2_gap_max_samples, 1280)
         finally:
             session.stop()
             sock.close()
@@ -326,11 +340,11 @@ class V90DceProfileWiringTests(unittest.TestCase):
             ("originate", "answer", V8_PCM_ANALOG,
              attach_v90_analogue_caller_profile(
                  {"line_mode": "chain", "chain": {}},
-                 self.caller_profile(), "originate"), False),
+                 self.caller_profile(), "originate"), True),     # the calling DCE originates LAPM
             ("answer", "originate", V8_PCM_DIGITAL,
              attach_v90_digital_answerer_profile(
                  {"line_mode": "chain", "chain": {}},
-                 self.profile(), "answer"), True),
+                 self.profile(), "answer"), False),
         )
         for tx_role, rx_role, pcm_role, configured, lapm_calling_party in cases:
             with self.subTest(tx_role=tx_role):
@@ -420,9 +434,9 @@ class V90DceProfileWiringTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"V42_FORCE_DETECT_AFTER_V8": "1"}):
                 session.poll(time.monotonic())
             start_v42.assert_called_once()
-            self.assertFalse(
+            self.assertTrue(
                 start_v42.call_args.kwargs["calling_party"],
-                "the V.90 analogue caller takes the V.34 answer/LAPM answer role")
+                "the calling DCE originates LAPM on the V.34 fallback (2026-11-21)")
             self.assertTrue(start_v42.call_args.kwargs["detect"])
         finally:
             session.stop()
@@ -543,6 +557,45 @@ class V90DceProfileWiringTests(unittest.TestCase):
             path.write_text(json.dumps(bad))
             with self.assertRaisesRegex(ValueError, "rate_mask must be an integer"):
                 load_v90_digital_answerer_profile(str(path), law="pcmu")
+
+
+class ConnectDeadlineTests(unittest.TestCase):
+    """The connect deadline restarts with each training restart, up to a bound (2026-11-22 Astound call)."""
+
+    @staticmethod
+    def session(engine):
+        import modem_dce
+        session = modem_dce.OnlineAudioSession.__new__(modem_dce.OnlineAudioSession)
+        session._v22, session._created = engine, 0.0
+        session._training_restarts_seen, session._training_restart_at = 0, None
+        session._want_v42, session._v42_xid_fallback = False, True
+        return session
+
+    def test_a_retrain_restarts_the_deadline_and_the_restarts_are_bounded(self):
+        import modem_dce
+        from types import SimpleNamespace
+        from unittest import mock
+        clock = [40.0]
+        engine = SimpleNamespace(state="training", training_restarts=0)
+        session = self.session(engine)
+        with mock.patch.object(modem_dce.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(modem_dce.OnlineAudioSession, "negotiation_complete",
+                                  new_callable=mock.PropertyMock, return_value=False):
+            self.assertFalse(session.failed)
+            engine.training_restarts = 1                     # the peer retrains at 40 s
+            self.assertFalse(session.failed)
+            clock[0] = 80.0                                  # 40 s after the restart: still inside the deadline
+            self.assertFalse(session.failed)
+            clock[0] = 86.0
+            self.assertTrue(session.failed)
+            self.assertIn("training restart 1", session.failure_cause())
+            clock[0] = 100.0
+            engine.training_restarts = modem_dce.V22_CONNECT_MAX_RESTARTS + 1   # past the bound: no extension
+            self.assertTrue(session.failed)
+            plain = self.session(SimpleNamespace(state="training"))   # engines without the counter keep 45 s
+            clock[0] = 46.0
+            self.assertTrue(plain.failed)
+            self.assertEqual(plain.failure_cause(), "connect timeout: no negotiation within 45.0 s")
 
 
 class MetricsSerializationTests(unittest.TestCase):
@@ -3971,8 +4024,12 @@ class OnlineAudioSessionTests(unittest.TestCase):
             o_sock.close()
             a_sock.close()
 
-    def test_v8_lapm_reversed_direct_detect_roles_do_not_establish_lapm(self) -> None:
-        """Negative control for reversed direct/detect roles after V.8."""
+    def test_v8_lapm_reversed_direct_detect_roles_follow_the_answerers_flags(self) -> None:
+        """Reversed direct/detect roles after V.8: the detecting originator hears the direct answerer's flag fill.
+
+        This was a negative control (the originator never sent XID and went 'unsupported'). Since 2026-11-22 a
+        peer idling in V.42 flags is evidence enough: the originator enters the protocol phase, as it must for
+        the Patton pool whose ADP came back after T400 (2026-11-21)."""
         from modem_dce import line_from_ms
         from v8 import V8_PROTOCOL_LAPM_V42
 
@@ -4027,12 +4084,11 @@ class OnlineAudioSessionTests(unittest.TestCase):
                 if sent and time.monotonic() >= finish_at:
                     break
             self.assertTrue(sent, "V.8 did not complete before the polarity probe")
-            self.assertEqual(originate._v22._v42.stats["xid_tx"], 0)
-            self.assertEqual(answer._v22._v42.stats["xid_tx"], 0)
-            self.assertNotEqual(originate._v22._v42.state, "lapm")
-            self.assertNotEqual(answer._v22._v42.state, "lapm")
-            self.assertEqual(originate._v22._v42.state, "unsupported")
-            self.assertEqual(answer._v22._v42.state, "idle")
+            self.assertEqual(originate._v22._v42._phase, "protocol")
+            self.assertIn("peer idles in V.42 flags without our seeing its ADP: beginning the protocol phase",
+                          originate._v22._v42.events)
+            self.assertGreaterEqual(originate._v22._v42.stats["xid_tx"], 1)
+            self.assertNotEqual(originate._v22._v42.state, "unsupported")
         finally:
             originate.stop()
             answer.stop()
@@ -4492,7 +4548,9 @@ class OnlineAudioSessionTests(unittest.TestCase):
             self.assertTrue(near._v22.connected and far._v22.connected)
             near.poll(time.monotonic())
             self.assertTrue(near._v42_started)
-            for _ in range(80):
+            # The far end runs no V.42 and sends nothing: with no round trip measured (V.22), detection listens for
+            # T400 plus the 4 s bound before falling back (2026-11-22, evidence-based detection).
+            for _ in range(300):
                 exchange_frame()
                 near.poll(time.monotonic())
                 if near._v22.v42_mode == "failed":
@@ -8751,3 +8809,219 @@ class RtpJitterByLineModeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CallEndMetricsTests(unittest.TestCase):
+    """The final call report says why the call ended (2026-11-21: it never did)."""
+
+    def test_first_reason_wins_and_carries_detail(self):
+        from types import SimpleNamespace
+        import modem_dce
+        session = SimpleNamespace(_created=0.0)
+        modem_dce._note_call_end(session, "training-failed", cause="x")
+        modem_dce._note_call_end(session, "remote-hangup")
+        self.assertEqual(session.call_end["reason"], "training-failed")
+        self.assertEqual(session.call_end["cause"], "x")
+        modem_dce._note_call_end(None, "ignored")                          # no session: no-op
+
+    def test_failure_cause_names_the_connect_timeout(self):
+        from types import SimpleNamespace
+        import time
+        import modem_dce
+        fake = SimpleNamespace(_v22=SimpleNamespace(state="training", kind="v22"),
+                               negotiation_complete=False,
+                               _created=time.monotonic() - modem_dce.V22_CONNECT_TIMEOUT_SECONDS - 1,
+                               _strict_xid_failed=lambda: False,
+                               _training_restarts_seen=0, _training_restart_at=None)
+        fake._connect_timed_out = lambda: modem_dce.OnlineAudioSession._connect_timed_out(fake)
+        cause = modem_dce.OnlineAudioSession.failure_cause(fake)
+        self.assertIn("connect timeout", cause)
+        fake._v22 = SimpleNamespace(state="x", kind="v90", failed_reason="retrain limit")
+        self.assertIn("retrain limit", modem_dce.OnlineAudioSession.failure_cause(fake))
+
+    def test_failed_stays_a_property_and_failure_cause_a_method(self):
+        # A misplaced insertion once turned `failed` into a bound method, which is always truthy: every call
+        # would have been hung up during training.
+        import modem_dce
+        self.assertIsInstance(modem_dce.OnlineAudioSession.__dict__["failed"], property)
+        self.assertTrue(callable(modem_dce.OnlineAudioSession.__dict__["failure_cause"]))
+
+
+
+class CallReportDurabilityTests(unittest.TestCase):
+    """The call report survives however the call and the process end (2026-11-23: the DTE hangup and a container
+    stop arrived together; the stop's interrupt aborted the teardown and the report was lost on about a third
+    of data calls)."""
+
+    @staticmethod
+    def _read(path):
+        import json
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def _session(self, dsp_close, *, stats_hook=None):
+        import threading
+        from types import SimpleNamespace
+        import modem_dce
+        events = []
+
+        def link_stats():
+            events.append("link_stats")
+            if stats_hook is not None:
+                stats_hook(len([e for e in events if e == "link_stats"]))
+            return {"call_end": {"reason": "local-hangup"}, "tx_rate": 33600, "rx_rate": 33600,
+                    "call_measurements": {"rtt_ms": 120.0},
+                    "report_number": len([e for e in events if e == "link_stats"])}
+
+        def dsp():
+            events.append("dsp")
+            if dsp_close is not None:
+                dsp_close()
+
+        fake = SimpleNamespace(
+            _stop=threading.Event(), _gc_pause_end=lambda: events.append("gc"),
+            _thread=SimpleNamespace(is_alive=lambda: False), _tx_watchdog=None, _capture=None,
+            _timer_resolution_request=None, _dsp_capture=SimpleNamespace(close=dsp), link_stats=link_stats)
+        fake._write_call_report = (lambda *a, **k: modem_dce.OnlineAudioSession._write_call_report(fake, *a, **k))
+        return fake, events
+
+    def _stop(self, fake, path):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        import modem_dce
+        err = io.StringIO()
+        with patch.dict(os.environ, {"EL_MODEM_METRICS_FILE": path}), contextlib.redirect_stderr(err):
+            try:
+                modem_dce.OnlineAudioSession.stop(fake)
+            finally:
+                self.stderr = err.getvalue()
+
+    def test_a_stop_signal_during_the_teardown_waits_for_the_report(self):
+        import tempfile
+        import modem_dce
+
+        def signal_arrives(n):
+            if n == 1:
+                modem_dce.TerminationGuard.handle_sigterm()          # SIGTERM while the report is being built
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "caller-metrics.json")
+            fake, events = self._session(None, stats_hook=signal_arrives)
+            with self.assertRaises(KeyboardInterrupt):
+                self._stop(fake, path)
+            self.assertEqual(self._read(path)["call_measurements"], {"rtt_ms": 120.0})
+            self.assertEqual(events, ["link_stats"])                 # the stop then went ahead
+            self.assertIn("[measurements] ", self.stderr)
+            self.assertIn("[teardown] threads", self.stderr)
+
+    def test_a_kill_during_the_dsp_dump_leaves_the_report_and_restores_collection(self):
+        import tempfile
+
+        def killed():
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "caller-metrics.json")
+            fake, events = self._session(killed)
+            with self.assertRaises(KeyboardInterrupt):
+                self._stop(fake, path)
+            self.assertEqual(self._read(path)["report_number"], 1)
+            self.assertEqual(events, ["link_stats", "dsp", "gc"])
+            self.assertEqual(os.listdir(directory), ["caller-metrics.json"])          # no temporary left
+            self.assertIn("teardown continuing", self.stderr)
+            self.assertNotIn("wrote final call report", self.stderr)
+
+    def test_the_report_comes_first_and_is_rewritten_after_the_slow_steps(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "caller-metrics.json")
+            fake, events = self._session(None)
+            self._stop(fake, path)
+            self.assertEqual(events, ["link_stats", "dsp", "gc", "link_stats"])
+            self.assertEqual(self._read(path)["report_number"], 2)
+            self.assertIn("wrote final call report", self.stderr)
+            self.assertRegex(self.stderr, r"\[teardown\] threads \d+\.\d\ds report \d+\.\d\ds dsp_capture "
+                                          r"\d+\.\d\ds gc \d+\.\d\ds report_final \d+\.\d\ds")
+            summary = [line for line in self.stderr.splitlines() if line.startswith("[measurements] ")]
+            self.assertEqual(len(summary), 1)
+            self.assertEqual(json.loads(summary[0].split(" ", 1)[1])["call_measurements"]["rtt_ms"], 120.0)
+
+    def test_a_failed_report_still_finishes_the_teardown_then_raises(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "missing-directory", "caller-metrics.json")
+            fake, events = self._session(None)
+            with self.assertRaises(FileNotFoundError):
+                self._stop(fake, path)
+            self.assertEqual(events, ["link_stats", "dsp", "gc"])
+            self.assertIn("final call report failed", self.stderr)
+
+    def test_a_failed_write_keeps_the_previous_report_whole(self):
+        import tempfile
+        import modem_dce
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "caller-metrics.json")
+            modem_dce._write_json_durable(path, {"call": 1})
+            with self.assertRaises(TypeError):
+                modem_dce._write_json_durable(path, {"call": 2, "bad": object()})
+            self.assertEqual(self._read(path), {"call": 1})
+            self.assertEqual(os.listdir(directory), ["caller-metrics.json"])
+
+
+class TerminationGuardTests(unittest.TestCase):
+    def test_outside_a_held_section_a_stop_interrupts_at_once(self):
+        import modem_dce
+        with self.assertRaises(KeyboardInterrupt):
+            modem_dce.TerminationGuard.handle_sigterm()
+
+    def test_nested_sections_deliver_one_interrupt_at_the_outermost_end(self):
+        import modem_dce
+        guard = modem_dce.TerminationGuard
+        reached = []
+        with self.assertRaises(KeyboardInterrupt):
+            with guard.held():
+                with guard.held():
+                    guard.handle_sigterm()
+                    reached.append("inner")
+                reached.append("outer")
+        self.assertEqual(reached, ["inner", "outer"])
+        with guard.held():                                       # and the guard is clear afterwards
+            pass
+
+    def test_an_error_inside_the_section_is_not_masked_and_the_stop_still_arrives(self):
+        from unittest.mock import patch
+        import modem_dce
+        guard = modem_dce.TerminationGuard
+        with patch.object(modem_dce._thread, "interrupt_main") as interrupt:
+            with self.assertRaises(ValueError):
+                with guard.held():
+                    guard.handle_sigterm()
+                    raise ValueError("teardown failed")
+        interrupt.assert_called_once_with()
+        with guard.held():
+            pass
+
+    def test_the_handler_does_not_deadlock_when_the_signal_lands_inside_the_guards_own_lock(self):
+        # The main thread can be inside held()/_leave() holding the lock when the handler runs.
+        import modem_dce
+        guard = modem_dce.TerminationGuard
+        with self.assertRaises(KeyboardInterrupt):
+            with guard.held():
+                with guard._lock:
+                    guard.handle_sigterm()                    # would block forever on a plain Lock
+
+    def test_off_the_main_thread_the_interrupt_goes_to_the_main_thread(self):
+        import threading
+        from unittest.mock import patch
+        import modem_dce
+        guard = modem_dce.TerminationGuard
+        with patch.object(modem_dce._thread, "interrupt_main") as interrupt:
+            def teardown():
+                with guard.held():
+                    guard.handle_sigterm()
+            worker = threading.Thread(target=teardown)
+            worker.start()
+            worker.join()
+        interrupt.assert_called_once_with()

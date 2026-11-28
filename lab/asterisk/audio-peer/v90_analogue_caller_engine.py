@@ -28,11 +28,50 @@ from v90_analogue_phase3_tx import V90AnaloguePhase3Transmitter
 from v90_analogue_phase4 import (V90AnaloguePhase4Controller,
                                  V90AnaloguePhase4MediaTx)
 from v90_media_clock import RtpMediaClock
+
+# V.90 Phase-2 restarts per call. One meant a single unlucky Phase 2 and its retry ended the call (Astound over our SIP trunk,
+# 2026-11-24, tone B lost twice with only 2-packet gaps); the connect timeout still bounds the whole attempt.
+PHASE2_RETRAIN_MAX = 2
 import v90_info_reference as v90
 import v34_tx
 import v34_info
 from v90_dil import dil_codewords_match, dil_g711_codewords
 from v90_mp_policy import select_downstream_drn_from_jd
+
+
+# Data-mode retrains the digital modem may start per call, and the TRN2u dither ladder each one climbs: a doubling
+# search from a small dither, so a rejected rate is retried just below it rather than far below. With the PCM-upstream
+# scale fixed (313c4c5b) Astound carried 40,000 with no dither, rejected 44,000, and the old first step (0.004) dropped
+# a retrain straight to 30,667 (2026-11-27). The limit bounds the search; it is not where it stops.
+_V92_DATA_RETRAIN_LIMIT = 5
+_V90_DATA_RETRAIN_LIMIT = 3
+_TRAINING_RESTART_EVENTS = frozenset(("phase3-retrain-started", "v92-rate-ru-start"))
+_V92_RETRY_TRN2U_NOISE = (0.001, 0.002, 0.004, 0.008, 0.015)
+
+_PROBE_PEAK_LIMIT = 32000.0   # below 16-bit full scale, which both G.711 laws reach
+
+
+def resolve_probe_rms(value, nominal_peak: float) -> float:
+    """The L2 probe RMS a profile asks for; L1 is sent at twice it (+6 dB).
+
+    ``"nominal"`` sends L2 at the same continuous-tone power as Tone A
+    (nominal_peak / sqrt 2), the V.34 10.1.2.4 relationship. A fixed 300 left L2
+    9 dB under Tone A and a Patton 3120 never sent Sd; at nominal it did
+    (review #990, 2026-11-21). A number is kept as an explicit override. Either
+    way the actual L1 waveform must stay clear of clipping.
+    """
+    if value == "nominal":
+        rms = float(nominal_peak) / np.sqrt(2.0)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        rms = float(value)
+    else:
+        raise ValueError("probe_rms must be a positive number or \"nominal\"")
+    if not np.isfinite(rms) or rms <= 0:
+        raise ValueError("probe_rms must be finite and positive")
+    peak = float(np.max(np.abs(probing_signal(.160, rms * 2.0))))
+    if peak > _PROBE_PEAK_LIMIT:
+        raise ValueError(f"probe_rms {rms:.0f} drives L1 to {peak:.0f}, past the {_PROBE_PEAK_LIMIT:.0f} headroom")
+    return rms
 
 
 FS = 8000
@@ -45,7 +84,9 @@ _DEFAULT_CP_COMMON = {
     "spectral_sign_bits": 0,
 }
 _DEFAULT_CP_PROFILE = {
-    "analog_rate_mask": 0x1081, "codec_masks": None,
+    # Every upstream rate our transmitter has (4800..33600); the peer's MP picks the maximum. 0x1081 (4800,
+    # 21600, 33600 only) came from a test fixture and held a Patton 3120 (MP max 28800) at 21600 (2026-11-22).
+    "analog_rate_mask": 0x1FFF, "codec_masks": None,
     "lookahead": 1, "gain_q13": 0x4000,
     "shape_q6": (0x10, -16, 0x08, -24), **_DEFAULT_CP_COMMON,
 }
@@ -57,6 +98,35 @@ _SILENCE = {"pcmu": 0xff, "pcma": 0xd5}
 # stays fail-closed unless its own policy says otherwise. A 400 ms ZeroTier outage ended a relay call at 300 ms
 # (2026-11-19); a WAN relay path has seen 0.4-3.8 s ones.
 DATA_GAP_FILL_MAX_SAMPLES = 11200
+
+
+class _ToneBDetector:
+    """Tone B (1200 Hz) for > 50 ms: three 160-sample blocks dominated by it, as V92AnalogueSession._tone_b_heard."""
+    HZ, BLOCK, BLOCKS, SHARE, MIN_RMS = 1200.0, 160, 3, 0.8, 100.0
+
+    def __init__(self) -> None:
+        n = np.arange(self.BLOCK)
+        self._ref = np.exp(-2j * np.pi * self.HZ * n / 8000.0)
+        self.reset()
+
+    def reset(self) -> None:
+        self._pending = np.zeros(0)
+        self._run = 0
+
+    def heard(self, x: np.ndarray) -> bool:
+        self._pending = np.concatenate((self._pending, np.asarray(x, dtype=float)))
+        while len(self._pending) >= self.BLOCK:
+            seg, self._pending = self._pending[:self.BLOCK], self._pending[self.BLOCK:]
+            power = float(np.mean(seg ** 2))
+            tone = 2.0 * abs(np.dot(seg, self._ref)) ** 2 / self.BLOCK ** 2
+            if power >= self.MIN_RMS ** 2 and tone >= self.SHARE * power:
+                self._run += 1
+                if self._run >= self.BLOCKS:
+                    self._pending = np.zeros(0)
+                    return True
+            else:
+                self._run = 0
+        return False
 
 
 def prepare_v92_analogue_session(profile: dict, law: str):
@@ -71,8 +141,15 @@ def prepare_v92_analogue_session(profile: dict, law: str):
     drn_down = profile.get("v92_downstream_drn", 2)
     if isinstance(drn_down, bool) or not isinstance(drn_down, int) or not 1 <= drn_down <= 22:
         raise ValueError("v92_downstream_drn must be an integer in 1..22")
+    # LU (V.92 3.8): the TRN1u/TRN2u level, "the desired data mode transmit power"; the digital modem's G = 1/LU makes
+    # the data power follow it. In this 16-bit scale 1000 is about -24 dBm0; V.92 Table 6 uses 1000 for -12 dBm0 on
+    # the 14-bit u-law scale, where ours is about 3990 (2026-11-27).
+    lu = profile.get("v92_lu", 1000.0)
+    if isinstance(lu, bool) or not isinstance(lu, (int, float)) or not 100.0 <= float(lu) <= 8000.0:
+        raise ValueError("v92_lu must be a number in 100..8000")
     return V92AnalogueSession(
         law=law,
+        lu=float(lu),
         drn_down=drn_down,
         dil_ucodes=tuple(profile.get("v92_dil_ucodes", ())),
         fractional_tx_timing=bool(profile.get("v92_fractional_tx_timing", False)),
@@ -84,8 +161,9 @@ def prepare_v92_analogue_session(profile: dict, law: str):
         # Lab options for a digital modem that rates our upstream too high (v92_phase4_controller.analogue_side).
         trn2u_noise=float(profile.get("v92_trn2u_noise", 0.0)),
         pad_aware_upstream=bool(profile.get("v92_pad_aware_upstream", False)),
+        upstream_landing_margin=float(profile.get("v92_upstream_landing_margin", 0.0)),
         # Strip the runs of marks Astound inserts into a 56000 downstream (v92_analogue_session.DownstreamMarkFill).
-        downstream_mark_fill=bool(profile.get("v92_downstream_mark_fill", False)),
+        downstream_mark_fill=profile.get("v92_downstream_mark_fill", False),
         # The negotiated V.8 protocol mask is not known until Phase 2. Set the
         # final LAPM detection policy on this unused session at handoff.
         lapm_detect=True,
@@ -243,16 +321,18 @@ class V90AnalogueCallerPhase2Engine:
 
     @property
     def v42_calling_party(self) -> bool:
-        # V.90 §9.2.2.1.9 makes the analogue modem the V.34 answer modem on
-        # fallback. V.42 §7.2.1.1 derives LAPM roles from the carrier role
-        # assigned by the modulation Recommendation, so this side is the
-        # LAPM answerer even though it originated the PSTN call.
-        return self._v92_session is not None
+        # The calling DCE (the V.8 CM sender) is the LAPM originator, on the V.90/V.92 path and on a V.34 fallback
+        # alike. Taking the role from the fallback's V.34 *answer* carrier role (V.90 §9.2.2.1.9) made this side the
+        # LAPM answerer; Astound's server, also an answerer, then idled flags for 5 s while we waited, and LAPM never
+        # came up (2026-11-21, astound-cpdfix: our V.34 receive was perfect, 3,000 flags/s, and nobody sent XID).
+        return True
 
     def start_v42(self, *args, **kwargs) -> None:
         fallback = self._v34_fallback_engine
         if fallback is None:
             raise RuntimeError("V.90 Phase 4 manages its own LAPM link")
+        if getattr(self, "call_measurements", None) is not None:
+            fallback.call_measurements = self.call_measurements
         fallback.start_v42(*args, **kwargs)
 
     @property
@@ -263,7 +343,9 @@ class V90AnalogueCallerPhase2Engine:
         if self._v92_session is not None:
             return self._v92_session.lapm
         phase4 = self._phase4_controller
-        link = None if phase4 is None else phase4.lapm
+        link = None if phase4 is None else (phase4.lapm or getattr(phase4, "carried_lapm", None))
+        # During a retrain from data the V.42 link is carried, not attached to any Phase 4 yet.
+        link = link or self._v90_carried_lapm or self._v92_carried_lapm
         return None if link is None else getattr(link, "_v42", None)
 
     def __init__(self, *, role: str, negotiation: dict, media_at: int,
@@ -394,10 +476,10 @@ class V90AnalogueCallerPhase2Engine:
                 or not 1 <= clock_violation_epochs <= 16):
             raise ValueError(
                 "phase2_clock_violation_epochs must be an integer in 1..16")
-        for key in ("nominal_peak", "probe_rms"):
-            value = float(profile[key])
-            if not np.isfinite(value) or value <= 0:
-                raise ValueError(f"{key} must be finite and positive")
+        value = float(profile["nominal_peak"])
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("nominal_peak must be finite and positive")
+        self._probe_rms = resolve_probe_rms(profile["probe_rms"], value)
 
         self.law = law
         self._negotiation = dict(negotiation)
@@ -456,7 +538,9 @@ class V90AnalogueCallerPhase2Engine:
         self._phase4_lapm_detect = lapm_detect_required(
             v8_protocols,
             force_detect=os.environ.get("V42_FORCE_DETECT_AFTER_V8", "0") == "1")
-        hold_ms = self._profile.get("phase4_data_fault_hold_ms", 0)
+        # Invalid V.90 data frames are held (dropped, LAPM retransmits) for up to the data gap limit by default:
+        # the path can splice silence into data - 561 octets of 0xFF ended a clean 56k Patton link (2026-11-22).
+        hold_ms = self._profile.get("phase4_data_fault_hold_ms", DATA_GAP_FILL_MAX_SAMPLES // 8)
         if (isinstance(hold_ms, bool) or not isinstance(hold_ms, int)
                 or not 0 <= hold_ms <= 10000):
             raise ValueError("phase4_data_fault_hold_ms must be an integer in 0..10000")
@@ -470,7 +554,7 @@ class V90AnalogueCallerPhase2Engine:
             info1a_builder=self._build_info1a,
             probe_builder=probing_signal,
             nominal_peak=float(profile["nominal_peak"]),
-            probe_rms=float(profile["probe_rms"]),
+            probe_rms=self._probe_rms,
             # The renderer's cursor is the DCE/RTP transmit sample clock. The
             # controller schedules INFO0a at the end of the Phase 1 silence;
             # starting the cursor there would emit that signal immediately
@@ -493,6 +577,21 @@ class V90AnalogueCallerPhase2Engine:
         self._phase3_session: V90AnaloguePhase3Session | None = None
         self._phase3_tx: V90AnaloguePhase3Transmitter | None = None
         self._phase3_retrain_attempts = 0
+        # Retrains the digital modem starts from V.92 data (Tone B after it rejected our upstream), counted apart
+        # from Phase 3 recoveries, and the TRN2u dither escalated for each retry (see _retrain_from_v92_phase3).
+        self._v92_data_retrains = 0
+        # V.90 9.5.2.2: Tone B for > 50 ms during Phase 4 or data is the digital modem's retrain. A Patton 3120 sent it
+        # after its rate renegotiation went unanswered and hung up when we didn't answer either (2026-11-22, #1005).
+        self._v90_data_retrains = 0
+        # Upstream ceiling learned from the peer this call (see _note_peer_upstream_cap); None until it asks.
+        self._upstream_cap: int | None = None
+        self._v90_carried_lapm = None
+        self._v92_carried_lapm = None
+        self._tone_b = _ToneBDetector()
+        # A retrain from data keeps carrier (and the V.42 link) up for the DCE until it ends; failure ends it.
+        self._data_retrain_active = False
+        self._was_connected = False
+        self._v92_trn2u_noise = float(profile.get("v92_trn2u_noise", 0.0))
         self._phase2_retrain_attempts = 0
         # Phase-3 retrains started because a V.92 digital modem never acknowledged CPt. Such a retrain
         # re-runs Phase 2, which may still need its own recovery (Astound, 2026-11-20).
@@ -553,6 +652,20 @@ class V90AnalogueCallerPhase2Engine:
 
     @property
     def connected(self) -> bool:
+        if self._failed:
+            # A failed engine has no carrier, whatever its sessions still say: a 2.28 s RTP gap failed the V.92
+            # session while its stage stayed "data", so the DCE held a dead link until the DTE hung up and never
+            # reported NO CARRIER (Astound, 2026-11-28).
+            return False
+        live = self._connected_now()
+        if live:
+            self._data_retrain_active = False
+            self._was_connected = True
+        # Hold carrier only for a link that was up: a retrain before the first CONNECT must not report one
+        # (Astound's Tone B in Phase 4 made the DCE send "CONNECT 0", 2026-11-22).
+        return live or (self._data_retrain_active and self._was_connected and not self._failed)
+
+    def _connected_now(self) -> bool:
         if self._v92_session is not None:
             link = self._v92_session.lapm
             return bool(self._v92_session.connected and link is not None
@@ -560,7 +673,8 @@ class V90AnalogueCallerPhase2Engine:
         if self._v34_fallback_engine is not None:
             return bool(self._v34_fallback_engine.connected)
         phase4 = self._phase4_controller
-        if phase4 is None or phase4.state != phase4.DATA:
+        # A rate renegotiation (9.6) leaves DATA briefly but keeps the link and its LAPM.
+        if phase4 is None or (phase4.state != phase4.DATA and not getattr(phase4, "renegotiating", False)):
             return False
         link = phase4.lapm
         return bool(link is not None and link.v42_resolved and not link.v42_lost)
@@ -571,8 +685,14 @@ class V90AnalogueCallerPhase2Engine:
         if self._v34_fallback_engine is not None:
             return int(self._v34_fallback_engine.bit_rate)
         if self._v92_session is not None:
-            link = self._v92_session.lapm
-            return 0 if link is None else int(getattr(link, "rate", 0))
+            # The PCM upstream the digital modem's CPd set. (V90LapmLink has no ``rate``; reading one reported tx_rate
+            # 0 on every V.92 call.)
+            if self._v92_session.lapm is None:
+                return 0
+            side = getattr(self._v92_session, "_p4", None)
+            peer = None if side is None else getattr(side, "peer_cp", None)
+            rate = None if not isinstance(peer, dict) else peer.get("rate")
+            return 0 if rate is None else int(round(float(rate)))
         profile = (None if self._phase4_controller is None
                    else self._phase4_controller.upstream_profile)
         return 0 if profile is None else int(round(float(profile.rate)))
@@ -588,12 +708,16 @@ class V90AnalogueCallerPhase2Engine:
         if self._v34_fallback_engine is not None:
             return int(getattr(self._v34_fallback_engine, "rx_bit_rate", 0))
         if self._v92_session is not None:
-            side = getattr(self._v92_session, "_p4", None)
-            peer = None if side is None else getattr(side, "peer_cp", None)
-            rate = None if not isinstance(peer, dict) else peer.get("rate")
-            return 0 if rate is None else int(round(float(rate)))
+            # V.92: the digital modem's CPd describes the PCM *upstream* (it is what bit_rate and the LAPM run at); the
+            # downstream is the DRN our CPu asked for. Reporting the CPd rate made CONNECT and rx_rate show the
+            # upstream (CONNECT 29333 / 40000 on Astound calls that were 56,000 down, 2026-11-22..27).
+            if self._v92_session.lapm is None:
+                return 0
+            drn = getattr(self._v92_session, "_drn_down", None)
+            return 0 if drn is None else int(round((int(drn) + 20) * 8000 / 6))
         phase4 = self._phase4_controller
-        if (phase4 is None or phase4.state != phase4.DATA
+        if (phase4 is None
+                or (phase4.state != phase4.DATA and not getattr(phase4, "renegotiating", False))
                 or not isinstance(phase4.cp_profile, dict)):
             return 0
         rate = phase4.cp_profile.get("rate")
@@ -650,18 +774,61 @@ class V90AnalogueCallerPhase2Engine:
         link = None if self._phase4_controller is None else self._phase4_controller.lapm
         return None if link is None else link.v42_compression
 
+    def measured_round_trip(self):
+        """(seconds, source, resolution) from V.90 Phase 2 (RTDEa), or None: CallMeasurements' engine hook."""
+        rtd = self._measured_round_trip_samples()
+        return (rtd / 8000, "v90 phase 2 rtde", 0.0025) if rtd else None
+
+    def _measured_round_trip_samples(self) -> int:
+        """The round trip Phase 2 measured from the Tone A/Tone B reversals (0 if unknown).
+
+        A retrain rebuilds Phase 2, and its recovery path may not measure the
+        delay again, so the most recent measurement is kept."""
+        rtde = getattr(self._controller, "rtde_samples", None)
+        if isinstance(rtde, int) and not isinstance(rtde, bool) and rtde >= 0:
+            self._last_round_trip_samples = min(rtde, 4 * 8000)
+        return getattr(self, "_last_round_trip_samples", 0)
+
+    # Events that carry the reason for a terminal failure, newest first wins.
+    _TERMINAL_EVENTS = (
+        "phase2-failed", "phase2-retrain-failed",
+        "phase3-failed", "phase3-timeout", "phase3-retrain-failed",
+        "phase4-failed", "phase4-timeout", "phase4-rate-rejected",
+        "phase4-rate-walkdown-exhausted",
+        "v92-caller-failed", "v92-prewarm-missing")
+
+    @property
+    def training_restarts(self) -> int:
+        """Retrains and rate renegotiations started so far; the DCE restarts its connect deadline on each."""
+        events = self.events
+        scanned = getattr(self, "_restart_scan", 0)
+        count = getattr(self, "_restart_count", 0)
+        for name, _ in events[scanned:]:
+            if name in _TRAINING_RESTART_EVENTS:
+                count += 1
+        self._restart_scan, self._restart_count = len(events), count
+        return count
+
     @property
     def failed_reason(self) -> str | None:
+        """Why the caller failed, or None while it has not.
+
+        The DCE hangs up as soon as this is set, so it follows the terminal
+        state (``_failed``), not the event log: a Phase 3 timeout that starts
+        the 9.5.2.1 retrain is not a failure (reporting it hung up the retrain,
+        2026-11-21), and an earlier retrain can never hide a later exhausted
+        retry or rate walk-down (review #988).
+        """
         if self._v34_fallback_engine is not None:
             reason = self._v34_fallback_engine.failed_reason
             if reason:
                 return str(reason)
+        if not self._failed:
+            return None
         for name, value in reversed(self.events):
-            if name in ("phase2-failed", "phase2-retrain-failed",
-                        "phase3-failed", "phase3-timeout",
-                        "phase4-failed", "phase4-timeout"):
+            if name in self._TERMINAL_EVENTS:
                 return str(value)
-        return None
+        return "V.90 analogue caller failed"
 
     @property
     def phase3_state(self) -> str | None:
@@ -1142,6 +1309,19 @@ class V90AnalogueCallerPhase2Engine:
                             }))
                         return result
                     self._rx_at += int(samples)
+                    session = self._v92_session
+                    in_data = (bool(getattr(session, "connected", False))
+                               and getattr(session, "lapm", None) is not None and not self._closed)
+                    if in_data:
+                        # Longer than the S10 concealment: the receivers cannot ride it out, but the digital modem may
+                        # still be there (a 2.28 s outage on the lab caller's path, 2026-11-28, ended the call's data for
+                        # good). Retrain from our side (V.92 9.5.2.2), keeping the V.42 link; it is the bounded
+                        # Phase-3 recovery, so a peer that is gone still ends in NO CARRIER. Not a rate rejection,
+                        # so the TRN2u dither keeps its rung.
+                        why = f"RTP gap of {samples / 8000:.2f} s in V.92 data (longer than S10 concealment)"
+                        self.events.append(("v92-data-gap-retrain", {"samples": int(samples), "context": dict(context)}))
+                        self._retrain_from_v92_phase3(why, raise_dither=False)
+                        return b""
                     self._failed = True
                     received_at = context.get("received_at")
                     dequeued = context.get("dequeued")
@@ -1187,6 +1367,10 @@ class V90AnalogueCallerPhase2Engine:
                             "samples": int(samples), "context": dict(context),
                         }))
                     return result
+                if self._conceal_phase4_gap(int(samples), context):
+                    return b""
+                if self._conceal_phase3_gap(int(samples), context):
+                    return b""
                 self._rx_at += int(samples)
                 stage = ("phase3" if self._phase3_session is not None
                          else "phase2")
@@ -1201,6 +1385,83 @@ class V90AnalogueCallerPhase2Engine:
                 }))
         return b""
 
+    def _upstream_preemphasis(self, baud: float, carrier: float):
+        """A fresh V.34 5.4 pre-emphasis filter for one upstream burst, or None if flat.
+
+        Index 0 is exactly flat, so it is left out rather than adding a no-op stage.
+        A nonzero filter has a constant 64-sample (8 ms) group delay, the same as
+        the V.34 caller's, applied uniformly to the burst.
+        """
+        index = int(getattr(self, "_phase3_preemph", 0) or 0)
+        if index == 0:
+            return None
+        from v34_preemphasis import PreEmphasis
+        return PreEmphasis(baud, carrier, index)
+
+    def _conceal_phase4_gap(self, samples: int, context: dict) -> bool:
+        """Erase an RTP gap while Phase 4 waits for the repeated MP/MP-prime.
+
+        A lost 20 ms packet there ended a Patton 3120 call that had finished
+        Phase 3 (2026-11-21). Bounded by the training gap limit and the same
+        fill_silence opt-in as Phase 2; any other stage still fails closed.
+        """
+        phase4, session = self._phase4_controller, self._phase3_session
+        receiver = None if session is None else getattr(session, "receiver", None)
+        in_data = phase4 is not None and phase4.state == phase4.DATA
+        limit = DATA_GAP_FILL_MAX_SAMPLES if in_data else self._v92_training_gap_max_samples
+        if (phase4 is None or receiver is None or self._closed or self._failed
+                or (self._phase2_gap_policy != "fill_silence" and not in_data)
+                or samples > limit
+                or receiver.state != receiver.PHASE3_DONE):
+            return False
+        if not phase4.conceal_downstream(samples):
+            return False
+        receiver.skip_phase4_samples(samples)
+        # The Phase 2 adapter keeps listening (for a retrain) and has its own
+        # contiguity guard: give it the gap as silence, as the Phase 2 fill does.
+        silence = np.full(samples, float(self._decoder(_SILENCE[self.law])))
+        tx_now = max(self._clock.tx_now(), self._renderer.cursor)
+        actions = self._adapter.feed(silence, rx_at=self._rx_at, tx_now=tx_now)
+        if actions:
+            self._renderer.submit(actions)
+        self._rx_at += samples
+        self.events.append(("phase4-rx-gap-concealed", {
+            "samples": samples, "state": phase4.state, "context": dict(context)}))
+        return True
+
+    def _conceal_phase3_gap(self, samples: int, context: dict) -> bool:
+        """Erase an RTP gap inside Phase 3 (Sd, TRN1d, Jd, DIL), where the receiver can.
+
+        Same policy and bound as the Phase 2 and Phase 4 concealment; the receiver
+        decides per signal (V90AnalogueDownstreamPhase3Receiver.conceal) and any
+        state it can't handle still fails closed.
+        """
+        session, receiver = self._phase3_session, self._phase3_receiver
+        if (session is None or receiver is None or self._closed or self._failed
+                or self._phase2_gap_policy != "fill_silence"
+                or samples > self._v92_training_gap_max_samples
+                or self._phase3_start_rx_at is None
+                or self._rx_at < self._phase3_start_rx_at
+                or receiver.state == receiver.PHASE3_DONE):
+            return False
+        if receiver._next_sample is not None and receiver._next_sample != self._rx_at:
+            return False
+        state = receiver.state
+        records = session.conceal_downstream(
+            samples, at=self._clock.rx_to_media(self._rx_at), sequence_at=self._rx_at)
+        if records is None:
+            return False
+        silence = np.full(samples, float(self._decoder(_SILENCE[self.law])))
+        tx_now = max(self._clock.tx_now(), self._renderer.cursor)
+        actions = self._adapter.feed(silence, rx_at=self._rx_at, tx_now=tx_now)
+        if actions:
+            self._renderer.submit(actions)
+        self._rx_at += samples
+        self.events.append(("phase3-rx-gap-concealed", {
+            "samples": samples, "state": state, "context": dict(context)}))
+        self._handle_phase3_records(records)
+        return True
+
     def _in_data_mode(self) -> bool:
         """Whether a concealed gap lands in data a receiver can ride out.
 
@@ -1209,8 +1470,9 @@ class V90AnalogueCallerPhase2Engine:
         if self._v92_session is not None:
             return bool(getattr(self._v92_session, "connected", False))
         controller = self._phase4_controller
-        return (controller is not None and controller.state == controller.DATA
-                and self._phase4_data_fault_hold_frames > 0)
+        # V.90 data gaps are erased by _conceal_phase4_gap (mapper alignment kept), not filled with silence,
+        # which would decode as illegal Ucode 0 under power-fitted constellations.
+        return False
 
     def feed_bytes(self, data: bytes) -> None:
         with self._lock:
@@ -1273,15 +1535,15 @@ class V90AnalogueCallerPhase2Engine:
                     self._pending_v34_fallback_handoff = None
 
     def _start_phase2_retrain(self, handoff) -> None:
-        """Restart V.90 Phase 2 once after its bounded recovery handoff."""
+        """Restart V.90 Phase 2 after its bounded recovery handoff, at most PHASE2_RETRAIN_MAX times."""
         info0d = self._controller.info0d
-        if (self._phase2_retrain_attempts >= 1
+        if (self._phase2_retrain_attempts >= PHASE2_RETRAIN_MAX
                 or self._phase3_retrain_attempts - self._v92_cpt_retrains >= 1):
             self._controller.state = self._controller.FAILED
             self._failed = True
             self.events.append(("phase2-retrain-failed", {
                 "reason": ("V.90 Phase-2 retrain limit reached"
-                           if self._phase2_retrain_attempts >= 1 else
+                           if self._phase2_retrain_attempts >= PHASE2_RETRAIN_MAX else
                            "V.90 Phase-3 recovery already used"),
                 "handoff": handoff.signal,
                 "attempts": self._phase2_retrain_attempts,
@@ -1289,6 +1551,10 @@ class V90AnalogueCallerPhase2Engine:
             }))
             self.events.append(("phase2-failed",
                                 "bounded V.90 retrain recovery exhausted"))
+            from call_ladder import ladder_of
+            ladder_of(self).record("retrain", "V.90 phase-2 retrain", None, admitted=None,
+                                   attempts=self._phase2_retrain_attempts)
+            ladder_of(self).clear_down("bounded V.90 retrain recovery exhausted")
             return
         if not isinstance(info0d, dict) or not info0d:
             self._controller.state = self._controller.FAILED
@@ -1323,13 +1589,16 @@ class V90AnalogueCallerPhase2Engine:
             info1a_builder=self._build_info1a,
             probe_builder=probing_signal,
             nominal_peak=float(self._profile["nominal_peak"]),
-            probe_rms=float(self._profile["probe_rms"]),
+            probe_rms=self._probe_rms,
             start_at=media_at)
         renderer.submit(actions)
         self._controller = controller
         self._adapter = adapter
         self._renderer = renderer
         self._phase2_retrain_attempts += 1
+        from call_ladder import ladder_of
+        ladder_of(self).record("retrain", "V.90 phase-2 retrain", None, admitted="phase2-limit",
+                               attempt=self._phase2_retrain_attempts, limit=PHASE2_RETRAIN_MAX)
         self._reported_completion = None
         self._reported_handoffs = 0
         self._pending_v34_fallback_handoff = None
@@ -1361,7 +1630,8 @@ class V90AnalogueCallerPhase2Engine:
         fallback = V34AnswerModem(
             fs=FS, data_rate=rate, min_data_rate=2400,
             rms=self._phase3_rms, with_v8=False)
-        fallback.begin_v90_v34_fallback(info1d, selected_index)
+        fallback.begin_v90_v34_fallback(info1d, selected_index,
+                                        round_trip_samples=self._measured_round_trip_samples() or None)
         if self._queued_dte:
             fallback.feed_bytes(bytes(self._queued_dte))
             self._queued_dte.clear()
@@ -1378,7 +1648,7 @@ class V90AnalogueCallerPhase2Engine:
         _write_test_phase3_marker("caller", self._rx_at)
 
     def _start_phase3_retrain(self, *, media_at: int, reason: str,
-                              rate_fallback: bool = False) -> None:
+                              rate_fallback: bool = False, data_retrain: bool = False) -> None:
         """Start an analogue-initiated V.90 retrain from a failed Phase 3.
 
         V.90 §9.3 permits the analogue modem to initiate retrain, and §9.5.2.1
@@ -1388,7 +1658,7 @@ class V90AnalogueCallerPhase2Engine:
         info0d = self._controller.info0d
         retry_limit = (_PHASE4_RATE_FALLBACK_MAX_RETRIES
                        if rate_fallback else 1)
-        if self._phase3_retrain_attempts >= retry_limit:
+        if self._phase3_retrain_attempts >= retry_limit and not data_retrain:
             self._failed = True
             self.events.append(("phase3-retrain-failed", {
                 "reason": "V.90 Phase-3 retrain limit reached",
@@ -1438,7 +1708,7 @@ class V90AnalogueCallerPhase2Engine:
             info1a_builder=self._build_info1a,
             probe_builder=probing_signal,
             nominal_peak=float(self._profile["nominal_peak"]),
-            probe_rms=float(self._profile["probe_rms"]),
+            probe_rms=self._probe_rms,
             start_at=int(media_at))
         self._controller = controller
         self._adapter = adapter
@@ -1471,7 +1741,8 @@ class V90AnalogueCallerPhase2Engine:
         self._phase4_timeout_at = None
         self._phase4_start_at = None
         self._reported_phase4_events = 0
-        self._phase3_retrain_attempts += 1
+        if not data_retrain:
+            self._phase3_retrain_attempts += 1
         self._last_state = controller.state
         self.events.append(("phase3-retrain-started", {
             "at": int(media_at),
@@ -1517,6 +1788,11 @@ class V90AnalogueCallerPhase2Engine:
                         reason="V.90 Phase-3 recovery timer expired")
                 else:
                     self._failed = True
+        if (self._phase4_timeout_at is not None and self._v92_session is None
+                and self.phase4_state == "data"):
+            # V.90 9.4.2 bounds the training, not the link: once Phase 4 is in data, LAPM's establishment runs on
+            # its own window (V42Layer: N400 retries of the derived T401), so this bound stops here.
+            self._phase4_timeout_at = None
         if (self._phase4_timeout_at is not None
                 and now >= self._phase4_timeout_at and not self.connected):
             self.events.append(("phase4-timeout", {
@@ -1546,6 +1822,13 @@ class V90AnalogueCallerPhase2Engine:
             # this opted-in call's factory ran, before RTP media.
             self._v92_session = self._v92_prepared_session
             self._v92_prepared_session = None
+            carried = getattr(self, "_v92_carried_lapm", None)
+            if self._v92_session is not None:
+                # The renegotiation-loop rule judges how long data held against this (v92_analogue_session).
+                self._v92_session.round_trip_samples = self._measured_round_trip_samples() or None
+            if self._v92_session is not None and carried is not None:
+                self._v92_session.inherited_lapm = carried
+                self._v92_carried_lapm = self._v90_carried_lapm = None
             if self._v92_session is None:
                 # Defensive invariant: never leave the receive callback to
                 # import/construct the V.92 engine on first use.
@@ -1605,13 +1888,24 @@ class V90AnalogueCallerPhase2Engine:
             raise ValueError("local caller Ja descriptor did not validate")
         self._phase3_ja_descriptor = descriptor
         self._phase3_expected_dil = dil_g711_codewords(descriptor, self.law)
+        round_trip = self._measured_round_trip_samples()
         self._phase3_controller = V90AnalogueCallerPhase3(
             baud=baud, ja_bits=ja_bits, descriptor=descriptor,
-            sd_timeout_ms=self._phase3_sd_timeout_ms)
+            sd_timeout_ms=self._phase3_sd_timeout_ms,
+            round_trip_samples=round_trip)
         self._phase3_receiver = V90AnalogueDownstreamPhase3Receiver(
             int(self._profile_info1a_fields.get("uinfo", 90)), self.law)
+        if round_trip:
+            # J-prime-d answers our S, so it can't arrive sooner than half the
+            # measured round trip after S starts (lets a gap there be erased).
+            self._phase3_receiver.jprime_min_delay = int(round_trip) // 2
+        # INFO1d names the pre-emphasis filter for the selected symbol rate; it
+        # applies to every upstream burst from Phase 3 on (review #992: it was
+        # read nowhere, so a nonzero index was silently sent flat).
+        self._phase3_preemph = int(blocks[rate_index].get("preemph", 0))
         self._phase3_tx = V90AnaloguePhase3Transmitter(
             self._phase3_controller, carrier=carriers[carrier_index],
+            preemphasis=self._upstream_preemphasis(baud, carriers[carrier_index]),
             rms=self._phase3_rms)
         self._phase3_baud = baud
         self._phase3_carrier = float(carriers[carrier_index])
@@ -1624,6 +1918,8 @@ class V90AnalogueCallerPhase2Engine:
             "at": self._phase3_start_at, "baud": baud,
             "carrier": carriers[carrier_index],
             "dil_codewords": len(self._phase3_expected_dil),
+            "round_trip_samples": round_trip,
+            "preemphasis_index": self._phase3_preemph,
             "initial_actions": [action.signal for action in actions],
         }))
 
@@ -1657,18 +1953,111 @@ class V90AnalogueCallerPhase2Engine:
                 "reason": "V.92 analogue session entered failed state"}))
         return session.take_received()
 
-    def _retrain_from_v92_phase3(self, reason: str) -> None:
+    def _note_peer_upstream_cap(self, phase4) -> None:
+        """Keep, for this call, the upstream ceiling the peer asked for before it retrained.
+
+        A Patton 3120 asked to step 28800 down to 26400 by rate renegotiation; when that went unanswered, or after it
+        completed, its Tone B retrain went back to 28800 and the link failed again; capped at 26400 the same line ran
+        clean (2026-11-22). The peer's own MP request is the measure; with Rd seen but no MP decoded, one rate step
+        below the current upstream.
+        """
+        if phase4 is None:
+            return
+        requested = getattr(phase4, "peer_requested_upstream", None)
+        current = getattr(getattr(phase4, "upstream_profile", None), "rate", None)
+        cap = None
+        if isinstance(requested, int) and requested > 0:
+            cap = requested
+        elif getattr(phase4, "rd_seen", False) and isinstance(current, (int, float)) and current > 4800:
+            cap = int(current) - 2400
+        local = getattr(phase4, "local_upstream_cap", None)
+        if isinstance(local, int) and local > 0 and (cap is None or local < cap):
+            cap = local                    # our own step-down, made because the peer was not hearing us
+        if cap is not None and (self._upstream_cap is None or cap < self._upstream_cap):
+            self.events.append(("upstream-cap-from-peer", {"cap": cap, "previous": self._upstream_cap,
+                                                           "peer_requested": requested, "current": current}))
+            self._upstream_cap = cap
+
+    def _retrain_from_v90_data(self, reason: str) -> None:
+        """Answer the digital modem's retrain from V.90 Phase 4/data (9.5.2.2): 70 ms silence, Tone A, Phase 2.
+
+        The V.42 link is carried into whichever Phase 4 follows (V.90 or V.92) and carrier stays up meanwhile.
+        """
+        media_at = max(self._clock.tx_now(), self._tx_media)
+        phase4 = self._phase4_controller
+        self._v90_data_retrains += 1
+        self._tone_b.reset()
+        if self._v90_data_retrains > _V90_DATA_RETRAIN_LIMIT:
+            self._failed = True
+            self._data_retrain_active = False
+            self.events.append(("phase3-retrain-failed", {
+                "reason": "V.90 data-mode retrain limit reached",
+                "attempts": self._v90_data_retrains - 1, "limit": _V90_DATA_RETRAIN_LIMIT,
+                "safe_disconnect": True}))
+            return
+        # A retrain before MP has not adopted the link carried from the last one yet: carry that instead.
+        link = None if phase4 is None else (phase4.lapm or getattr(phase4, "carried_lapm", None))
+        if link is not None:
+            self._v90_carried_lapm = self._v92_carried_lapm = link
+            self._data_retrain_active = True
+        self._note_peer_upstream_cap(phase4)
+        self.events.append(("v90-tone-b-retrain", {"reason": reason, "at": int(media_at),
+                                                   "retrain": self._v90_data_retrains,
+                                                   "lapm_carried": link is not None}))
+        self._start_phase3_retrain(media_at=media_at, reason=reason, data_retrain=True)
+
+    def _retrain_from_v92_phase3(self, reason: str, raise_dither: bool = True) -> None:
         """Drop the stalled V.92 session and start an analogue-initiated retrain (V.92 9.5.2.2, 9.7.2.1).
 
         A fresh session (about 2 ms to build) takes the next Phase 3 if the retrain selects V.92 again; the
         retrain itself is the bounded V.90 Phase-3 recovery, so a second stall disconnects."""
         media_at = max(self._clock.tx_now(), self._tx_media)
+        old = self._v92_session
+        from_data = old is not None and getattr(old, "lapm", None) is not None
+        if from_data:
+            # A retrain from data: keep the established V.42 link for the next session (V.42 survives retrains).
+            self._v92_carried_lapm = self._v90_carried_lapm = old.lapm
+            self._data_retrain_active = True
+        retry_profile = self._profile
+        if from_data:
+            # The digital modem reached data, then rejected our upstream at the rate it chose (Astound: 44,000, twice
+            # in one call, 2026-11-22). Offering the same TRN2u again gets the same rate, so each such retrain raises
+            # the TRN2u dither one step, lowering the rate the peer assigns; bounded per call.
+            self._v92_data_retrains += 1
+            if self._v92_data_retrains > _V92_DATA_RETRAIN_LIMIT:
+                self._failed = True
+                self.events.append(("phase3-retrain-failed", {
+                    "reason": "V.92 data-mode retrain limit reached",
+                    "attempts": self._v92_data_retrains - 1, "limit": _V92_DATA_RETRAIN_LIMIT,
+                    "safe_disconnect": True}))
+                return
+            previous = self._v92_trn2u_noise
+            options = getattr(self._v92_session, "_upstream_options", None)
+            if isinstance(options, dict):                 # the session's rung: renegotiations climb and descend it
+                previous = float(options.get("trn2u_noise", previous))
+            if raise_dither:
+                self._v92_trn2u_noise = next((step for step in _V92_RETRY_TRN2U_NOISE if step > previous + 1e-9),
+                                             max(previous, _V92_RETRY_TRN2U_NOISE[-1]))
+                self.events.append(("v92-retry-dither", {"retrain": self._v92_data_retrains,
+                                                         "trn2u_noise_from": previous,
+                                                         "trn2u_noise_to": self._v92_trn2u_noise}))
+            else:                                         # not a rate rejection (a media gap): keep the rung
+                self._v92_trn2u_noise = previous
+            retry_profile = {**self._profile, "v92_trn2u_noise": self._v92_trn2u_noise}
+        # The call metrics report the live session's link; keep the one this retrain ends, or a V.90 fallback loses
+        # the V.92 rates it ran at (2026-11-27, LU 4000 call 1).
+        report = getattr(self._v92_session, "link_report", None)
+        if callable(report):
+            try:
+                self.events.append(("v92-session-ended", report()))
+            except Exception as exc:                      # diagnostics must not stop the retrain
+                self.events.append(("v92-session-ended", {"error": str(exc)}))
         self._v92_session = None
         self._v92_start_at = self._v92_start_rx_at = self._v92_tx_cursor = None
         self._v92_events_reported = 0
         self.kind = "v90"
         try:
-            self._v92_prepared_session = prepare_v92_analogue_session(self._profile, self.law)
+            self._v92_prepared_session = prepare_v92_analogue_session(retry_profile, self.law)
         except Exception as exc:  # V.92 is optional; the retrain can still select V.90.
             self._disable_v92_offer()
             self.events.append(("v92-prewarm-failed", {
@@ -1676,7 +2065,7 @@ class V90AnalogueCallerPhase2Engine:
         self.events.append(("v92-phase3-retrain", {"reason": reason, "at": int(media_at)}))
         if self._phase3_retrain_attempts < 1:
             self._v92_cpt_retrains += 1
-        self._start_phase3_retrain(media_at=media_at, reason=reason)
+        self._start_phase3_retrain(media_at=media_at, reason=reason, data_retrain=from_data)
 
     def _feed_phase3(self, raw_g711: bytes) -> None:
         if (self._phase3_session is None or self._phase3_start_at is None
@@ -1694,6 +2083,9 @@ class V90AnalogueCallerPhase2Engine:
         start_at = self._clock.rx_to_media(sequence_at)
         records = self._phase3_session.feed_downstream_g711(
             codewords, at=start_at, sequence_at=sequence_at)
+        self._handle_phase3_records(records)
+
+    def _handle_phase3_records(self, records) -> None:
         phase4_tail = bytearray()
         phase4_ready_at = None
         for record in records:
@@ -1738,6 +2130,104 @@ class V90AnalogueCallerPhase2Engine:
                 self._start_phase4(phase4_ready_at)
         if phase4_tail:
             self._feed_phase4(bytes(phase4_tail))
+
+    @staticmethod
+    def _supported_upstream_mask(baud: float) -> int:
+        """CP bits 36:48 for every upstream rate (4800..33600) our transmitter carries at ``baud``, either shaping.
+
+        The digital modem picks the highest rate in both masks under its MP maximum (V.90 9.4.2.4), so a sparse
+        mask strands it below what both ends can do: 0x1081 held a Patton 3120 (max 28800) at 21600 (2026-11-22).
+        """
+        from v34_negotiation import supported
+        mask = 0
+        for bit in range(13):
+            rate = 4800 + 2400 * bit
+            if supported(rate, float(baud), shaping=False) and supported(rate, float(baud), shaping=True):
+                mask |= 1 << bit
+        return mask or 0x1081
+
+    def _design_phase4_constellations(self, cpt_fields, cp_fields, selection, jd_rate_mask) -> bool:
+        """Fit CPt and CP to the digital modem's power limits (V.90 8.5.2, Tables 15 and 17); lower DRN if CP can't.
+
+        The full 128-code sets were 17 dB over a Patton 3120's -12 dBm0 limit; it answered with one PCM code and
+        never sent MP (2026-11-22). Automatic sets meet both limits: Table 15 for INFO0d's maximum power, and CP
+        within the CPt actually sent + 3 dB. Masks a profile sets explicitly are kept but checked, and an excess
+        is reported (review #1001: an explicit CPt used to leave the automatic CP unchecked against it).
+        Profile ``phase4_power_limited_constellations: false`` keeps the old sets unchecked.
+        """
+        if not self._profile.get("phase4_power_limited_constellations", True):
+            return True
+        info0d = self._controller.info0d if isinstance(self._controller.info0d, dict) else {}
+        code = info0d.get("max_power")
+        if not isinstance(code, int) or not 0 <= code <= 31:
+            self.events.append(("phase4-constellations", {"skipped": "INFO0d has no maximum power"}))
+            return True
+        from v90_constellation import (DATA_OVER_TRAINING, TRAINING_K_RANGE, average_power,
+                                       design, power_limit)
+        limit = power_limit(code)
+        report = {"info0d_max_power": code, "max_dbm0": -0.5 * (code + 1), "limit_rms": round(limit ** 0.5),
+                  "measured_at": "codec output" if info0d.get("power_at_codec") else "digital terminals"}
+
+        def power_of(fields, k):
+            masks = [tuple(m) for m in fields["tx_masks"]]
+            return average_power([masks[i] for i in fields["selectors"]], k, self.law)
+
+        def reject(reason, **details):
+            self._failed = True
+            self.events.append(("phase4-rate-rejected", {"reason": reason, **details, **report}))
+            return False
+
+        sr = int(cpt_fields.get("spectral_sign_bits", 0) or 0)
+        k_cpt = int(cpt_fields["drn"]) + 8 - (6 - sr)
+        if not TRAINING_K_RANGE[0] <= k_cpt <= TRAINING_K_RANGE[1]:
+            return reject("CPt K is outside Table 17 (6..24)", k=k_cpt, drn=int(cpt_fields["drn"]), sr=sr)
+        if "tx_masks" not in self._profile.get("phase4_cpt_fields", {}):
+            fitted = design(k_cpt, limit, self.law)
+            if fitted is None:
+                return reject("no CPt constellation fits the power limit", k=k_cpt)
+            cpt_fields["selectors"], cpt_fields["tx_masks"] = fitted
+        try:
+            cpt_power = power_of(cpt_fields, k_cpt)
+        except ValueError as exc:
+            return reject(f"configured CPt cannot carry K bits: {exc}", k=k_cpt)
+        report["cpt"] = {"k": k_cpt, "moduli": [len(cpt_fields["tx_masks"][i]) for i in cpt_fields["selectors"]],
+                         "rms": round(cpt_power ** 0.5)}
+        if cpt_power > limit:
+            self.events.append(("phase4-constellation-over-limit", {"which": "configured CPt",
+                                                                    "rms": round(cpt_power ** 0.5), **report}))
+        cp_limit = min(limit, DATA_OVER_TRAINING * cpt_power)
+        report["cp_limit_rms"] = round(cp_limit ** 0.5)
+        sr = int(cp_fields.get("spectral_sign_bits", 0) or 0)
+        if "tx_masks" not in self._profile.get("phase4_cp_fields", {}):
+            drn = int(cp_fields["drn"])
+            fitted = None
+            while drn >= 1:
+                if not (isinstance(jd_rate_mask, int) and not jd_rate_mask & (1 << (drn - 1))):
+                    fitted = design(drn + 20 - (6 - sr), cp_limit, self.law)
+                    if fitted is not None:
+                        break
+                drn -= 1
+            if fitted is None:
+                return reject("no CP constellation fits the power limits")
+            if drn != int(cp_fields["drn"]):
+                selection["power_limited_from_drn"] = int(cp_fields["drn"])
+                selection["drn"] = drn
+                selection["rate_bps"] = (drn + 20) * 8000 // 6
+            cp_fields["drn"] = drn
+            cp_fields["selectors"], cp_fields["tx_masks"] = fitted
+        k_cp = int(cp_fields["drn"]) + 20 - (6 - sr)
+        try:
+            cp_power = power_of(cp_fields, k_cp)
+        except ValueError as exc:
+            return reject(f"configured CP cannot carry K bits: {exc}", k=k_cp)
+        report["cp"] = {"drn": int(cp_fields["drn"]), "k": k_cp,
+                        "moduli": [len(cp_fields["tx_masks"][i]) for i in cp_fields["selectors"]],
+                        "rms": round(cp_power ** 0.5)}
+        if cp_power > cp_limit:
+            self.events.append(("phase4-constellation-over-limit", {"which": "configured CP",
+                                                                    "rms": round(cp_power ** 0.5), **report}))
+        self.events.append(("phase4-constellations", report))
+        return True
 
     def _start_phase4(self, ready_at: int | None) -> None:
         if self._phase4_controller is not None:
@@ -1817,17 +2307,36 @@ class V90AnalogueCallerPhase2Engine:
             self._phase4_downstream_drn_pin is None
             or selection["drn"] == self._phase4_downstream_drn_pin)
         cp_fields["drn"] = selection["drn"]
+        upstream_mask = self._supported_upstream_mask(self._phase3_baud)
+        if self._upstream_cap is not None:
+            capped = upstream_mask & ((1 << ((self._upstream_cap - 4800) // 2400 + 1)) - 1)
+            upstream_mask = capped or upstream_mask
+        for name, fields in (("phase4_cpt_fields", cpt_fields), ("phase4_cp_fields", cp_fields)):
+            if "analog_rate_mask" not in self._profile.get(name, {}):
+                fields["analog_rate_mask"] = upstream_mask
+        if not self._design_phase4_constellations(cpt_fields, cp_fields, selection, jd_rate_mask):
+            return
         self._phase4_downstream_selection = selection
+        carried = self._v90_carried_lapm or self._v92_carried_lapm
+        self._v90_carried_lapm = self._v92_carried_lapm = None
         self._phase4_controller = V90AnaloguePhase4Controller(
             cpt_fields=cpt_fields, cp_fields=cp_fields, law=self.law,
             constellation=constellation, baud=self._phase3_baud,
             carrier=self._phase3_carrier, lapm_detect=self._phase4_lapm_detect,
             data_fault_hold_frames=self._phase4_data_fault_hold_frames)
+        self._phase4_controller.carried_lapm = carried
+        round_trip = self._measured_round_trip_samples()
+        if round_trip:
+            self._phase4_controller.round_trip_samples = round_trip
+            self._phase4_controller.round_trip_measured = True
         self._phase4_cpt_decisions = self._phase4_controller.start()
         self._phase4_start_at = int(ready_at)
         if self._phase4_rate_fallback_started_at is None:
             self._phase4_rate_fallback_started_at = int(ready_at)
-        self._phase4_timeout_at = int(ready_at) + 20 * FS
+        # V.90 9.4.2: B1d within 15 s plus five round trips (from INFO1a; counted here from the later Phase 4 start).
+        # It bounds the training only: _pump_timer drops it once Phase 4 reaches data and LAPM's own window takes
+        # over. 20 s where Phase 2 measured no round trip.
+        self._phase4_timeout_at = int(ready_at) + (15 * FS + 5 * round_trip if round_trip else 20 * FS)
         self.events.append(("phase4-start", {
             "at": int(ready_at), "constellation": constellation,
             "state": self._phase4_controller.state,
@@ -1843,7 +2352,8 @@ class V90AnalogueCallerPhase2Engine:
             raise RuntimeError("caller Phase 4 waveform lacks negotiated carrier")
         self._phase4_media = V90AnaloguePhase4MediaTx(
             self._phase4_controller, baud=self._phase3_baud,
-            carrier=self._phase3_carrier, rms=self._phase3_rms)
+            carrier=self._phase3_carrier, rms=self._phase3_rms,
+            preemphasis=self._upstream_preemphasis(self._phase3_baud, self._phase3_carrier))
         self._phase4_media.start(decisions=(
             list(self._phase4_cpt_decisions) + self._phase4_pending_decisions))
         self._phase4_pending_decisions = []
@@ -1855,6 +2365,11 @@ class V90AnalogueCallerPhase2Engine:
     def _feed_phase4(self, codewords: bytes) -> None:
         phase4 = self._phase4_controller
         if phase4 is None:
+            return
+        if phase4.state != phase4.FAILED and self._tone_b.heard(
+                np.fromiter((self._decoder(value) for value in codewords), dtype=float, count=len(codewords))):
+            self._retrain_from_v90_data(
+                f"V.90 digital modem sent Tone B during Phase 4 {phase4.state} (digital-initiated retrain)")
             return
         self._phase4_initial_octets += len(codewords)
         if self._phase4_media is None:
@@ -1869,6 +2384,10 @@ class V90AnalogueCallerPhase2Engine:
         if phase4.state == phase4.FAILED:
             reason = str(getattr(phase4, "_failure_reason", ""))
             failure_code = getattr(phase4, "_failure_code", None)
+            if failure_code == "renegotiation_unanswered":
+                # 9.6.2: the digital modem never answered our renegotiation; retrain (V.42 is carried across).
+                self._retrain_from_v90_data(reason)
+                return
             if self._try_phase4_rate_stepdown(failure_code, reason):
                 return
             self._failed = True

@@ -31,7 +31,7 @@ import os
 import struct
 from collections import deque
 
-from v32_caller import (
+from v32_caller import (is_e_word,
     A, GPA, GPC, NR_DIFF, POINTS, RATE_BITS, RATE_WORD_BASE, TCM_BITS, V32CallerTx, V32_TCM, ZTAB4,
     Scrambler,
 )
@@ -50,15 +50,42 @@ TRN_AFTER_S = (256 + 16) / BAUD      # its TRN follows S and S-bar
 ECHO_TRAINING_MAX_S = 8192 / BAUD     # V.32 5.4 Note 3: longest echo-canceller sequence before S
 # How far past the prediction to keep looking: that sequence plus a long S. A Patton dial-in pool sent
 # 3.6 s of echo-canceller training and then S for more than 0.56 s (its end unseen, 2026-11-21).
+# An outer safety limit, not an operating point: the search starts at the prediction from the measured round
+# trip and slides on from there; this only bounds how long it slides before the call gives up.
 LOCATE1_MAX_S = 8.0
 # V.32 5.5 / Figure 5b: an answerer that restarts with AC wants the start-up again. While we look for its
 # first TRN, AC that follows a break (silence or echo-canceller training) and lasts this long is that.
-ANSWERER_RESTART_AC_S = 1.0
+ANSWERER_RESTART_AC_S = 1.0             # only where nothing measured the path or the round trip
 ANSWERER_RESTARTS_MAX = 2
+# With measurements (dynamic adaptation step 2): AC after a break longer than any path dropout, still present after
+# the AC the answerer holds until it hears us stop must have ended (our second reversal + round trip + its 64T
+# turnaround), and confirmed over this many detector blocks. Its S never reaches the detector (the 1800 Hz carrier
+# line fails the 600/3000 Hz purity test: checked on 22 recorded Patton gateway calls), so no duration separates them.
+RESTART_CONFIRM_BLOCKS = 3
+RESTART_BREAK_BLOCKS = 3                 # the break before it, where nothing measured the path
 # An automode answerer (a Patton dial-in pool) whose short AC window closes before our CC can reach it over a
-# 1.25 s round trip moves on (V.21, then AC again ~4 s later). Its AC/CA gone this long means that attempt is
-# over: back to AA, so its next AC starts a fresh handshake rather than reading as the second reversal.
+# 1.25 s round trip moves on (V.21, then AC again ~4 s later). Its AC/CA gone longer than any dropout the path
+# has shown means that attempt is over: back to AA, so its next AC starts a fresh handshake rather than reading
+# as the second reversal. The bound is the path's worst measured arrival gap plus AC_GONE_BLOCKS detector blocks
+# (dynamic adaptation step 2); AC_GONE_S applies only where nothing measured the path.
 AC_GONE_S = 0.5
+AC_GONE_BLOCKS = 2
+
+# Tone detection is judged by what the signal is (its purity), not by how loud it arrives: V.32 bis 3.1 calls
+# line-signal thresholds inapplicable, and a fixed amplitude threw away every answerer arriving below about
+# -35 dBm0 per tone (a 6-9 dB trunk plus a long loop: ordinary V.56bis lines). The only absolute floor left is
+# "is anything there at all", the V-series detector OFF level.
+SIGNAL_FLOOR_DBM0 = -48.0
+_DBM0_PEAK = 32124 / 10 ** (3.17 / 20)            # peak of a 0 dBm0 sine in 16-bit linear (G.711 mu-law)
+
+
+def tone_floor(tones: int = 1) -> float:
+    """Per-tone peak amplitude of ``tones`` equal tones that together sit at SIGNAL_FLOOR_DBM0."""
+    return _DBM0_PEAK * 10 ** ((SIGNAL_FLOOR_DBM0 - 10 * math.log10(tones)) / 20)
+
+
+TONE_FLOOR_1 = tone_floor(1)
+TONE_FLOOR_2 = tone_floor(2)
 LOCATE1_STEP_S = 0.6                  # slide per empty search: overlaps the +-0.5 s window by more than _trim can cut
 ANS_TRN_LEN = 8044
 TX_AFTER_TRN_END = 0.15              # fallback: we begin our S this long after its TRN ends
@@ -67,7 +94,17 @@ SECOND_TRN_AFTER_RESUME = 0.123      # answerer's second TRN starts this long af
 SECOND_RESUME_SILENCE = 1.0
 TRN_SETTLE = 500                     # symbols before the equaliser is trusted to spot a TRN ending
 TRN_FLOOR_SPAN = 400                 # trailing window the training-error floor is measured over
+TRN_CONFIRM = 200                    # symbols an error jump must persist (taps held) to be the end of TRN, not a
+                                     # dropout: a lost packet over our SIP trunk (2026-11-24) "ended" TRN at 547 symbols
+TRN_RECOVER_SPAN = 32                # recent symbols whose error, back near the floor, marks the jump a glitch
 R3_WORD_BUDGET = 2.5                 # seconds of rate-word-only reading before giving the leg up
+# Loss of receive sync in data mode (V.32 bis section 7: either modem may start a retrain). Decisions are unreliable
+# once the error's rms per dimension reaches half the decision distance, i.e. mse >= 0.5 (d_min/2)^2. Live calls
+# that worked sat at 0.025-0.20 of that; 1772 on 2026-11-23 sat at 0.65-0.75 for 18 s after a jump in the received
+# signal and never recovered. The rise must also be several times this call's own settled level, so a line that was
+# always marginal is not retrained over and over.
+SYNC_LOSS_NORMALISED_MSE = 0.5
+SYNC_LOSS_OVER_FLOOR = 3.0
 
 
 class Baseband:
@@ -316,6 +353,13 @@ class V32Modem(V42Layer):
                                     completed=0, failed=0)
         self._retrain_rx_hold = []
         self._event_offset = 0.0
+        # loss-of-sync watch (see SYNC_LOSS_NORMALISED_MSE); all of it restarts with the line on a retrain
+        self._sync_points = None
+        self._sync_dmin2 = None
+        self._sync_floor = None
+        self._sync_data_samples = 0
+        self._sync_bad = 0
+        self._train_converge_symbols = None
         self.fs = fs
         self.blk = fs // 50
         self.my_rates = tuple(r for r in my_rates if r in IMPLEMENTED_RATES)
@@ -352,8 +396,11 @@ class V32Modem(V42Layer):
         self._echo_safe = os.environ.get('V32_ECHO_SAFE') == '1'
         self._echo_detected_delay = None
         self.debug = debug
+        # The far end's symbol clock, fitted from its TRN (v32_trn_clock): V.32 allows each end +-0.01 %, and without
+        # the fit +-100 ppm failed in data mode (line-simulator sweep 2026-11-26: sync lost, retrain loops). It acts
+        # only on a fit of 20..500 ppm with every block correlating; V32_TRN_CLOCK=0 turns it off.
         self._trn_clock = None
-        if os.environ.get('V32_TRN_CLOCK') == '1':
+        if os.environ.get('V32_TRN_CLOCK', '1') != '0':
             from v32_trn_clock import TrainingClock
             self._trn_clock = TrainingClock()
         self.events: list[tuple[float, str]] = []
@@ -478,6 +525,7 @@ class V32Modem(V42Layer):
         self._r3_deadline = None
         self._rate = 0
         self._e3_word = None
+        self._e_deadline = None              # receive sample by which the answerer's E should have arrived
         self._trellis = None
         self._dd_points = POINTS
         self._deframe = _AsyncDeframer()
@@ -569,19 +617,10 @@ class V32Modem(V42Layer):
         with self._line_lock:
             return bool(self._rrp and self._rrp.request(rate))
 
-    def _restart_line(self, reason, cap=None):
-        rates = tuple(r for r in self._configured_rates if cap is None or r <= cap)
-        if not rates:
-            return False
-        if not self._retrain_budget.take():
-            self._fail('V32 full-retrain budget exhausted')
-            self.connected = False
-            return False
-        category = ('local_started' if reason == 'local request' else
-                    'peer_started' if reason == 'peer request' else 'automatic_started')
-        self._retrain_counts[category] += 1
-        # Construct fresh line DSP, keeping the enclosing link, locks, files and
-        # application queues. No V.8/ANS, capture-file reopening or link restart.
+    def _swap_in_fresh_line(self, rates, **overrides) -> None:
+        """Construct fresh line DSP in place, keeping the enclosing link, locks, files, application queues, the
+        call's path measurements and the call ladder. No V.8/ANS, capture-file reopening or link restart.
+        ``overrides`` are fields the caller sets on the fresh line (connected, retrain counters, ...)."""
         kwargs = dict(self._retrain_kwargs, my_rates=rates, use_v8=False,
                       trn_length=self.tx.trn_length, capture=False)
         fresh = type(self)(**kwargs)
@@ -591,19 +630,17 @@ class V32Modem(V42Layer):
             fresh.my_rate_word |= RATE_BITS[rate]
         fresh.tx.rate_word = fresh.my_rate_word
         if self._rrp is not None and self._rrp.active:
-            self._rrp.events[-1].update(status='interrupted',reason='full retrain: '+reason)
+            self._rrp.events[-1].update(status='interrupted', reason='fresh line DSP')
             self._rrp.active = False
         keep = {k:v for k,v in self.__dict__.items() if k.startswith('_v42') or k.startswith('v42_')}
         keep.update({k:self.__dict__[k] for k in ('_line_lock','_cap_rx','_cap_tx',
             'events','_out','_blockbuf','_configured_rates','_retrain_kwargs',
-            '_retrain_history','_retrain_budget','_retrain_untrusted_samples',
-            '_retrain_counts',
-            '_rate_changes_enabled','_rate_change_history')})
+            '_retrain_history','_retrain_budget','_call_ladder','_retrain_untrusted_samples',
+            '_retrain_counts', 'call_measurements', '_answerer_restarts',
+            '_rate_changes_enabled','_rate_change_history') if k in self.__dict__})
         keep['v42_mode'] = self.v42_mode
         keep['_event_offset'] = self._event_offset+self._t/self.fs
-        keep['_retrain_attempts'] = self._retrain_attempts+1
-        keep['_retraining'] = True
-        keep['connected'], keep['bit_rate'] = True, self.bit_rate
+        keep.update(overrides)
         queued = deque(self.tx._tx_bytes)
         if self.tx._current_byte is not None:
             queued.appendleft(self.tx._current_byte)
@@ -612,6 +649,27 @@ class V32Modem(V42Layer):
         state.update(keep)
         self.__dict__ = state
         self.tx.bit_source = self.v42_tx_bit
+
+    def _restart_line(self, reason, cap=None, connected=True):
+        """Full retrain on a fresh line. ``connected`` is the carrier state the fresh line keeps: True for a retrain
+        from data (carrier and application link retained); a restart during initial training passes the line's
+        own state so no carrier or CONNECT comes before a real E (review)."""
+        rates = tuple(r for r in self._configured_rates if cap is None or r <= cap)
+        if not rates:
+            return False
+        from call_ladder import ladder_of
+        if ladder_of(self).admit_retrain(reason, t=self._t / self.fs) is None:
+            self._fail('V32 full-retrain budget exhausted')
+            self.connected = False
+            return False
+        category = ('local_started' if reason == 'local request' else
+                    'peer_started' if reason == 'peer request' else 'automatic_started')
+        self._retrain_counts[category] += 1
+        if self._rrp is not None and self._rrp.active:
+            self._rrp.events[-1].update(status='interrupted',reason='full retrain: '+reason)
+            self._rrp.active = False
+        self._swap_in_fresh_line(rates, connected=bool(connected), bit_rate=self.bit_rate, _retraining=True,
+                                 _retrain_attempts=self._retrain_attempts + 1)
         self._retrain_history.append(dict(reason=reason, start_seconds=self._event_offset,
                                          offered_rates=list(rates), previous_rate=self.bit_rate,
                                          attempt=self._retrain_attempts,
@@ -634,6 +692,57 @@ class V32Modem(V42Layer):
         if self._retraining and self._t >= 45*self.fs:
             self._fail('V32 full retrain timed out')
             self.connected = False
+
+    def _decision_gate(self, points) -> float:
+        """(d_min / 2)^2 of a constellation: the squared error beyond which a decision is probably wrong."""
+        cache = self.__dict__.setdefault("_gate_cache", {})
+        hit = cache.get(id(points))
+        if hit is None or hit[0] is not points:            # the list itself is kept, so its id is never reused
+            dmin = min(abs(a - b) for i, a in enumerate(points) for b in points[i + 1:])
+            hit = cache[id(points)] = (points, (dmin / 2) ** 2)
+        return hit[1]
+
+    def _sync_window_samples(self) -> int:
+        """How long a loss of sync must last before it is acted on: twice the time this call's equaliser took to
+        settle in training (a decision-directed equaliser that can recover will have done so by then), plus the
+        longest arrival gap the path has shown (a gap is ridden out, not retrained)."""
+        symbols = self._train_converge_symbols or 2400      # nothing measured: one second of symbols
+        window = 2 * symbols * self.fs // 2400
+        meas = getattr(self, "call_measurements", None)
+        gap = getattr(meas, "max_gap", 0.0) or 0.0
+        return int(window + gap * self.fs)
+
+    def _watch_sync(self, samples: int) -> None:
+        """Start a retrain when the receiver has lost sync in data mode and is not recovering by itself."""
+        if (not self.connected or self.state != 'data' or self._retraining or self._rx_mode != 'dd'
+                or (self._rrp and self._rrp.active)):
+            self._sync_bad = 0
+            return
+        points = self._dd_points
+        if points is not self._sync_points:                 # a new rate: a new constellation
+            self._sync_points = points
+            self._sync_dmin2 = self._decision_gate(points)
+            self._sync_floor, self._sync_data_samples, self._sync_bad = None, 0, 0
+        window = self._sync_window_samples()
+        self._sync_data_samples += samples
+        if self._sync_data_samples <= window:               # the decision-directed average is still forming
+            return
+        level = self._mse / self._sync_dmin2
+        carrier = self._rx_power >= .01 * self._ref_power and not self._quiet_blocks
+        # The floor is learned only while the receiver is working; with no working stretch yet (the disturbance came
+        # straight after training) the absolute test decides alone.
+        lost = (carrier and level >= SYNC_LOSS_NORMALISED_MSE
+                and (self._sync_floor is None or level >= SYNC_LOSS_OVER_FLOOR * self._sync_floor))
+        if lost:
+            self._sync_bad += samples
+            if self._sync_bad >= window:
+                floor = "no working stretch yet" if self._sync_floor is None else f"this call settled at {self._sync_floor:.2f}"
+                self._restart_line(f"receive sync lost: error {level:.2f} of the decision distance "
+                                   f"({floor}) for {self._sync_bad / self.fs:.1f} s")
+        else:
+            self._sync_bad = 0
+            if carrier and level < SYNC_LOSS_NORMALISED_MSE:
+                self._sync_floor = level if self._sync_floor is None else min(self._sync_floor, level)
 
     def _retrain_completed(self):
         if self._retraining and self.state == 'data':
@@ -660,6 +769,11 @@ class V32Modem(V42Layer):
         if start is None or self._rev2_at is None:
             return None
         return max(0, self._rev2_at - self.blk // 2 - start)
+
+    def measured_round_trip(self):
+        """(seconds, source, resolution) from the AA->CC / back-reversal exchange (V.32 5.4.2), or None."""
+        rtd = self._round_trip_samples()
+        return (rtd / self.fs, "v32 rtd", 50 / BAUD) if rtd else None
 
     @property
     def v42_rtt_hint_seconds(self):
@@ -693,6 +807,8 @@ class V32Modem(V42Layer):
         self._ev(f"round-trip estimate NT = {nt:.0f} symbols ({nt / BAUD * 1000:.0f} ms) -> S of {self.tx.s_length} symbols")
 
     def _fail(self, why: str) -> None:
+        from call_ladder import ladder_of
+        ladder_of(self).clear_down(why, t=self._t / self.fs)
         self.state = "failed"
         self._rx_mode = "idle"
         self.failed_reason = why
@@ -818,6 +934,7 @@ class V32Modem(V42Layer):
             before = len(self._out)
             self._retrain_block(block)
             self._rx_block(block)
+            self._watch_sync(len(block))
             self._retrain_completed()
             self._out += self.v42_read()
             self._observe_retrain_budget(len(block), len(self._out)-before)
@@ -831,7 +948,7 @@ class V32Modem(V42Layer):
             self._v8_rx(x)
         if self.state in ("listen", "aa", "cc"):
             self._handshake_tones(x)
-        elif self.state == "train1" and self._rx_mode == "locate1":
+        elif (self.state == "train1" and self._rx_mode == "locate1") or self._awaiting_second_leg():
             self._watch_answerer_restart(x)
         for pos, v in self.bb.feed(x):
             self._on_baseband(pos, v)
@@ -858,27 +975,72 @@ class V32Modem(V42Layer):
             self._v8.close()
             self._v8 = None
 
+    def _ac_gone_samples(self, block: int) -> float:
+        """How long AC/CA must be absent before the attempt counts as over: longer than the worst arrival gap this
+        call's path has shown (a dropout is not the answerer moving on), by AC_GONE_BLOCKS detector blocks."""
+        state = getattr(self, "call_measurements", None)
+        if state is None or state.packets < 2:
+            return AC_GONE_S * self.fs
+        return state.max_gap * self.fs + AC_GONE_BLOCKS * block
+
+    def _restart_break_blocks(self, block: int) -> int:
+        """Blocks without AC that make a break: more than the worst arrival gap the path has shown, so a dropout
+        inside the AC the answerer holds is not taken for the start of a new attempt."""
+        state = getattr(self, "call_measurements", None)
+        if state is None or state.packets < 2:
+            return RESTART_BREAK_BLOCKS
+        return math.ceil(state.max_gap * self.fs / block - 1e-6) + 1         # tolerance: float noise on whole blocks
+
+    def _held_ac_end(self):
+        """Receive time after which AC cannot be the AC the answerer holds until it hears our tone stop (V.32 5.4.2):
+        our second reversal, when we went silent, plus the round trip it takes our silence to reach it and its AC to
+        stop reaching us, plus its 64T turnaround. None where nothing measured the round trip."""
+        state = getattr(self, "call_measurements", None)
+        rtt = state.rtt_upper() if state is not None else None
+        if rtt is None or self._rev2_at is None:
+            return None
+        return self._rev2_at + (rtt + 64 / BAUD) * self.fs
+
+    def _awaiting_second_leg(self) -> bool:
+        """Our training is on the line and the answerer's second transmission (S, TRN, R3) has not yet delivered R3.
+        A Patton dial-in line restarted with AC here instead (2026-11-22, 1774 over a 1.35 s round trip): 4.7 s of
+        AC read as its S, then searched for a TRN and a rate word that never came."""
+        return (self.state == "tx" and self._r3 is None
+                and (self._rx_mode in ("wait_resume", "locate2")
+                     or (self._rx_mode == "dd" and self._phase == "r3")))
+
     def _watch_answerer_restart(self, x) -> None:
         """A Patton dial-in pool, after a silence and 3.6 s of echo-canceller training, sent AC for 5 s
         instead of S/TRN while we waited silently for its TRN (2026-11-21): answer it with AA again."""
         a6 = sum(v * c for v, c in zip(x, self._c600)) / len(x)
         a30 = sum(v * c for v, c in zip(x, self._c3000)) / len(x)
         power = sum(v * v for v in x) / len(x)
-        tone = (abs(a6) * 2 > 400 and abs(a30) * 2 > 400 and power > 0
+        tone = (abs(a6) * 2 > TONE_FLOOR_2 and abs(a30) * 2 > TONE_FLOOR_2 and power > 0
                 and 2 * (abs(a6) ** 2 + abs(a30) ** 2) / power >= .85)
         if not tone:
             self._restart_gap += 1
             self._restart_ac = 0
             return
-        if self._restart_gap < 3:              # still the AC it holds until it hears us stop
+        if self._restart_gap < self._restart_break_blocks(len(x)):    # still the AC it holds until it hears us stop
             return
         self._restart_ac += 1
-        if self._restart_ac * len(x) < ANSWERER_RESTART_AC_S * self.fs:
+        held_end = self._held_ac_end()
+        if held_end is None:
+            if self._restart_ac * len(x) < ANSWERER_RESTART_AC_S * self.fs:
+                return
+        elif self._t <= held_end or self._restart_ac < RESTART_CONFIRM_BLOCKS:
             return
         if self._answerer_restarts >= ANSWERER_RESTARTS_MAX:
             return self._fail("answerer keeps restarting with AC")
         self._answerer_restarts += 1
         self._ev("answerer restarted with AC instead of training (V.32 Figure 5b): sending AA again")
+        if self._tx_started:
+            # our S/TRN/R2 already went out: the start-up begins again from AA on fresh line DSP
+            self._swap_in_fresh_line(self.my_rates, connected=self.connected, bit_rate=self.bit_rate,
+                                     _retraining=getattr(self, '_retraining', False),
+                                     _retrain_attempts=getattr(self, '_retrain_attempts', 0))
+            self.state = "aa"
+            return
         self.state = "aa"
         self._rx_mode = "idle"
         self._rev2_at = self._cc_rx_at = self._cc_tx_at = None
@@ -893,7 +1055,7 @@ class V32Modem(V42Layer):
         as soon as the tone has lasted 1 s. A JM after the tone turns the option off for the call."""
         a21 = sum(v * c for v, c in zip(x, self._c2100)) / len(x)
         power = sum(v * v for v in x) / len(x)
-        ans = power > 0 and abs(a21) * 2 > 400 and 2 * abs(a21) ** 2 / power >= 0.6
+        ans = power > 0 and abs(a21) * 2 > TONE_FLOOR_1 and 2 * abs(a21) ** 2 / power >= 0.6
         if ans:
             self._ans_blocks += 1
             self._ans_gone = 0
@@ -916,10 +1078,9 @@ class V32Modem(V42Layer):
     def _handshake_tones(self, x) -> None:
         a6 = sum(v * c for v, c in zip(x, self._c600)) / len(x)
         a30 = sum(v * c for v, c in zip(x, self._c3000)) / len(x)
-        present = abs(a6) * 2 > 400 and abs(a30) * 2 > 400
-        if self._retraining:
-            power = sum(v*v for v in x)/len(x)
-            present = present and power > 0 and 2*(abs(a6)**2+abs(a30)**2)/power >= .85
+        power = sum(v * v for v in x) / len(x)
+        present = (abs(a6) * 2 > TONE_FLOOR_2 and abs(a30) * 2 > TONE_FLOOR_2 and power > 0
+                   and 2 * (abs(a6) ** 2 + abs(a30) ** 2) / power >= .85)
         ph = cmath.phase(a6)
         if self.state == "listen":
             if self._aa_after_ans and self._answer_tone_ended(x):
@@ -939,16 +1100,25 @@ class V32Modem(V42Layer):
         else:
             # AC/CA judged by purity here: the answerer's other automode signals let stray blocks through the
             # amplitude test and keep a stale phase history alive (2026-11-21: a 4.8 s "round trip").
-            power = sum(v * v for v in x) / len(x)
-            present = present and power > 0 and 2 * (abs(a6) ** 2 + abs(a30) ** 2) / power >= .85
             self._ac_gone = 0 if present else self._ac_gone + 1
-            if self._ac_gone * len(x) >= AC_GONE_S * self.fs and (self._ph_hist or self.state == "cc"):
+            if self._ac_gone * len(x) >= self._ac_gone_samples(len(x)) and (self._ph_hist or self.state == "cc"):
                 if self.state == "cc":
                     self._ev("answerer's AC/CA stopped before our CC was answered: back to AA for its next attempt")
                 self.state = "aa"
                 self._cc_rx_at = self._cc_tx_at = None
                 self._ph_hist, self._prev_age = [], 99
         if self.state != "listen" and present:
+            if self._prev_age > 3:
+                # Past the reversal hysteresis: the old phases are stale. Keeping them (merged with the resumed
+                # tone) let a fresh AC "reverse" against an old CA and fake the round trip (review #992).
+                self._ph_hist = []
+                if self.state == "cc" and getattr(self, "_ca_broken", False):
+                    # Another signal, not just a gap, broke the CA epoch: this tone is the answerer's fresh AC
+                    # attempt (a Patton 1771 restarting its automode, 2026-11-21), so answer it with AA again.
+                    self._ev("answerer's CA gave way to another signal: treating the tone as a fresh AC, back to AA")
+                    self.state = "aa"
+                    self._cc_rx_at = self._cc_tx_at = None
+            self._ca_other_blocks, self._ca_broken = 0, False
             # compare with the last good block (a reversal inside a block leaves it weak or split
             # across two blocks, so a block-to-block jump alone can be missed)
             hist = self._ph_hist if self._prev_age <= 3 else []
@@ -968,6 +1138,12 @@ class V32Modem(V42Layer):
             self._prev_age = 0
             return
         self._prev_age += 1
+        if self.state == "cc":
+            level = sum(v * v for v in x) / len(x)
+            # energy that is not AC/CA (an automode answerer's other signals) vs a gap or concealed packet loss
+            self._ca_other_blocks = getattr(self, "_ca_other_blocks", 0) + 1 if level > 100.0 ** 2 else 0
+            if self._ca_other_blocks > 3:
+                self._ca_broken = True
 
     def _on_baseband(self, pos: float, v: complex) -> None:
         mu = 0.0
@@ -1113,7 +1289,12 @@ class V32Modem(V42Layer):
             if self._locate1_shift + LOCATE1_STEP_S <= LOCATE1_MAX_S:
                 self._locate1_shift += LOCATE1_STEP_S
                 return
-            return self._fail("answerer TRN not found")
+            # A burst can take the answerer's training (9 % loss in 200 ms bursts, seed 3, 2026-11-28: a retrain's TRN
+            # was lost and the call cleared down with retrain budget left, the answerer still training). Restart
+            # through the call ladder like any lost training; carrier stays as it was, and an exhausted budget ends it.
+            if not self._restart_line("answerer TRN not found", connected=self.connected) and self.state != "failed":
+                return self._fail("answerer TRN not found")
+            return
         if self._locate1_shift:
             self._ev(f"answerer TRN found {self._locate1_shift:.1f} s past the prediction (echo-canceller training first)")
         score, self._s0, self._ph, f_hz = loc
@@ -1134,6 +1315,8 @@ class V32Modem(V42Layer):
         self._tmse_min = 1e9
         self._tmse_hist = deque(maxlen=TRN_FLOOR_SPAN)
         self._tmse_hot = 0
+        self._tmse_traj = []            # (symbols, training error) every 100 symbols: how fast this equaliser settles
+        self._trn_jump = None           # an error jump waiting to be confirmed as the end of TRN (see _train_known)
 
     def _train_known(self, tap: int, upto: int, next_mode: str) -> None:
         trn = expected_trn(upto, tap)
@@ -1147,7 +1330,27 @@ class V32Modem(V42Layer):
             x = self.u[end - n + 1: end + 1][::-1]
             y = sum(w * v for w, v in zip(self.eq.w, x))
             err = trn[self._k - self._s0] - y
-            self.eq.adapt(x, err, self._mu_tr)
+            pending = getattr(self, "_trn_jump", None)
+            if pending is None:
+                self.eq.adapt(x, err, self._mu_tr)
+            else:
+                # Taps held while we find out whether the jump was the end of TRN or a dropout.
+                pending["recent"].append(abs(err) ** 2)
+                held = self._k + 1 - pending["at"]
+                recent = pending["recent"]
+                if len(recent) == recent.maxlen and sum(recent) / len(recent) < 3.0 * pending["floor"] + 0.5:
+                    self._trn_jump = None                     # error back near the floor: a glitch; train on
+                    self._tmse = pending["floor"]
+                    self._tmse_hot = 0
+                    self._trn_glitches = getattr(self, "_trn_glitches", 0) + 1
+                    self._ev(f"   training error jumped at {pending['at'] - self._s0} symbols and recovered after "
+                             f"{held} (a dropout, not the end of TRN)")
+                elif held >= TRN_CONFIRM:
+                    done = pending["at"] - self._s0
+                    self._trn_jump = None
+                    self._ev(f"   TRN ended after {done} symbols (training error jumped)")
+                    self._k = pending["at"] - 40          # the jump lags the end by about the averaging span
+                    break
             if self._trn_clock is not None:
                 fit = self._trn_clock.feed(self,self._k-self._s0+1)
                 if fit is not None and fit['applied']:
@@ -1162,10 +1365,10 @@ class V32Modem(V42Layer):
             self._tmse_hist.append(self._tmse)
             self._tmse_min = min(self._tmse_hist)
             self._tmse_hot = self._tmse_hot + 1 if self._tmse > 5.0 * self._tmse_min + 1.0 else 0
-            if self._tmse_hot >= 2 and done > TRN_SETTLE:
-                self._ev(f"   TRN ended after {done} symbols (training error jumped)")
-                self._k -= 40                      # the jump lags the end by about the averaging span
-                break
+            if self._tmse_hot >= 2 and done > TRN_SETTLE and getattr(self, "_trn_jump", None) is None:
+                self._trn_jump = {"at": self._k, "floor": self._tmse_min, "recent": deque(maxlen=TRN_RECOVER_SPAN)}
+            if done % 100 == 0:
+                self._tmse_traj.append((done, self._tmse))
             if self.debug and done % 1000 == 0:
                 self._ev(f"   training {done}: mse {self._tmse:.3f} centroid {self._centroid():.2f}")
             if done == 3000 and self._ref_from_train:
@@ -1176,12 +1379,29 @@ class V32Modem(V42Layer):
             elif done > 1500 and done % self._track_every == 0:
                 self._track_timing()
         self._ev("equaliser trained")
+        if self._ref_from_train:
+            # The far end's level, from its training. A TRN shorter than 3000 symbols (ours ends at ~2980, V.32
+            # allows far shorter) used to leave the reference at its fixed start-up value, so "the far end is
+            # transmitting again" became an absolute level and a line 6 dB down never got past wait_resume.
+            self._ref_power = self._rx_power
+            self._ref_from_train = False
+        if self._tmse_traj:
+            # symbols until the training error first came within 2x of its floor: this call's equaliser settling time
+            floor = min(v for _, v in self._tmse_traj)
+            settled = next(d for d, v in self._tmse_traj if v <= 2.0 * floor)
+            self._train_converge_symbols = max(self._train_converge_symbols or 0, settled)
         if self._trn_clock is not None:
             self._trn_clock.release()
         if next_mode in ("dd", "dd1", "dd2"):
             self._begin_dd()
             self._phase = {"dd1": "r1", "dd2": "r2"}.get(next_mode, "r3")
             self._rx_mode = "dd"
+            if self._phase == "r3" and self._r3 is None and self._r3_deadline is None:
+                # trained on its second TRN: R3 follows at once, so it gets the same rate-word budget as an answerer
+                # that sent no second TRN. Without one a missed R3 left us, and the answerer waiting for our E,
+                # silent for the rest of the call (40 ms packet-loss bursts, line-simulator sweep 2026-11-26).
+                self._r3_deadline = self._t + R3_WORD_BUDGET * self.fs
+                self._r3_after_trn = True
         else:
             self._rx_mode = next_mode
 
@@ -1279,10 +1499,13 @@ class V32Modem(V42Layer):
                 yr /= gain
             trellis_metrics = None
             if self._rrp and self._rrp.mode in ('control', 'cleardown'):
+                points = POINTS
                 d = slice_to(yr, POINTS)
             elif self._trellis is not None and self._trellis.backend == "numpy":
+                points = self._dd_points
                 trellis_metrics, d = self._trellis.metrics_and_decision(yr)
             else:
+                points = self._dd_points
                 d = slice_to(yr, self._dd_points)
             perr = (yr * d.conjugate()).imag / (abs(d) ** 2 + 1e-9)
             if not self._no_pll:
@@ -1292,7 +1515,12 @@ class V32Modem(V42Layer):
             if self.debug:
                 a_err = cmath.phase(yr * d.conjugate()) if abs(d) > 0 else 0.0
                 self._dbg.append((a_err, abs(yr) / (abs(d) + 1e-9)))
-            self.eq.adapt(x, (d - yr) * gain * cmath.exp(1j * self._ph_acc), self._mu_dd, self._leak)
+            # Adapt only on decisions that are probably right: an error past half the decision distance means the
+            # decision itself is likely wrong, and adapting on it drags the taps away. Without this gate a 60 ms
+            # noise burst left the equaliser at 0.7 of the decision distance for good (2026-11-23, the 1772 failure
+            # signature); with it, bursts up to 300 ms are ridden out. The loss-of-sync watch covers what is left.
+            if abs(d - yr) ** 2 < self._decision_gate(points):
+                self.eq.adapt(x, (d - yr) * gain * cmath.exp(1j * self._ph_acc), self._mu_dd, self._leak)
             self._k += 1
             self._sym_count += 1
             if self._rrp:
@@ -1397,6 +1625,8 @@ class V32Modem(V42Layer):
             if w is None:
                 if self._r3_deadline is not None and self._t > self._r3_deadline:
                     self._r3_deadline = None
+                    if getattr(self, "_r3_after_trn", False):
+                        return self._fail("answerer's rate word R3 did not decode after its second training")
                     return self._fail("answerer sent no second training sequence and its "
                                       "repeated rate word did not decode")
                 return
@@ -1410,17 +1640,58 @@ class V32Modem(V42Layer):
             self._e3_word = 0xF000 | RATE_WORD_BASE | RATE_BITS[rate]
             self.tx.request_e(rate)
             self._ev(f"sending E for {rate} bps")
+            # The answerer answers our E with its own E (one 16-bit word) and then scrambled binary ones before
+            # data (V.32 5.4). A burst can take that single word: at 9 % loss in 200 ms bursts the caller sat for
+            # the rest of the call with the answerer already connected (line simulator, seed 3, 2026-11-27).
+            self._e_deadline = self._t + self._e_wait_samples()
             return
-        if self._e3_word is not None and self._word_at_end() == self._e3_word and self._nbits % 2 == 0:
-            self.bit_rate = self._rate
-            self.connected = True
-            self._ev(f"E received: connected at {self._rate} bps")
-            if self._rate == 7200 or self._rate in TCM_BITS:
-                self._trellis = ViterbiStream(self._rate)
-                self._ev(f"V32 data distance backend: {self._trellis.backend}")
-                self._dd_points = ZTAB4 if self._rate == 7200 else list(V32_TCM[self._rate].values())
-            self._deframe = _AsyncDeframer()
-            self.state = "data"
+        if self._e3_word is None:
+            return
+        # The answerer finishes its current R3 word and then sends its single E (V.32bis 5.4), so a real E follows
+        # an R3 word. Without that check the structural match (9 fixed bits and the rate bit) passes a random word
+        # about once in 2^10; read every 2 bits at 4800 bit/s, the answerer's scrambled data after a lost E gave a
+        # false E within 0.14-0.68 s (line simulator, answerer's E packet dropped, shipped runtime, 2026-11-28).
+        if (is_e_word(self._word_at_end(), self._rate) and self._nbits % 2 == 0
+                and self._word_at_end(16) == self._r3):
+            self._connect_after_e(f"E received: connected at {self._rate} bps")
+        elif self._e_deadline is not None and self._t > self._e_deadline:
+            # No E from the answerer: the burst left our receiver unable to decode it (decision error stayed ~3x
+            # the constellation scale after the 60 ms burst above). The receive rate is only established by the
+            # answerer's E (V.32bis 5.3.2, 6.2), so ones without it are no grounds to connect. Restart training
+            # (section 7, through the call ladder); the answerer joins it from data. The line was never connected,
+            # so the restart keeps carrier and CONNECT off until a real E; an exhausted budget clears down.
+            self._e_deadline = None
+            self._restart_line("answerer's E not decoded after ours (receive lost in the R3/E exchange)",
+                               connected=self.connected)
+
+    def _e_wait_samples(self) -> int:
+        """How long after we queue E the answerer's E can still arrive (review, V.32bis 5.3.2/6.2): the
+        measured round trip (receive clock, so our transmit latency and the answerer's nominal turnaround are in it,
+        fixed delays once), our E reaching the line and the answerer's reply, two detector blocks, and the worst
+        arrival gap this call's path has shown (playout variation), where anything measured it.
+
+        The answerer's reply is not the spec minimum (finish its R3 word, then E: 16T): a recorded ACTS answerer
+        sent E 0.88 s after our E against a 0.53 s round trip, ~350 ms more (test_v32_capture SecondTrainingTests);
+        RTD + 32T fired 0.3 s early there. Its allowance is a second round trip plus 64T, which that call needed.
+        Without a measured round trip, the R3 word budget stands in."""
+        rtd = self._round_trip_samples()
+        if not rtd:
+            return int(R3_WORD_BUDGET * self.fs)
+        state = getattr(self, "call_measurements", None)
+        variation = state.max_gap * self.fs if state is not None and state.packets >= 2 else 0.0
+        return int(2 * rtd + 64 * self.fs / BAUD + 2 * self.blk + variation)
+
+    def _connect_after_e(self, why: str) -> None:
+        self._e_deadline = None
+        self.bit_rate = self._rate
+        self.connected = True
+        self._ev(why)
+        if self._rate == 7200 or self._rate in TCM_BITS:
+            self._trellis = ViterbiStream(self._rate)
+            self._ev(f"V32 data distance backend: {self._trellis.backend}")
+            self._dd_points = ZTAB4 if self._rate == 7200 else list(V32_TCM[self._rate].values())
+        self._deframe = _AsyncDeframer()
+        self.state = "data"
 
     def _emit(self, bits) -> None:
         if self.state != 'data':
@@ -1499,13 +1770,31 @@ def _find_delay_gen(tx, rx, max_lag, threshold: float = 6.0):
 
 
 class _AsyncDeframer:
-    """Incremental async framing: start 0, 8 data bits LSB first, stop 1; idle ones."""
+    """Incremental async framing: start 0, 8 data LSB first, stop 1; idle ones.
+
+    Starts unarmed: a start bit counts only after a full character time of idle marks (IDLE_TO_ARM ones), as an
+    async receiver does on a line it has just joined. The first symbols of data mode are the trellis decoder's
+    start-up (its paths have not yet converged), and framing them made junk characters ('?' x8 at the start of a
+    V.32 call over a 100 ms round trip in the line-simulator sweep, 2026-11-26)."""
+
+    IDLE_TO_ARM = 10
 
     def __init__(self):
         self.buf: list[int] = []
+        self.armed = False
+        self._ones = 0
 
     def push(self, bits) -> bytes:
         b = self.buf
+        if not self.armed:
+            for k, bit in enumerate(bits):
+                self._ones = self._ones + 1 if bit else 0
+                if self._ones >= self.IDLE_TO_ARM:
+                    self.armed = True
+                    bits = list(bits)[k + 1:]
+                    break
+            else:
+                return b""
         b += bits
         out = bytearray()
         i = 0

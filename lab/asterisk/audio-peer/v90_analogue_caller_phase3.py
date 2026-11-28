@@ -49,7 +49,8 @@ class V90AnalogueCallerPhase3:
     JD_PRIME_TIMEOUT_MS = 5000
 
     def __init__(self, *, baud: float, ja_bits, descriptor: dict,
-                 md_symbols: int = 0, sd_timeout_ms: int = 1500):
+                 md_symbols: int = 0, sd_timeout_ms: int = 1500,
+                 round_trip_samples: int = 0):
         if not math.isfinite(float(baud)) or baud <= 0:
             raise ValueError("V.90 baud must be positive and finite")
         bits = [int(bit) for bit in ja_bits]
@@ -64,6 +65,10 @@ class V90AnalogueCallerPhase3:
                 or not isinstance(sd_timeout_ms, int)
                 or not 500 <= sd_timeout_ms <= 10000):
             raise ValueError("Sd timeout must be an integer in 500..10000 ms")
+        if (isinstance(round_trip_samples, bool)
+                or not isinstance(round_trip_samples, int)
+                or not 0 <= round_trip_samples <= 4 * FS):
+            raise ValueError("round trip must be an integer in 0..4 s of samples")
         parsed = dict(descriptor)
         if parsed.get("valid") is not True or not parsed.get("crc_valid"):
             raise ValueError("caller Ja descriptor must be parsed and CRC-valid")
@@ -82,6 +87,13 @@ class V90AnalogueCallerPhase3:
         self.descriptor = parsed
         self.md_symbols = md_symbols
         self.sd_timeout_ms = sd_timeout_ms
+        # §9.3.2.4/§9.3.2.7 time their receive windows from our own Ja, with no
+        # allowance for the path: every reply we wait for in Phase 3 starts at
+        # the far end only after our signal has crossed to it. Over a relayed
+        # SIP route that round trip is large (0.65 s to a Patton 3120 on
+        # 2026-11-21), so each receive deadline is extended by the round trip
+        # measured in Phase 2. We never transmit earlier because of it.
+        self.round_trip_samples = round_trip_samples
         self.state = self.TX_PREAMBLE
         self.actions: list[AnaloguePhase3Action] = []
         self._started = False
@@ -122,7 +134,8 @@ class V90AnalogueCallerPhase3:
             value=self.ja_bits))
         self.actions.append(AnaloguePhase3Action(
             self._cursor, "listen-sd-transition"))
-        self._deadline = self._ja_start + self.sd_timeout_ms * FS // 1000
+        self._deadline = (self._ja_start + self.sd_timeout_ms * FS // 1000
+                          + self.round_trip_samples)
         self.state = self.WAIT_SD
         return self.drain_actions()
 
@@ -144,7 +157,8 @@ class V90AnalogueCallerPhase3:
             self._align_symbols(at)
             self._append("receive-trn1d", symbols=2040,
                          value="train-equalizer")
-            self._deadline = self._ja_end + 4500 * FS // 1000
+            self._deadline = (self._ja_end + 4500 * FS // 1000
+                              + self.round_trip_samples)
             self.state = self.RX_TRN1D
         elif event == "trn1d_2040_complete" and self.state == self.RX_TRN1D:
             self._align_symbols(at)
@@ -163,7 +177,8 @@ class V90AnalogueCallerPhase3:
             # valid repeated Jd frames may continue while S propagates across
             # the round-trip path.
             self._deadline = (self._cursor
-                              + self.JD_PRIME_TIMEOUT_MS * FS // 1000)
+                              + self.JD_PRIME_TIMEOUT_MS * FS // 1000
+                              + self.round_trip_samples)
             self.state = self.WAIT_JD_PRIME
         elif event == "jd_prime" and self.state == self.WAIT_JD_PRIME:
             self._deadline = None
@@ -179,7 +194,8 @@ class V90AnalogueCallerPhase3:
                 self.actions.append(AnaloguePhase3Action(
                     self._cursor, "receive-dil",
                     value=self.dil_symbols))
-                self._deadline = self._cursor + 5000 * FS // 1000
+                self._deadline = (self._cursor + 5000 * FS // 1000
+                                  + self.round_trip_samples)
         else:
             raise ValueError(f"event {event!r} is invalid in state {self.state!r}")
         return self.drain_actions()
