@@ -59,6 +59,8 @@ manifest.write_text(json.dumps(dict(schema=1, compiled_at_utc=compiled_at_utc, l
 
 a = Analysis([str(source / 'el_modem.py')], pathex=[str(source), str(source / 'audio-peer'), str(root / 'packaging')],
              binaries=[(iax_extension.origin, '.')], datas=[(str(manifest), '.')] + collect_data_files('textual') +
+                 # AT+MS=V90/V92's built-in analogue-caller profile (modem_dce.builtin_pcm_caller_profile)
+                 [(str(p), 'profiles') for p in sorted((source / 'profiles').glob('*.json'))] +
                  ([(str(library_override.parent / 'LICENSE.python'), 'licenses')] if library_override else []),
              hiddenimports=sorted(reachable - {'el_modem'}) + ['el_modem_iax'] + collect_submodules('textual'),
              hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False)

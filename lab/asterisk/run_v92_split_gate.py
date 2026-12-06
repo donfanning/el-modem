@@ -20,6 +20,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PROFILE_DIR = ROOT / "lab/asterisk/profiles"
 IMAGE = "el-modem-v92-split-gate-native:20261113"
+EXE_IMAGE = "debian:bookworm-slim"
 ANSWER_NAME = "v92-split-answer-20261113"
 CALL_NAME = "v92-split-caller-20261113"
 
@@ -29,7 +30,8 @@ class GateError(RuntimeError):
 
 
 def docker_start(out, name, role, cpu, serial, sip, media, metrics, profile,
-                 profile_option, host="127.0.0.1", sip_args=(), jitter_ms=None):
+                 profile_option, host="127.0.0.1", sip_args=(), jitter_ms=None, line_mode="chain",
+                 executable=None):
     args = [
         "docker", "run", "-d", "--name", name, "--network", "host",
         "--cpuset-cpus", str(cpu),
@@ -63,17 +65,20 @@ def docker_start(out, name, role, cpu, serial, sip, media, metrics, profile,
         "-e", "EL_MODEM_TEST_V92_RENEGOTIATE_SILENT_PERIOD",
         "-e", "EL_MODEM_TEST_V92_RENEGOTIATE_EARLY_RT_AFTER",
         "-v", f"{out}:/captures",
-        "-v", f"{out / 'runtime-source'}:/src:ro",
         "-v", f"{profile}:/profiles/profile.json:ro",
-        "--entrypoint", "python3", IMAGE, "/src/modem_dce.py",
-        "--serial-tcp", f"127.0.0.1:{serial}", "--line-mode", "chain",
+        # --executable: the frozen el-modem itself (its unknown options go to modem_dce), on a plain runtime with
+        # no Python source mounted, so the built-in profiles come from inside the executable.
+        *(["-v", f"{executable}:/el-modem:ro", "--entrypoint", "/el-modem", EXE_IMAGE] if executable else
+          ["-v", f"{out / 'runtime-source'}:/src:ro", "--entrypoint", "python3", IMAGE, "/src/modem_dce.py"]),
+        "--serial-tcp", f"127.0.0.1:{serial}", "--line-mode", line_mode,
         "--v34-native-trellis",
         "--sip-host", host, "--sip-port", str(sip),
         "--media-host", host, "--media-port", str(media),
         "--timing-trace", "--metrics-file", f"/captures/{metrics}",
         "--capture", f"/captures/{role}.pcm", "--capture-seconds", "180",
     ]
-    args += [profile_option, "/profiles/profile.json"]
+    if profile_option:                     # --ms-caller: AT+MS picks the built-in profile instead
+        args += [profile_option, "/profiles/profile.json"]
     if sip_args:
         # Relay mode: the password reaches the container from this process's
         # environment, never the command line.
@@ -217,11 +222,21 @@ def main():
                         help="analogue caller profile JSON (default: the shipped V.92 caller profile)")
     parser.add_argument("--answer-overrides", default="{}",
                         help="JSON merged into the digital answerer profile, e.g. its info1d_fields")
+    parser.add_argument("--ms-caller", action="store_true",
+                        help="the caller has no profile option: AT+MS=V92 (V90 with --plain-v90) selects the "
+                        "built-in analogue-caller profile, in --line-mode ms as the supervisor runs workers")
     parser.add_argument("--plain-v90", action="store_true",
                         help="offer V.90 only, without V.92 or PCM upstream")
+    parser.add_argument("--executable", type=pathlib.Path,
+                        help="run both DCEs from this frozen Linux el-modem instead of the checkout's source")
     args = parser.parse_args()
+    executable = args.executable.expanduser().resolve(strict=True) if args.executable else None
     out = args.output.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if executable:
+        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        (out / "executable.json").write_text(json.dumps({"path": str(executable), "sha256": digest}) + "\n")
+        print(f"both DCEs run {executable} (sha256 {digest[:12]})", flush=True)
 
     # Rebuild a small, credential-free image layer on the already qualified
     # Numba runtime. Only Python source is copied into the layer; profiles and
@@ -233,6 +248,10 @@ def main():
         (runtime_source / source.name).write_bytes(source.read_bytes())
     for source in (ROOT / "lab/asterisk/audio-peer").glob("*.py"):
         (audio_source / source.name).write_bytes(source.read_bytes())
+    # AT+MS=V90/V92 read the built-in caller profile from profiles/ beside modem_dce.py (--ms-caller).
+    (runtime_source / "profiles").mkdir(exist_ok=True)
+    for source in (ROOT / "lab/asterisk/profiles").glob("*.json"):
+        (runtime_source / "profiles" / source.name).write_bytes(source.read_bytes())
     (runtime_source / "runtime-source-sha256.json").write_text(json.dumps({
         str(path.relative_to(runtime_source)): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(runtime_source.rglob("*.py"))
@@ -327,11 +346,12 @@ def main():
     try:
         docker_start(out, ANSWER_NAME, "answerer", answer_cpu, 19101, 15060, 16100,
                      "answerer-metrics.json", answer_profile_path, answer_option,
-                     host, answer_sip, args.jitter_ms)
+                     host, answer_sip, args.jitter_ms, executable=executable)
         tcp_ready(19101)
         docker_start(out, CALL_NAME, "caller", caller_cpu, 19100, 15062, 16102,
-                     "caller-metrics.json", caller_profile_path, caller_option,
-                     host, caller_sip, args.jitter_ms)
+                     "caller-metrics.json", caller_profile_path, None if args.ms_caller else caller_option,
+                     host, caller_sip, args.jitter_ms, line_mode="ms" if args.ms_caller else "chain",
+                     executable=executable)
         tcp_ready(19100)
         time.sleep(1)
         answer, caller = connect_dte(19101), connect_dte(19100)
@@ -340,6 +360,10 @@ def main():
         print("answerer ATS0=1:", command(answer, "ATS0=1")[-100:], flush=True)
         print("caller ATE0:", command(caller, "ATE0")[-100:], flush=True)
         print("caller AT\\N3:", command(caller, "AT\\N3")[-100:], flush=True)
+        if args.ms_caller:
+            standard = "V90" if args.plain_v90 else "V92"
+            print(f"caller AT+MS={standard}:", command(caller, f"AT+MS={standard},1,300,56000")[-100:], flush=True)
+            print("caller AT+MS?:", command(caller, "AT+MS?")[-100:], flush=True)
         if args.relay:
             time.sleep(3)          # let the answerer's REGISTER land first
         caller.sendall(f"ATD{number}\r".encode())

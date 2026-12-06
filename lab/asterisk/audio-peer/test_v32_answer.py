@@ -158,5 +158,70 @@ class AnswererMissedReversalTests(unittest.TestCase):
         self.assertGreaterEqual(a._gap_left, a._ac_gone_samples(a.blk))
         self.assertTrue(any("restarting with AC" in e for _, e in a.events))
 
+
+class AnswererEAfterR2Tests(unittest.TestCase):
+    """The caller's E is accepted only right after a whole R2 word (V.32bis 5.4)."""
+
+    def _answerer_waiting_for_e(self, r2=0x0FF1, rate=12000):
+        from v32_answer import V32Answerer
+        a = V32Answerer(use_v8=False, echo=False)
+        a._phase, a._rate, a._r2 = "e", rate, r2
+        a._bits.clear()
+        a._nbits = 0
+        return a
+
+    def _feed(self, a, words):
+        for w in words:
+            for i in range(16):
+                a._bits.append((w >> (15 - i)) & 1)
+                a._nbits += 1
+                a._scan_words()
+                if a.connected:
+                    return True
+        return False
+
+    def test_an_e_shaped_word_after_garbled_bits_is_not_taken(self):
+        from v32_caller import RATE_BITS, RATE_WORD_BASE
+        a = self._answerer_waiting_for_e()
+        e = 0xF000 | RATE_WORD_BASE | RATE_BITS[12000]
+        self.assertFalse(self._feed(a, [0x0FF1, 0x5A3C, e]))
+        self.assertEqual(a._phase, "e")
+
+    def test_e_after_r2_connects(self):
+        from v32_caller import RATE_BITS, RATE_WORD_BASE
+        a = self._answerer_waiting_for_e()
+        e = 0xF000 | RATE_WORD_BASE | RATE_BITS[12000]
+        self.assertTrue(self._feed(a, [0x0FF1, 0x0FF1, e]))
+        self.assertEqual(a.bit_rate, 12000)
+
+
+class AnswererR3FromTrainingTests(unittest.TestCase):
+    """R3 is the best shared rate our training on the caller's TRN does not rule out."""
+
+    def _r3_rate(self, floor):
+        from v32_answer import V32Answerer
+        from v32_caller import rate_word
+        a = V32Answerer(use_v8=False, echo=False)
+        a._phase, a._trained_floor = "r2", floor
+        a._bits.clear()
+        a._nbits = 0
+        w = rate_word(14400, 12000, 9600, 7200, 4800)
+        for _ in range(10):
+            for i in range(16):
+                a._bits.append((w >> (15 - i)) & 1)
+                a._nbits += 1
+                a._scan_words()
+                if a._phase == "e":
+                    return a._rate
+        return None
+
+    def test_a_clean_training_keeps_the_top_rate(self):
+        self.assertEqual(self._r3_rate(0.002), 14400)
+        self.assertEqual(self._r3_rate(None), 14400)
+
+    def test_a_noisy_training_lowers_r3(self):
+        self.assertEqual(self._r3_rate(0.1), 12000)
+        self.assertEqual(self._r3_rate(0.38), 7200)
+
 if __name__ == "__main__":
     unittest.main()

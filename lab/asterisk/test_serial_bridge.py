@@ -204,6 +204,45 @@ class BridgeTests(unittest.TestCase):
         finally:
             stop.set()
 
+    def test_server_side_holds_little_while_the_modem_is_not_reading(self):
+        """Like a cable, the bridge must not hide a large buffer: a host program writing into a slow call would
+        finish long before its data reached the line. With the modem not reading, a writer blocks soon."""
+        master, slave = pty.openpty()
+        path = os.ttyname(slave)
+        os.close(slave)
+        port = free_port()
+        stop = threading.Event()
+        serial_bridge.serve_pty_over_tcp(path, "127.0.0.1", port, stop)
+        try:
+            c = socket.socket()
+            for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                c.setsockopt(socket.SOL_SOCKET, option, 8192)
+            c.connect(("127.0.0.1", port))
+            c.setblocking(False)
+            sent, idle_since, chunk = 0, time.time(), b"x" * 4096
+            while time.time() - idle_since < 1.0:
+                try:
+                    sent += c.send(chunk)
+                    idle_since = time.time()
+                except BlockingIOError:
+                    time.sleep(0.05)
+            self.assertLess(sent, 100 * 1024)          # 40 KiB with small buffers, 159 KiB without
+            c.close()
+        finally:
+            stop.set()
+            os.close(master)
+
+    def test_connect_serial_uses_small_buffers(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        try:
+            c = serial_bridge.connect_serial("127.0.0.1", listener.getsockname()[1], 3)
+            self.assertLessEqual(c.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF), 4 * serial_bridge.SERIAL_TCP_BUFFER)
+            c.close()
+        finally:
+            listener.close()
+
     def test_host_side_connects_only_while_a_terminal_has_the_port_open(self):
         port = free_port()
         accepted = []

@@ -67,7 +67,7 @@ ENV = {
  'runtime.preimport':('V34_PREIMPORT','1',('0','1')),
  'runtime.gc_pause':('EL_MODEM_GC_PAUSE','1',('0','1')),
  'runtime.blas_threads':('OPENBLAS_NUM_THREADS','1',()),
- 'recording.enabled':('EL_MODEM_RECORDING','1',('0','1')),
+ 'recording.enabled':('EL_MODEM_RECORDING','0',('0','1')),   # off unless asked: about 23 MB a call, never pruned
  'recording.seconds':('EL_MODEM_RECORDING_SECONDS','600',()),
  'instance.name':('EL_MODEM_NAME','Modem',()),
  'serial.backend':('EL_MODEM_SERIAL_BACKEND','driver',('driver','pty','tcp','com','pipe','device')),

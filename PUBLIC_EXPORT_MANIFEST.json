@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "baseline_private_source_commit": "35f7635b4adc2aec030d6304c0fc69b37a9aa299",
-  "public_base_revision": "e81f7693b8c7328a15c0ffe5fe56d49d2c538fb0",
+  "public_base_revision": "e74b069ca0a665723d7057c77adde25d1dae1a26",
   "scope": "Current regular tracked public files; manifest itself excluded. Base revisions are historical anchors, not claims that changed files were built at those revisions.",
   "files": {
     ".gitattributes": {
@@ -9,7 +9,7 @@
       "mode": "100644"
     },
     ".github/workflows/build.yml": {
-      "sha256": "91c3b1ed2acec77edb4dea639c96be40bf18cb4eb29ba070909867a495f7cee2",
+      "sha256": "455f214c89714aee540739361c2b743502a153de2424825ec2830b61dfea9dd6",
       "mode": "100644"
     },
     ".github/workflows/macos-pty.yml": {
@@ -29,7 +29,7 @@
       "mode": "100644"
     },
     "CREDITS.md": {
-      "sha256": "053430a37aa021bcd6ea1b47b4bf3ada2a55b56d3eef8527c32409ade5a0a433",
+      "sha256": "b464b585d40a5758735aac7e82acad94e7e01b425224915ffb9d86a9f68fc9e2",
       "mode": "100644"
     },
     "LICENSE": {
@@ -41,7 +41,7 @@
       "mode": "100644"
     },
     "README.md": {
-      "sha256": "fd71becb0afd60f171996de8e7224e283077eb87bef1b8e7e95ba8fb9f098c5c",
+      "sha256": "e420182459295e7c62b2146d08d2ce3ea5d7ab5e439bcb42479bcc7350061cbf",
       "mode": "100644"
     },
     "docs/ASTERISK_NAT.md": {
@@ -49,11 +49,11 @@
       "mode": "100644"
     },
     "docs/AT_COMMANDS.md": {
-      "sha256": "05d3e21dd03ab66c4eeec95c6bc187509e30c4de388a5b439eb0ba1478ebf930",
+      "sha256": "a7d1c63d457bb47c581f7ec39028042af635f983d1131e7aff76913c466831d1",
       "mode": "100644"
     },
     "docs/DESKTOP.md": {
-      "sha256": "351ca1dd1d28d7ab2c5a1fe2c89ef6104e9f3cf54994597a9d7159ba7fabfb02",
+      "sha256": "40a4bf0121d60aea01d9b2824098a7b0043a9016fa2db6ac8c6bb5ac2faf52e5",
       "mode": "100644"
     },
     "docs/LINUX_QUALIFICATION.json": {
@@ -73,7 +73,7 @@
       "mode": "100644"
     },
     "docs/REDISTRIBUTION.md": {
-      "sha256": "d963c00b4533184c8c85973b8a55794ca92e57557f8758bb77b57ebf36a432da",
+      "sha256": "3202087b8adc35e1765ac36204831c01a613c4937e979958c29a9e2a4314cd0b",
       "mode": "100644"
     },
     "docs/RUNTIME_REQUIREMENTS.json": {
@@ -85,7 +85,7 @@
       "mode": "100644"
     },
     "docs/SERIAL.md": {
-      "sha256": "10886099008ce24b8cb8e37a4e6b6d2eb5f6e875d2d3492765df4f37238d338d",
+      "sha256": "bd194f857bfbfa725b3818f0fa7b8b85a0022c9bfb7a6945577ab0a0dbf476a7",
       "mode": "100644"
     },
     "docs/SOURCE_PROVENANCE.md": {
@@ -117,7 +117,7 @@
       "mode": "100644"
     },
     "docs/WINDOWS_DRIVER.md": {
-      "sha256": "3490050e68b717518a44567055eec3f02fb6e553cdc8748dfaa9d9235e8c043d",
+      "sha256": "62113794d5b51d1049c938a032cde484aafb298e736cbfacfa7befd8dcd80408",
       "mode": "100644"
     },
     "docs/WINDOWS_INSTALLER_QUALIFICATION.json": {
@@ -293,7 +293,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/autochain.py": {
-      "sha256": "2b86dc945076dac2528c7c3cee150bdd184ff4d3ca53e016920369e7ff869653",
+      "sha256": "91f40804f422b3d0a093f13dd058b95e31f95f6248e803c52de42d7fc2e738c9",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/autodetect.py": {
@@ -509,7 +509,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_answer.py": {
-      "sha256": "b4672e85f6e9d670d3a84b74ad82ab3928a8dad2b398043a178fcc61e7d2f674",
+      "sha256": "87c23b2549b08903f7ff17d1308c8ff5407e6db197a9d2ccd8d0e1d282cc9d12",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_caller.py": {
@@ -520,8 +520,12 @@
       "sha256": "911e5c448cc735779196685977e95b0d40aff81002d85737a6b8c84cfb38907b",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v32_echo_follow.py": {
+      "sha256": "921bc3b22e32296900e349be909de509ec7d56cdbdc138e05743d1459c6910c0",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v32_echo_safe.py": {
-      "sha256": "01bbbb68de1fec459d1ff331a3de12abb076f7d0a89130fe21bdade75c81a8df",
+      "sha256": "d558fd725637fad84d5915dd905d1391deb2c03155b80d51ae0f40c397ba9525",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_levels.py": {
@@ -537,7 +541,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_online_rate.py": {
-      "sha256": "ef6b2f3bcb36f7c068e903210ee05e6745ad72306921ece79619ae9957ff94b9",
+      "sha256": "21eaead2f851dbd72d6277d9f77573fcd823c1513128eb161ea79ad281877797",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_rate_change.py": {
@@ -549,7 +553,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_retrain.py": {
-      "sha256": "ccee4f5bc9e7232f6116ac8e9c37f4aad8c96a3f48c61151314ed70452310e0e",
+      "sha256": "735d315670c579b4dadbd0368eabc9914c3df14401620f4b70219899c2dc9099",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_retrain_budget.py": {
@@ -565,8 +569,16 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_stream.py": {
-      "sha256": "57067f810b0606f7062cbc13aa745d84583b97cdf7cec4fb12b1a64d3b54fb71",
+      "sha256": "a873d1d08d6529be4bd9dd314421fd7db4b48ec9297e0ffe7f11ea086f7458b0",
       "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v32_sync_stepdown.py": {
+      "sha256": "29e7e98c85370db2f2066d8255d4ae0ffe6f4b3b9642f3a19dfb205beb54f558",
+      "mode": "100755"
+    },
+    "lab/asterisk/audio-peer/test_v32_trn_carrier.py": {
+      "sha256": "775d79b977b124c2b372c7a1144e15845bdf69d3c0763c5d0eba4182d1d6c45c",
+      "mode": "100755"
     },
     "lab/asterisk/audio-peer/test_v32_trn_clock.py": {
       "sha256": "2ec590edf4106aab19eac4f4584f6f8cbc8ff5bc1af4c1de1703f23fdaa17ec3",
@@ -641,7 +653,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_connected_rate.py": {
-      "sha256": "bbfa0b610109c892108ee746acc708d506a729280fd7f65bc4a35aeaa92200e5",
+      "sha256": "db14ab468c47e9c68ea7928e601044cc93d6b6e1c09e48d1a22dbe2033c33b35",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_constellation_decision.py": {
@@ -849,7 +861,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rate_change.py": {
-      "sha256": "a6e33ed55671edf4270d3bfda3ec10998f3a7f2d6ccd5d01b8e3e5a10efee5f0",
+      "sha256": "0fb08d1e0611e8739994f783f1025b8c314875e5f477cea6f5f78bb961c96b8f",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rate_change_transfer.py": {
@@ -1025,7 +1037,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v8.py": {
-      "sha256": "a1fdaef4a77a0b7c86318e5c0d83383cfa515c4e1c8f5b9feb3d62a82e612f2b",
+      "sha256": "8248f3b09dd5d9c873432fb19571d2fd3f4baaf2e303b375d659230f84df1def",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_analogue_caller_engine.py": {
@@ -1337,7 +1349,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_answer.py": {
-      "sha256": "845245943304ca4998961cac7c15295afc0eec688e70e44e2207fa391d6a5c6a",
+      "sha256": "53b68c1e4e8bfa1a42ba888dbb82e688334cc5d62a4a0299494006c33d1c0310",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_caller.py": {
@@ -1369,7 +1381,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_stream.py": {
-      "sha256": "42ea789231628a671d34e1f7b4ad26d4a0c940be3e4e55a28b8638619c2def9a",
+      "sha256": "d717529ec8fade541cefb6291789e9565759d35cf24f677c4181aa1691dd6731",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_trn_clock.py": {
@@ -1609,7 +1621,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v8.py": {
-      "sha256": "32ceb4c62a761de46d3c99c86bcdd8afd3996294cc719f9f28a452e57db5d381",
+      "sha256": "11b5e6a8ad9469ff2b845cab06870a91df0d4ebf0752de7af2c311cf0488b634",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_caller_engine.py": {
@@ -1924,8 +1936,28 @@
       "sha256": "d7c1d28bb5e06abdffbc92ede1d6be35e40c98b362771f5d42dd7f9f52905c0d",
       "mode": "100644"
     },
+    "lab/asterisk/config_cli.py": {
+      "sha256": "605751ba6172c9e89f5b7130725cc323aded39a31e152777161d0e6ec5cda9ae",
+      "mode": "100644"
+    },
+    "lab/asterisk/config_file.py": {
+      "sha256": "9fa87b1faee77f747cd2330b6ead8ff3959439a6980338438f4ef68e4c410120",
+      "mode": "100644"
+    },
+    "lab/asterisk/config_migrate.py": {
+      "sha256": "dd80879d9e4872aba19d48613af2f769c71e9bd6c3293d58b7c0913b36fc3388",
+      "mode": "100644"
+    },
+    "lab/asterisk/config_nvram.py": {
+      "sha256": "9546ff36723f4d6a5514b0813a7a84ac9085da6468edee731a155ec3fc380cdd",
+      "mode": "100644"
+    },
+    "lab/asterisk/config_schema.py": {
+      "sha256": "68eab3fe8948809a4da2ff26271e073b6ce730130a14eb05e618804304066d16",
+      "mode": "100644"
+    },
     "lab/asterisk/el_modem.py": {
-      "sha256": "11c32e8c21732cf6af38ae4ab7164aa9189f495413361957b00d9982912139ca",
+      "sha256": "e03fa3701328695f178c74ee70b04570caa67347c708e39c2bd035cb3d7fa467",
       "mode": "100644"
     },
     "lab/asterisk/host_bridge_e2e.py": {
@@ -1941,11 +1973,15 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_control.py": {
-      "sha256": "c1686f353b18e54daf9ac382cb3294f8ce851bf61d04e1f3fabfff9dfa5d9e7f",
+      "sha256": "ee08ecc7de477390d0f69ae5c695603555a1c55a636fe849a99a9d3059d36529",
+      "mode": "100644"
+    },
+    "lab/asterisk/modem_dashboard.py": {
+      "sha256": "abd719af5c4b22b46815806946c9719b9294e02a44376b9d5172365c6f67b7f9",
       "mode": "100644"
     },
     "lab/asterisk/modem_dce.py": {
-      "sha256": "0df9930292589416e878e2c4a56c5f7259807bdc24684122993792f7e26b66cd",
+      "sha256": "9e87a8b7f46ca3fdec9a4cdd0d2318428a77de4f77fbaabd34d6a8c525e2a389",
       "mode": "100644"
     },
     "lab/asterisk/modem_diagnostics.py": {
@@ -1957,19 +1993,27 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_help.py": {
-      "sha256": "e7349aa6fdef524630a6de93fcd515ebe2d2eca09d1d7821121294e63f8cdb33",
+      "sha256": "9c2b4962abc451a60f1bd985a834666e5d7bf35fa99eb86820622dd5dfe7ed02",
+      "mode": "100644"
+    },
+    "lab/asterisk/modem_loopback.py": {
+      "sha256": "b01b0d3458ba8df67e1acc274f3341ca85bb449c358718529082d5305c95164f",
       "mode": "100644"
     },
     "lab/asterisk/modem_pnp.py": {
       "sha256": "f0cd29cb966844da5c074a24998a49b666826ecfcacc9365b3378ddc1dde0e4a",
       "mode": "100644"
     },
+    "lab/asterisk/modem_ports.py": {
+      "sha256": "7c4c2dff013b036e97647159fd8d9d973a2dccaf58264917bf2e125b4d1ba14b",
+      "mode": "100644"
+    },
     "lab/asterisk/modem_provision.py": {
-      "sha256": "632100f9e7842d807d435fd4efac217efa9221ebba60f0531df33dbec214f43a",
+      "sha256": "74ace03522638019bb8432abc812387a7203fa46b1a4febcac5a7570f3e99a72",
       "mode": "100644"
     },
     "lab/asterisk/modem_provisioning.py": {
-      "sha256": "6826ae511529330c7b9b953fc80fd960ec796c0876d7fa7497cff0cb88b59110",
+      "sha256": "6df9d7bba1986caede2b5cddba321cde6b484918746ef85a2160c220532a0f9c",
       "mode": "100644"
     },
     "lab/asterisk/modem_selftest.py": {
@@ -1977,23 +2021,27 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_serial.py": {
-      "sha256": "bf25bb3982c3c8e79ecd957bfd5ec1600a0d6e12f0cac7ac901d86254d371730",
+      "sha256": "6dd4edf57c5da2bde5fb5a8aa04aad4759454f4e34c25a8b60231f3a13ecf893",
       "mode": "100644"
     },
     "lab/asterisk/modem_serial_com.py": {
-      "sha256": "358532b1066df1c31c57f57bedd41c6d983c530b333827aea38a647e0aec8666",
+      "sha256": "fdc41ecee55e90db70d548d13911ae1a47bdebea420fd8a87c4706e2b731558d",
       "mode": "100644"
     },
     "lab/asterisk/modem_serial_device.py": {
-      "sha256": "3512dcab06a4cdfdad5b72af1498c3fc0a0bb43c773303af4324fb9df9ffc333",
+      "sha256": "90552b8e21b64b5be6d9ffc15b2172bdf5e703cf0de92e67c30de4d1e5945d74",
       "mode": "100644"
     },
     "lab/asterisk/modem_serial_pipe.py": {
-      "sha256": "effc7a8882b89ddc3faa5d19c56208f28fb56021e7488b6be7707d69f6ae4cc7",
+      "sha256": "f71542c31824dc7a3360b982629eb36effa341940b2075cc56fb0985dd182d51",
       "mode": "100644"
     },
     "lab/asterisk/modem_settings.py": {
-      "sha256": "91facff869f325905340dcd299ac185a29d053bd82ec2d1c7e53cf604c30eb77",
+      "sha256": "56a158f9e184f1a54a0b152fcc3e420c7ee7c3daad10cd79a3fb4da85cde63b4",
+      "mode": "100644"
+    },
+    "lab/asterisk/modem_setup.py": {
+      "sha256": "de233bd0d860d25151eb39713d154367548eda038ad491044fe70f932cf2cba6",
       "mode": "100644"
     },
     "lab/asterisk/modem_storage.py": {
@@ -2001,11 +2049,11 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_supervisor.py": {
-      "sha256": "17b8240a1f4dc21167ac7c938768fab86790ce5cc9dffafc45860af41ed08da3",
+      "sha256": "22d0d28a098153d1d68303b3c20ab8b2985efc8deeb9da3860313d1e95627ca6",
       "mode": "100644"
     },
     "lab/asterisk/modem_tui.py": {
-      "sha256": "f944b7f07475710b7b907f821f3c4c965ffd84e98e36c9b2db3c54644e70d132",
+      "sha256": "cbeeaf935303596910f9b42e8962be33a4dc66d94e5960141b4c18b99fa18a98",
       "mode": "100644"
     },
     "lab/asterisk/pcm_capture.py": {
@@ -2029,15 +2077,19 @@
       "mode": "100644"
     },
     "lab/asterisk/run_v92_split_gate.py": {
-      "sha256": "3b8c54e44ea6af8d679fd83887a29a1597c7ce6b4ee26b679b2382963ef90761",
+      "sha256": "238b0cc193fe8da2d99672fad35e8bad30e4256462c7637524d2859435154659",
       "mode": "100644"
     },
     "lab/asterisk/runtime_timing.py": {
       "sha256": "d60a891c3f46268c98e7b1e38743ac9dab6cacfc92053300ee39f31456e76315",
       "mode": "100644"
     },
+    "lab/asterisk/secret_store.py": {
+      "sha256": "09105d48dea647dd0c698c42500a057adbfbb3c48b51493a867e9a060fcf0dc2",
+      "mode": "100644"
+    },
     "lab/asterisk/serial_bridge.py": {
-      "sha256": "9316d1390f83f03d5d157f2092f0a34aaa6e0bbcfd30a1450e855ea29a77e830",
+      "sha256": "059e7414ac9fe6a6d755daf2700b1c0298f5c572ee0360e94307403be88269e0",
       "mode": "100644"
     },
     "lab/asterisk/serial_metadata.py": {
@@ -2045,19 +2097,19 @@
       "mode": "100644"
     },
     "lab/asterisk/serial_port.py": {
-      "sha256": "ca774e19ca23496ab5dd906ef1e45a79218acbc58293460369425b6bb0473211",
+      "sha256": "1ef0a88aa573d477c7274ad5b86a13bc1c402870a32dfd9e48b58236d25004f3",
       "mode": "100644"
     },
     "lab/asterisk/sip_auth.py": {
-      "sha256": "ece736eae8cc530f31487302893a07af37c9f3d5845117535dbdd799efa0264a",
+      "sha256": "b15394f8fcd7590ade1e105cd969b4d0cdc1399f59659e3f9bd054676af02fb8",
       "mode": "100644"
     },
     "lab/asterisk/sip_uac.py": {
-      "sha256": "14dd53ae28a14bd42cfec2bcad2081a9e607170ae18dde9f4194f07434f68615",
+      "sha256": "825568b9df6e43e06c356d6324b1d8ee6b3ab144c16621e555a68d4e152e2e61",
       "mode": "100644"
     },
     "lab/asterisk/sip_uas.py": {
-      "sha256": "6b45df00ad6f51f52254affef0fe9a10c06d85f10cf074412f3ea6630b634637",
+      "sha256": "388e455715aa961337fa5ddc7a79a652f9da7be157f652ae4367d766686c7a27",
       "mode": "100644"
     },
     "lab/asterisk/telnet_load_server.py": {
@@ -2068,6 +2120,30 @@
       "sha256": "694354f9cfc5d6e99bcf4d910d6eb2f318681538d1f1f9ad725652b48e34eec3",
       "mode": "100644"
     },
+    "lab/asterisk/test_config_cli.py": {
+      "sha256": "5b84db16a5038a618b571ec0300d1d0a9f37caef81081e12a5c6ae61c4616cbf",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_config_file.py": {
+      "sha256": "ffaaee32d8f0a43b1697bd4586ba7fbf5098506421ec9ce9eb94a57685460a05",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_config_live.py": {
+      "sha256": "08b563bd212ff02f529933cfcb9b6585c5ad3aa354cd6a828d3d1720a19877f8",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_config_nvram.py": {
+      "sha256": "a2798ec1f4eceebb7d91b2d3eb49616586ab6453b954d07bddb493844ac3ba76",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_config_schema.py": {
+      "sha256": "d87263ec392e051825d852699c1bd2362cf5463c03b3ae8fd7345b9ca44b1aab",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_config_supervisor.py": {
+      "sha256": "aad907fffd78732a05a9c0f535ae983bab1eac69ccb8011d5e7791958cd91640",
+      "mode": "100644"
+    },
     "lab/asterisk/test_iax_transport.py": {
       "sha256": "7bf16de40afe12e1b6c0370561ab3c500b6a6eb68e79b7e1abd442ae102e8052",
       "mode": "100644"
@@ -2076,12 +2152,16 @@
       "sha256": "1c3b31fa679162f09733c138a98effed1e8e335b30d225002fb54b229eb3130d",
       "mode": "100644"
     },
+    "lab/asterisk/test_modem_dashboard.py": {
+      "sha256": "97dcd6b6c5188936aa8956e46420c63ed8f3a2a82a704b645a958924fc47a4c6",
+      "mode": "100644"
+    },
     "lab/asterisk/test_modem_dce.py": {
-      "sha256": "e4630fea17ff3a6eb9ea96256c732e4c33e4b9ef36578ca0fc8187ca79ebe97f",
+      "sha256": "38c01e9b9bf05eca8c3c950a7bed647d731e05d73005db987840d613d4ffddb9",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_desktop.py": {
-      "sha256": "8af3bf6cbc971c68b7a706471736f4dff3304e40b1ceb9e7cd8b455eb66e881c",
+      "sha256": "47356c8226ac43774d6a8ce6d996e1d2083dce88b85a3bcfc08c3e3abe9fa915",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_information.py": {
@@ -2092,24 +2172,32 @@
       "sha256": "3bbb323dec01b37584f95a8caefe29b87aa51bc3d43a4d2f5c69e723c75f6510",
       "mode": "100644"
     },
+    "lab/asterisk/test_modem_keeper.py": {
+      "sha256": "552b9acdf84c2a0e320d5d251ff6870bbbd68c320cd5ca5d00f44a152aef9aeb",
+      "mode": "100644"
+    },
     "lab/asterisk/test_modem_lamps.py": {
-      "sha256": "48f030931b14b12f1625761730316858370c055987454e1c782f81deb62e6005",
+      "sha256": "95b27de621a39d017fbd1fdc31fea02866bc86e3e6914c6641a0697a69ff0480",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_no_echo.py": {
-      "sha256": "05527445913b19b9b91d8daab45c283380dd3d53d370e230c94674590bda559a",
+      "sha256": "622c1d42a2c3c49697d1f750264d1b5a5a8e6af230007093c08eb4d04adbd041",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_pipe.py": {
-      "sha256": "fcbc5a8bcd08b7024151aaa41cf80bbe88136f619c7f338cbba31ee216f48219",
+      "sha256": "748cdf84bf1bdd89c0a0289eecb9595de1a4b901d7a44a2c33b86383602077fa",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_portability.py": {
       "sha256": "cab76281366d92d91259ca307ccc52c8a7802f33eae7eba1bfe5ebd13b025f35",
       "mode": "100644"
     },
+    "lab/asterisk/test_modem_ports.py": {
+      "sha256": "35fdf6c0239e3bbd930b7cbb68ac2702cd406b2820ae926dd8df1282645ef1bd",
+      "mode": "100644"
+    },
     "lab/asterisk/test_modem_provisioning.py": {
-      "sha256": "3fd85b09ba513b6c491b3eeb47d48b7364ac836fcb9125ada63b45eaf7867764",
+      "sha256": "34f772994fad62885d083cfc410d5ac6adf1e25cfc543831bfe0cc664b34e873",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_selftest.py": {
@@ -2132,12 +2220,20 @@
       "sha256": "52699cc584d23b0368e83abfee26512930c1bb80a2926483a59df54cbe63daea",
       "mode": "100644"
     },
+    "lab/asterisk/test_ms_pcm.py": {
+      "sha256": "e40d9fc987b1c212ae8e878c568c60bd7dab706dba5974eb9ab650368f191955",
+      "mode": "100644"
+    },
     "lab/asterisk/test_online_control.py": {
-      "sha256": "dda42990145445aa8c3dc774169133971aa85547d3bbb04d127f853367431b78",
+      "sha256": "a9e648d42efed7d219c1be00f23e42ca5e620c702532a9098e52571119361cf6",
       "mode": "100644"
     },
     "lab/asterisk/test_pcm_capture.py": {
       "sha256": "667b08a124c47a75e58c452f61dbd88884341e7e6ffb271c399dec86e1ea02af",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_recording_default.py": {
+      "sha256": "e66edb230d6d52645b0ebc77713a14772830306ba51aff5845d8ffeddcb11794",
       "mode": "100644"
     },
     "lab/asterisk/test_rtp_hold.py": {
@@ -2153,11 +2249,11 @@
       "mode": "100644"
     },
     "lab/asterisk/test_serial_bridge.py": {
-      "sha256": "38b8b9732c4bc09c3fddef0aa19127a3e99c0e1c6b7277ead248f73084032775",
+      "sha256": "4efaf9a2919b272346b0016c1a81ea7d270366d878db90d3170f539cbf286f03",
       "mode": "100644"
     },
     "lab/asterisk/test_serial_port.py": {
-      "sha256": "c44f16a421045c7f55b8152e5df8a22ed99992b0293ae73a4ac4658d7b5698f7",
+      "sha256": "a5f4fbe98eb556596988661f947c7f756e0c4b43cc0aa99054b7e4e40767c158",
       "mode": "100644"
     },
     "lab/asterisk/test_sip_auth.py": {
@@ -2169,11 +2265,15 @@
       "mode": "100644"
     },
     "lab/asterisk/test_sip_uas.py": {
-      "sha256": "7dc03b2bfa62e45148244190235e9b44e4ceaf83361ad6900ab82153ddd8d3bf",
+      "sha256": "f6df571bd304058dbd51e9d41a1f6f400f8635614548b458e48e34bd5a2c13f6",
       "mode": "100644"
     },
     "lab/asterisk/test_telnet_load.py": {
       "sha256": "5f9b442de33b63c079426117f0dc15cdfed86e815ff5fc14c92b075aaac8c127",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_udp_reset.py": {
+      "sha256": "37244a068b9f8b85e970f4629386a229ddbf09a4d348c08c6c37aaa4e988533c",
       "mode": "100644"
     },
     "lab/asterisk/test_v42_frame_size.py": {
@@ -2182,6 +2282,10 @@
     },
     "lab/asterisk/test_windows_timer.py": {
       "sha256": "83181bfa1a8f866f65085bcb0718734caf99942e3d18b3c7c9a207a1354fb505",
+      "mode": "100644"
+    },
+    "lab/asterisk/udp_reset.py": {
+      "sha256": "b0e203c69b5a0eac75a84def02e85cd5d2f3113126db4110646660cecc62b3c1",
       "mode": "100644"
     },
     "lab/asterisk/windows_timer.py": {
@@ -2225,7 +2329,7 @@
       "mode": "100644"
     },
     "packaging/Dockerfile.build": {
-      "sha256": "3d7697f31b54aaf4d0beb341de00c1ca353fdc80535f7a176c8cae6b7ee36041",
+      "sha256": "211e277b55b42773f26fcefbeba43d88f7afa8862b64764190a428433a32215c",
       "mode": "100644"
     },
     "packaging/Dockerfile.lto-libpython": {
@@ -2257,11 +2361,11 @@
       "mode": "100644"
     },
     "packaging/audit_windows_install.py": {
-      "sha256": "94167f5ea82fb3ae2052799035ad061669a73a0a968e2902b7d5b4a38cb06fce",
+      "sha256": "69a0479038d265e2176b01cefeb5a3541add26630f6d8ce528cf451805365f2d",
       "mode": "100644"
     },
     "packaging/build.sh": {
-      "sha256": "bb8bcff3d9d2fb56fce3773139ec2a259c2ebd2f0461ca77125b9e725a4d51c8",
+      "sha256": "5eb650307298db09032c09bcaf263b35342e7ba526015183a7452ffd3f83ae4e",
       "mode": "100755"
     },
     "packaging/build_with_lineage.py": {
@@ -2289,7 +2393,7 @@
       "mode": "100644"
     },
     "packaging/el_modem.spec": {
-      "sha256": "2d39349e38d672e6203fbe1a52e078d1fc6fdbcd2ca38f937eb014fec7f1feb0",
+      "sha256": "dffdeb06221bae76a4de585ff345c52b957b0210340add89fb5f97cd1bf6f4d8",
       "mode": "100644"
     },
     "packaging/inventory_binary.py": {
@@ -2332,8 +2436,12 @@
       "sha256": "f2ee0fa8f3296e481f2eb0652ff183ba93b6928a1b81b5cf232211e7cc2c10f9",
       "mode": "100644"
     },
+    "packaging/qualify_setup_conpty.py": {
+      "sha256": "7e43774c0a450b96cb5f6a3b1d32cb010e0c8452afc05354f3ca825435b20702",
+      "mode": "100644"
+    },
     "packaging/qualify_tui.py": {
-      "sha256": "d955524ee3a6492d1b3804b1b3f5ce524cab5fdd0ef067e9d2fed442879c96ba",
+      "sha256": "286a380018334ca397dbe9ac691249883abee1136e75dc6e6fbff389a4b02381",
       "mode": "100644"
     },
     "packaging/runtime_requirements.py": {
@@ -2365,7 +2473,7 @@
       "mode": "100644"
     },
     "packaging/test_audit_windows_install.py": {
-      "sha256": "ec71709e4869d2e58beab51ba5547ea759bef2213d5a6cfcb1000efdfe60697d",
+      "sha256": "b31644630c8ea438d377ad025aa8a588a90370a59fb3f6d5e70a81ea748f487f",
       "mode": "100644"
     },
     "packaging/test_build_with_lineage.py": {
@@ -2409,7 +2517,7 @@
       "mode": "100644"
     },
     "packaging/test_windows_installer_compile.py": {
-      "sha256": "cf2738756a2676fb6544c8146e162a90611719874ec4484162d6bdc3859e97d4",
+      "sha256": "41a3299c411fc7975870024a94d9e6d580acfc28f5eaba6916a72735ccbe4c02",
       "mode": "100644"
     },
     "packaging/third-party/CPython-SHA3.LICENSE": {
@@ -2424,12 +2532,40 @@
       "sha256": "07639618c7b94ab9953cc61715f6325877e1854dca611ed9b1bd54497cf5e93a",
       "mode": "100644"
     },
+    "packaging/windows-driver/PROTOCOL.md": {
+      "sha256": "3f84683ff3142340589a2fd23e1e3aa29788072f26dd978c0ec16892f3ddd3ba",
+      "mode": "100644"
+    },
     "packaging/windows-driver/README.md": {
-      "sha256": "a5ea597fbf67875575c218e1de9988623a1b8d9ea6f0614baa8190ba4eb33898",
+      "sha256": "4f39d56614cad4d616f352b644ddf93bf56983232e32ebd9ba82f7b1a80413f2",
+      "mode": "100644"
+    },
+    "packaging/windows-driver/build_driver.ps1": {
+      "sha256": "4e6fee2bbbea545d98ff6ce0ce923a72a9da54797ef1c8116943cbc56a40084f",
+      "mode": "100644"
+    },
+    "packaging/windows-driver/build_driver_installer.ps1": {
+      "sha256": "f463caf27b4879beb0f75476b167e3b399474d85c557d456829e2f62a2b9aa9e",
+      "mode": "100644"
+    },
+    "packaging/windows-driver/el-modem-driver.iss": {
+      "sha256": "93363ff7e7c8b99d97c81527d7a0b1ffbc62f9fe5b4b7c3a25ed19eda7d5747e",
+      "mode": "100644"
+    },
+    "packaging/windows-driver/make_overlay.py": {
+      "sha256": "48bf2ae1f6406cfa211fe5db3729102fd30d77deec7feb9bca3135240a170fc6",
+      "mode": "100644"
+    },
+    "packaging/windows-driver/nuget/Directory.Build.props": {
+      "sha256": "244ffdc58d52b3fc16a9ca15bdc97732c4ba75efbbf24387fbe832b5d54ee5e3",
+      "mode": "100644"
+    },
+    "packaging/windows-driver/nuget/packages.config": {
+      "sha256": "fe134dde02143cce17709fb328c2541749c99c564627a6c99985f7cef9430205",
       "mode": "100644"
     },
     "packaging/windows-driver/overlay.patch": {
-      "sha256": "8aa179e92e4da9935434c137c5c5e3bbbeec644804d41ec20de33c308a78e677",
+      "sha256": "b90398effb8830369839805f42cd211039b26276bec736563d73549e9c649035",
       "mode": "100644"
     },
     "packaging/windows-driver/prepare_source.py": {
@@ -2437,27 +2573,39 @@
       "mode": "100644"
     },
     "packaging/windows-driver/source-manifest.json": {
-      "sha256": "e8b4e9c79b3ac8796b7322cea77c8a7a5491f18f31c7b469420e3c7785777ef1",
-      "mode": "100644"
-    },
-    "packaging/windows/build_driver_cert.ps1": {
-      "sha256": "925276e3660329fabde9bd993dcda8f138865918390ea9fe4e423c7c23332e33",
+      "sha256": "11871d9eaead937e8b2497317988018a75dd8c17df282a0491d3a8356afd2116",
       "mode": "100644"
     },
     "packaging/windows/build_installer.ps1": {
-      "sha256": "7caee3363f11d6c0c453295c7177d0dd54af0a09f156ccad8ea93a8fbecd99a9",
+      "sha256": "86a10c2aa2c68437e931ccaa98d6162def3af202c18a42518ccac24b5341e926",
       "mode": "100644"
     },
     "packaging/windows/cleanup_com_driver.ps1": {
       "sha256": "02a215a0ae78a3e5f102eef0ed132113d0d3e55e9c34d8231c78f97e1c99ee4f",
       "mode": "100644"
     },
-    "packaging/windows/el-modem.iss": {
-      "sha256": "08b2f143fa47aa26e3ffdbaea9d91a71599fbd5fac4bc7079daeb939f8cde08f",
+    "packaging/windows/drvinst/.gitignore": {
+      "sha256": "a888b9df89402a815bdb15d30c5280b090be11655ab4cc2299ce748d44cd6ed4",
       "mode": "100644"
     },
-    "packaging/windows/install_driver.ps1": {
-      "sha256": "413d3d07db5a09f92e703633d0b913e3b8c1cc5c16226defb753582c5df3d6e8",
+    "packaging/windows/drvinst/README.md": {
+      "sha256": "437dc9b7edadb8c4bfde566abfd76d7ca57fda307139340c9112c4b0c5d89ea9",
+      "mode": "100644"
+    },
+    "packaging/windows/drvinst/build.cmd": {
+      "sha256": "d045093a5b658fd193263753e77dc12b5be9c219959481abd9ecde97bcf4019f",
+      "mode": "100644"
+    },
+    "packaging/windows/drvinst/drvinst.c": {
+      "sha256": "386b053865ed05491d51e73a921c7f0888f4308df6f9a5da440fb04693d70386",
+      "mode": "100644"
+    },
+    "packaging/windows/el-modem-modem.inf": {
+      "sha256": "7e644ac6a3ddfb5d9a2a154cc5d6c2b1b2c4ca65da7535afafc6f6634a8da710",
+      "mode": "100644"
+    },
+    "packaging/windows/el-modem.iss": {
+      "sha256": "b575a7cb1d974ae3cca41f197805a4c0936ed753ff34d0690a2b9fbc3c9661d9",
       "mode": "100644"
     },
     "packaging/windows/probe_com_driver.ps1": {
@@ -2466,14 +2614,6 @@
     },
     "packaging/windows/qualify_com_terminal.py": {
       "sha256": "19da1fcd077d58b8a53d11271d1f06fc41a0a051869f04662d2f10917d400344",
-      "mode": "100644"
-    },
-    "packaging/windows/sign_driver.ps1": {
-      "sha256": "c75b9c091dfb35e25793280125cbc89f6d2324f14ee0594336b8cb83eeba7902",
-      "mode": "100644"
-    },
-    "packaging/windows/uninstall_driver.ps1": {
-      "sha256": "734f0079f1e58f57f5bc45055c1a05ca74345b604fd6f652f273f3e7231c5a47",
       "mode": "100644"
     }
   },

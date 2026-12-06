@@ -94,6 +94,10 @@ Thanks to the contributors and maintainers of:
 - **Corey Minyard and [serialsim](https://github.com/cminyard/serialsim)**,
   and Linux serial-core contributors, for the separate Linux virtual-serial
   prerequisite. Our driver patch does not replace credit for the underlying driver.
+- **Pete Batard and [libwdi/Zadig](https://github.com/pbatard/libwdi)** for the
+  per-machine driver signing model (fresh self-signed certificate, catalog
+  signed at install time, private key deleted) that `elmodem-drvinst` follows.
+  It is an independent implementation; no libwdi code is included.
 - **Asterisk**, **pppd**, **FFmpeg**, **Docker**, **Git**, **GitHub Actions**
   and **Gitleaks** for lab infrastructure, protocol testing, codec verification,
   development and publication checks.

@@ -488,11 +488,12 @@ class DeviceSerial:
                  'DSR': 'TIOCM_DSR', 'CD': 'TIOCM_CAR', 'RI': 'TIOCM_RI'}
         return {key: self._get_line(getattr(termios, attr, 0)) for key, attr in names.items()}
 
-    def update_lines(self, carrier, ring, ready, hardware, backlog=0, *, rts_flow=None, cts_flow=None):
+    def update_lines(self, carrier, ring, ready, hardware, backlog=0, *, rts_flow=None, cts_flow=None,
+                     dsr=None):
         self._hardware_flow = bool(hardware if rts_flow is None else (hardware or rts_flow))
         gate_cts = bool(hardware if cts_flow is None else (hardware or cts_flow))
         cts = bool(ready and (not gate_cts or backlog < 40960))
-        outputs = (('TIOCM_DSR', bool(ready)), ('TIOCM_CAR', bool(carrier)),
+        outputs = (('TIOCM_DSR', bool(ready if dsr is None else dsr)), ('TIOCM_CAR', bool(carrier)),
                    ('TIOCM_RI', bool(ring)), ('TIOCM_CTS', cts))
         mask = 0
         value = 0

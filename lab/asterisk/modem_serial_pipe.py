@@ -1,46 +1,34 @@
-"""Named-pipe serial backend for the bundled Windows virtual-COM driver.
+"""Named-pipe serial backend for the El-Modem virtual-COM driver.
 
 ``PipeSerial`` is the counterpart to ``ComSerial`` when El-Modem is reached
 through our own UMDF2 virtual-COM driver instead of a physical modem or a
-third-party virtual COM pair. Ownership is inverted compared with ``com``:
+third-party virtual COM pair. Terminals (PuTTY, ZOC, SyncTerm, TTerm,
+Terminate) open the COM port the driver presents; the driver brokers between
+that port and this pipe. El-Modem creates the pipe as the **server** and the
+driver connects as a **client**.
 
-* With ``--serial-backend com`` El-Modem *owns* one end of a COM pair and the
-  terminal opens the peer port.
-* With ``--serial-backend pipe`` the driver *is* the COM port. Terminals
-  (PuTTY, ZOC, SyncTerm, TTerm, Terminate) open the presented COM port
-  directly, and the driver brokers between that port and this pipe. El-Modem
-  therefore creates the pipe as the **server** and the driver connects as a
-  **client**.
+The pipe speaks protocol version 2 (packaging/windows-driver/PROTOCOL.md): a
+message-mode pipe whose messages carry data *and* the full RS-232 interface of
+an external modem, in both directions:
 
-Consequences of that inversion, all deliberate:
+* DTE -> modem: DTR, RTS, BREAK, the line settings, and whether an
+  application has the port open. A DTR drop is reported by ``service()`` as
+  ``dropped``, exactly like ``ComSerial``, so ``&D0..&D3`` act on it.
+* Modem -> DTE: DCD, DSR, CTS, RI from ``update_lines()``, and BREAK from
+  ``send_break()``. ``&K3`` works as on hardware: output is held while the
+  terminal's RTS is low, and CTS drops while the transmit backlog is high.
 
-* The pipe carries bytes only. No modem-control lines exist on it, so
-  ``update_lines`` is a no-op and RTS/CTS report ``None`` rather than a
-  fabricated boolean. ``&K1``/``&K3`` therefore have no effect here, exactly
-  as on the PTY/TCP adapters, and ``hardware`` stays False so the DCE never
-  waits on a CTS gate that cannot exist.
-* ``client_present()`` means "the driver has connected", which is the honest
-  translation of "a terminal is using the port": with no driver there is no
-  COM port at all, so no terminal can be attached.
-* The dashboard ASCII terminal cannot attach to a pipe, so ``open_terminal``
-  raises. That reflects the real arrangement rather than papering over it: the
-  terminal side of this backend is a COM port, reached by a terminal program.
-* Output queued while the driver is away is held, not dropped, and flushed on
-  reconnect. A modem hanging up mid-response is handled by the DCE's own
-  session teardown; discarding bytes here would corrupt a legitimate reply to
-  a terminal that reconnects.
+Nothing is reported that the link did not carry: before the driver connects
+and completes HELLO, DTR/RTS read low and the terminal is unknown.
 
-Security: the driver runs inside ``WUDFHost.exe`` as SYSTEM in session 0 while
+Security: the driver runs inside ``WUDFHost.exe`` (LOCAL SERVICE) while
 El-Modem runs unprivileged in the interactive session, so the pipe is created
-with an explicit DACL granting read/write to Authenticated Users. The default
-DACL would normally already cover SYSTEM, but stating it explicitly removes
-the dependence on token defaults that differ between an elevated and an
-unelevated shell.
+with an explicit DACL granting read/write to Authenticated Users.
 
 Reconnection: the driver retries ``CreateFile`` every 100 ms, so the server
-simply recreates its instance each time the client goes away. A fresh instance
-per cycle avoids the undefined state that a cancelled overlapped
-``ConnectNamedPipe`` leaves behind.
+recreates its instance each time the client goes away. A fresh instance per
+cycle avoids reusing an instance whose overlapped ``ConnectNamedPipe`` was
+cancelled. The driver going away is a cable pulled: DTR drops.
 
 Interface matches ``modem_serial_com.ComSerial``: ``fds()``/``write_fds()``
 return the socket-pair wake end (a pipe handle cannot be watched by
@@ -52,7 +40,10 @@ import os
 import queue
 import re
 import socket
+import struct
+import sys
 import threading
+import time
 from ctypes import wintypes
 
 # Defined here rather than imported. These were taken from modem_serial_com,
@@ -80,13 +71,15 @@ PIPE_NAME_PATTERN = re.compile(r"^\\\\\.\\pipe\\([A-Za-z0-9_.\-]{1,64})$")
 # Gating threshold in transmitter backlog bits, same units and value as
 # DriverSerial and ComSerial so &K1/3 read alike across backends.
 PIPE_CTS_BACKLOG_BITS = 40960
+# EL_MODEM_PIPE_TRACE=1: log each DTR/RTS/OPEN message from the driver to stderr (the worker log).
+PIPE_TRACE = os.environ.get("EL_MODEM_PIPE_TRACE") == "1"
 PENDING_LIMIT = 65536
 PIPE_BUFFER = 65536
 
 PIPE_ACCESS_DUPLEX = 0x00000003
 FILE_FLAG_OVERLAPPED = 0x40000000
-PIPE_TYPE_BYTE = 0x00000000
-PIPE_READMODE_BYTE = 0x00000000
+PIPE_TYPE_MESSAGE = 0x00000004
+PIPE_READMODE_MESSAGE = 0x00000002
 PIPE_WAIT = 0x00000000
 
 SDDL_REVISION_1 = 1
@@ -98,6 +91,7 @@ ERROR_PIPE_NOT_CONNECTED = 233
 ERROR_OPERATION_ABORTED = 995
 ERROR_IO_PENDING = 997
 ERROR_PIPE_CONNECTED = 535
+ERROR_MORE_DATA = 234
 DISCONNECT_ERRORS = (ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, ERROR_NO_DATA)
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
@@ -115,6 +109,106 @@ PIPE_SDDL = "D:P(A;;GRGW;;;AU)"
 
 class PipeDisconnected(OSError):
     """The peer closed the pipe; the server should re-arm a fresh instance."""
+
+
+class ProtocolError(OSError):
+    """The peer broke protocol version 2; drop this connection and re-arm."""
+
+
+# ----- protocol version 2 (packaging/windows-driver/PROTOCOL.md) -----
+
+PROTOCOL_VERSION = 2
+HELLO_MAGIC = b"ELVC"
+MSG_HELLO = 0x01
+MSG_DATA = 0x02
+MSG_CONTROL = 0x10      # driver -> modem: DTR / RTS / OPEN
+MSG_LINE = 0x11         # driver -> modem: baud, data bits, parity, stop bits
+MSG_BREAK_IN = 0x12     # driver -> modem: BREAK asserted / released by the DTE
+MSG_STATUS = 0x20       # modem -> driver: CTS / DSR / RI / DCD
+MSG_BREAK_OUT = 0x21    # modem -> driver: send a BREAK of N ms to the DTE
+CONTROL_DTR = 0x01
+CONTROL_RTS = 0x02
+CONTROL_OPEN = 0x04
+STATUS_CTS = 0x10       # the Win32 MS_*_ON bits
+STATUS_DSR = 0x20
+STATUS_RI = 0x40
+STATUS_DCD = 0x80
+MAX_DATA = 4096
+MAX_MESSAGE = 1 + MAX_DATA
+READ_SIZE = MAX_MESSAGE + 64
+HELLO_TIMEOUT_S = 2.0
+PARITY_NAMES = ("N", "O", "E", "M", "S")
+STOP_NAMES = ("1", "1.5", "2")
+
+
+def encode_hello(version=PROTOCOL_VERSION):
+    return bytes([MSG_HELLO]) + HELLO_MAGIC + struct.pack("<HH", version, 0)
+
+
+def encode_data(chunk):
+    if not 1 <= len(chunk) <= MAX_DATA:
+        raise ValueError("DATA carries 1..%d bytes" % MAX_DATA)
+    return bytes([MSG_DATA]) + bytes(chunk)
+
+
+def encode_status(bits):
+    return bytes([MSG_STATUS, bits & 0xF0])
+
+
+def encode_break_out(duration_ms):
+    return bytes([MSG_BREAK_OUT]) + struct.pack("<H", max(1, min(0xFFFF, int(duration_ms))))
+
+
+def encode_control(bits):
+    return bytes([MSG_CONTROL, bits & 0x07])
+
+
+def encode_line(baud, data_bits=8, parity=0, stop_bits=0):
+    return bytes([MSG_LINE]) + struct.pack("<IBBB", baud, data_bits, parity, stop_bits)
+
+
+def encode_break_in(on):
+    return bytes([MSG_BREAK_IN, 1 if on else 0])
+
+
+def decode(message):
+    """One pipe message -> ``(kind, value)``. Unknown types decode as
+    ``("unknown", type)`` and are ignored by the caller; anything malformed
+    raises ``ProtocolError``."""
+    if not message:
+        raise ProtocolError("empty message")
+    if len(message) > MAX_MESSAGE:
+        raise ProtocolError("message of %d bytes exceeds %d" % (len(message), MAX_MESSAGE))
+    kind, body = message[0], bytes(message[1:])
+    if kind == MSG_HELLO:
+        if len(body) != 8 or body[:4] != HELLO_MAGIC:
+            raise ProtocolError("malformed HELLO")
+        version, _flags = struct.unpack("<HH", body[4:])
+        if version != PROTOCOL_VERSION:
+            raise ProtocolError("driver speaks protocol %d, El-Modem speaks %d"
+                                % (version, PROTOCOL_VERSION))
+        return "hello", version
+    if kind == MSG_DATA:
+        if not body:
+            raise ProtocolError("empty DATA")
+        return "data", body
+    if kind == MSG_CONTROL:
+        if len(body) != 1:
+            raise ProtocolError("malformed CONTROL")
+        return "control", body[0]
+    if kind == MSG_LINE:
+        if len(body) != 7:
+            raise ProtocolError("malformed LINE")
+        baud, data_bits, parity, stop_bits = struct.unpack("<IBBB", body)
+        if not 5 <= data_bits <= 8 or parity > 4 or stop_bits > 2:
+            raise ProtocolError("LINE out of range")
+        return "line", dict(baud=baud, data_bits=data_bits, parity=PARITY_NAMES[parity],
+                            stop_bits=STOP_NAMES[stop_bits])
+    if kind == MSG_BREAK_IN:
+        if len(body) != 1:
+            raise ProtocolError("malformed BREAK")
+        return "break", bool(body[0])
+    return "unknown", kind
 
 
 def normalize_pipe_name(name):
@@ -223,20 +317,19 @@ class _PipeKernel:
         handle = self._k32.CreateNamedPipeW(
             name,
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
             1, size, size, 0, ctypes.byref(attributes))
         if handle == self._invalid or not handle:
             error = ctypes.get_last_error()
             if error == ERROR_PIPE_BUSY:
                 raise OSError("pipe %s is already served by another process" % name)
             raise OSError("cannot create pipe %s: %s" % (name, ctypes.WinError(error)))
-        # Pin byte-read mode explicitly. A client may switch the handle to
-        # message mode, and message framing would defeat the driver's byte
-        # pump, so reassert byte mode on every fresh instance.
-        mode = wintypes.DWORD(PIPE_READMODE_BYTE)
+        # Message mode on our end: one ReadFile returns exactly one protocol
+        # message, which is what keeps binary DATA apart from control.
+        mode = wintypes.DWORD(PIPE_READMODE_MESSAGE)
         if not self._k32.SetNamedPipeHandleState(handle, ctypes.byref(mode), None, None):
             self._k32.CloseHandle(handle)
-            raise OSError("cannot set byte mode on %s: %s"
+            raise OSError("cannot set message mode on %s: %s"
                           % (name, ctypes.WinError(ctypes.get_last_error())))
         return handle
 
@@ -244,9 +337,13 @@ class _PipeKernel:
         """Wait up to ``timeout_s`` for a client.
 
         Returns True when a client attached, False on timeout. On timeout the
-        overlapped connect is deliberately left pending; the caller discards
-        the instance, which is cleaner than cancelling a connect whose
-        post-cancellation state MSDN calls undefined.
+        connect is cancelled and waited out before returning: the kernel writes
+        its completion into ``overlapped`` and signals ``event``, so neither may
+        be freed while it is pending. (Leaving it pending, as this once did, let
+        the close of the discarded instance complete it into freed memory five
+        times a second while no driver was attached; the worker died with an
+        access violation in python312.dll within seconds.) The instance itself
+        is discarded by the caller either way.
         """
         event = self._event()
         overlapped = _OVERLAPPED()
@@ -260,7 +357,11 @@ class _PipeKernel:
                 raise OSError("ConnectNamedPipe failed: %s" % ctypes.WinError(error))
             waited = self._k32.WaitForSingleObject(event, max(0, int(timeout_s * 1000)))
             if waited == WAIT_TIMEOUT:
-                return False
+                self._k32.CancelIoEx(handle, ctypes.byref(overlapped))
+                done = wintypes.DWORD()
+                # Settled: True if a client attached just before the cancel landed.
+                return bool(self._k32.GetOverlappedResult(handle, ctypes.byref(overlapped),
+                                                          ctypes.byref(done), True))
             if waited != WAIT_OBJECT_0:
                 raise OSError("ConnectNamedPipe wait failed: %s"
                               % ctypes.WinError(ctypes.get_last_error()))
@@ -276,6 +377,8 @@ class _PipeKernel:
             done = wintypes.DWORD()
             if not self._k32.ReadFile(handle, buf, size, None, ctypes.byref(overlapped)):
                 error = ctypes.get_last_error()
+                if error == ERROR_MORE_DATA:
+                    raise ProtocolError("pipe message larger than %d bytes" % size)
                 if error in DISCONNECT_ERRORS:
                     raise PipeDisconnected("pipe peer closed the connection")
                 if error != ERROR_IO_PENDING:
@@ -284,19 +387,37 @@ class _PipeKernel:
                                                        max(0, int(timeout_s * 1000)))
                 if waited == WAIT_TIMEOUT:
                     self._k32.CancelIoEx(handle, ctypes.byref(overlapped))
-                    self._k32.WaitForSingleObject(overlapped.hEvent, CANCEL_GRACE_MS)
-                    return b""
+                    # The read may have completed between the timeout and the cancel. A message
+                    # pipe has then already handed the message over, and returning nothing loses
+                    # it for good: a terminal's RTS rise vanished this way and &K3 output stayed
+                    # held for the rest of the call. Wait for the I/O to settle (the buffer and
+                    # OVERLAPPED must outlive it anyway) and keep what it read.
+                    if self._k32.GetOverlappedResult(handle, ctypes.byref(overlapped),
+                                                     ctypes.byref(done), True):
+                        if done.value == 0:
+                            raise PipeDisconnected("pipe peer closed the connection")
+                        return bytes(buf.raw[:done.value])
+                    error = ctypes.get_last_error()
+                    if error == ERROR_OPERATION_ABORTED:
+                        return b""
+                    if error == ERROR_MORE_DATA:
+                        raise ProtocolError("pipe message larger than %d bytes" % size)
+                    if error in DISCONNECT_ERRORS:
+                        raise PipeDisconnected("pipe peer closed the connection")
+                    raise OSError("GetOverlappedResult failed: %s" % ctypes.WinError(error))
                 if waited != WAIT_OBJECT_0:
                     raise OSError("ReadFile wait failed: %s"
                                   % ctypes.WinError(ctypes.get_last_error()))
             if not self._k32.GetOverlappedResult(handle, ctypes.byref(overlapped),
                                                   ctypes.byref(done), False):
                 error = ctypes.get_last_error()
+                if error == ERROR_MORE_DATA:
+                    raise ProtocolError("pipe message larger than %d bytes" % size)
                 if error in DISCONNECT_ERRORS:
                     raise PipeDisconnected("pipe peer closed the connection")
                 raise OSError("GetOverlappedResult failed: %s" % ctypes.WinError(error))
-            # A byte-stream pipe completing with zero bytes means the writer
-            # side went away.
+            # The protocol never sends an empty message, so completing with
+            # zero bytes means the writer side went away.
             if done.value == 0:
                 raise PipeDisconnected("pipe peer closed the connection")
             return bytes(buf.raw[:done.value])
@@ -318,9 +439,16 @@ class _PipeKernel:
                                                        max(0, int(timeout_s * 1000)))
                 if waited == WAIT_TIMEOUT:
                     self._k32.CancelIoEx(handle, ctypes.byref(overlapped))
-                    self._k32.WaitForSingleObject(overlapped.hEvent, CANCEL_GRACE_MS)
-                    self._k32.GetOverlappedResult(handle, ctypes.byref(overlapped),
-                                                  ctypes.byref(done), False)
+                    # Settle before answering: a write still in flight that reported 0 would be
+                    # sent again by the caller (a duplicate message) after its buffer was freed.
+                    if not self._k32.GetOverlappedResult(handle, ctypes.byref(overlapped),
+                                                         ctypes.byref(done), True):
+                        error = ctypes.get_last_error()
+                        if error in DISCONNECT_ERRORS:
+                            raise PipeDisconnected("pipe peer closed the connection")
+                        if error != ERROR_OPERATION_ABORTED:
+                            raise OSError("GetOverlappedResult failed: %s" % ctypes.WinError(error))
+                        return 0
                     return done.value
                 if waited != WAIT_OBJECT_0:
                     raise OSError("WriteFile wait failed: %s"
@@ -416,9 +544,9 @@ def presented_port():
 
 
 class PipeSerial:
-    """Byte-pipe serial endpoint for the virtual-COM driver. See module docstring."""
+    """Virtual-COM endpoint speaking pipe protocol 2. See module docstring."""
 
-    supports_modem_control = False
+    supports_modem_control = True
     # Terminals genuinely attach over a COM port, so ATI4 should report COM.
     is_com = True
 
@@ -435,13 +563,25 @@ class PipeSerial:
         self._handle = None
         self._present = False
         self._dead = False
-        self._ring = False
-        # Guards _handle: the reader thread publishes and withdraws it while the
-        # DCE's main loop writes through it.
-        self._lock = threading.Lock()
-        # No CTS/RTS exists on a byte pipe, so the DCE must never be told that
-        # hardware flow control is in force.
+        self._broken = False
+        # Guards the handle and every line the reader thread publishes, and
+        # serializes writes: the main loop and the reader both write messages.
+        self._lock = threading.RLock()
         self.hardware = False
+        self.hardware_rts = False
+        self.hardware_cts = False
+        self._ring = False
+        self._cts_out = False
+        self._status_want = 0
+        self._status_sent = None
+        # DTE lines as last reported by the driver.
+        self._dtr = False
+        self._rts = False
+        self._open = False
+        self._dtr_dropped = False
+        self.line = None
+        self.protocol_error = None
+        self._breaks = queue.Queue()
         self.name = name
         self.device = name
         self.baud = baud
@@ -461,45 +601,78 @@ class PipeSerial:
         pipe name: the pipe is the modem's internal link to the driver."""
         return presented_port()
 
-    def client_present(self):
-        """The driver has attached to the pipe.
-
-        This is NOT a terminal being connected. The driver connects as soon
-        as the modem starts serving the pipe, long before anything opens the
-        COM port, so this answers "is there a driver", not "is someone
-        there". Measured 2026-10-19: opening COM3 and asserting DTR/RTS
-        added nothing to the broker log, so a terminal attaching is not
-        observable from this side at all.
-        """
+    def driver_present(self):
+        """The driver is attached and has completed the protocol handshake."""
         return bool(self._present)
 
+    def client_present(self):
+        """The terminal holds DTR, as with ``ComSerial``."""
+        with self._lock:
+            return bool(self._present and self._dtr)
+
     def terminal_present(self):
-        """Terminal attachment is not observable through the byte-only pipe."""
-        return None
+        """Whether an application has the COM port open; None with no driver."""
+        with self._lock:
+            return bool(self._open) if self._present else None
 
     def signals(self):
-        """No modem-control lines exist on a byte pipe, so every one of them
-        reports None rather than a fabricated boolean.
+        """TR = the terminal's DTR, RTS = its RTS, CTS = what we drive."""
+        with self._lock:
+            present = self._present
+            return dict(TR=bool(present and self._dtr), RTS=bool(present and self._rts),
+                        CTS=bool(self._cts_out))
 
-        TR used to be reported as driver presence, on the reasoning that the
-        driver connecting means a terminal can use the port. That was wrong
-        and it showed: the lamp lit before ZOC was ever started. "Can use"
-        is not "is using". Lighting TR here would be inventing a reading the
-        pipe cannot carry, and the dashboard could not tell the invention
-        from the real thing.
+    def update_lines(self, carrier, ring, ready, hardware, backlog=0, *, rts_flow=None,
+                     cts_flow=None, dsr=None):
+        """Drive DCD=carrier, RI=ring, DSR=dsr (default: ready), CTS=flow state.
+
+        ``hardware`` (``&K3``) gates both directions as on a physical modem:
+        output to the terminal waits for its RTS, and CTS drops while the
+        transmit backlog is over the threshold.
         """
-        return dict(TR=None, RTS=None, CTS=None)
-
-    def update_lines(self, carrier, ring, ready, hardware, backlog=0, *, rts_flow=None, cts_flow=None):
-        """No modem-control lines exist on a byte pipe.
-
-        The ring state is recorded for the dashboard, and ``hardware`` is
-        ignored rather than obeyed: gating on a CTS the peer cannot drive would
-        stall the transmitter forever.
-        """
+        self.hardware_rts = bool(hardware if rts_flow is None else (hardware or rts_flow))
+        self.hardware_cts = bool(hardware if cts_flow is None else (hardware or cts_flow))
+        self.hardware = self.hardware_rts or self.hardware_cts
         self._ring = bool(ring)
+        cts_out = bool(ready) and (not self.hardware_cts or backlog < PIPE_CTS_BACKLOG_BITS)
+        dsr_out = bool(ready) if dsr is None else bool(dsr)
+        bits = ((STATUS_DCD if carrier else 0) | (STATUS_RI if ring else 0)
+                | (STATUS_DSR if dsr_out else 0) | (STATUS_CTS if cts_out else 0))
+        with self._lock:
+            self._cts_out = cts_out
+            self._status_want = bits
+        self._sync_status()
 
-    # ----- byte pump -----
+    def _sync_status(self):
+        with self._lock:
+            handle = self._handle
+            if handle is None or self._dead or self._broken or self._status_sent == self._status_want:
+                return
+            want = self._status_want
+            try:
+                if self._send(handle, encode_status(want)):
+                    self._status_sent = want
+            except PipeDisconnected:
+                pass
+            except OSError:
+                self._dead = True
+
+    # ----- message I/O -----
+
+    def _send(self, handle, message):
+        """Write one whole message. True when sent, False when the pipe had no
+        room within the timeout (nothing was written; try again later)."""
+        with self._lock:
+            sent = self._kernel.write(handle, message, WRITE_TIMEOUT_S)
+        if sent == len(message):
+            return True
+        if sent == 0:
+            return False
+        # A message pipe never writes part of a message; if it did, the stream
+        # can no longer be trusted. Drop the connection and let it re-arm.
+        self._broken = True
+        self._signal_wakeup()
+        raise PipeDisconnected("partial message write (%d of %d bytes)" % (sent, len(message)))
 
     def _signal_wakeup(self):
         try:
@@ -514,6 +687,24 @@ class PipeSerial:
         except (BlockingIOError, OSError):
             pass
 
+    def _handshake(self, handle):
+        """Driver says HELLO first; we answer HELLO and our current STATUS."""
+        deadline = time.monotonic() + HELLO_TIMEOUT_S
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            message = self._kernel.read(handle, READ_SIZE, READ_POLL_S)
+            if not message:
+                continue
+            kind, _ = decode(message)
+            if kind != "hello":
+                raise ProtocolError("first message was %s, not HELLO" % kind)
+            with self._lock:
+                want = self._status_want
+                if not (self._send(handle, encode_hello()) and self._send(handle, encode_status(want))):
+                    raise ProtocolError("could not answer HELLO")
+                self._status_sent = want
+            return True
+        return False
+
     def _pump(self):
         handle = None
         try:
@@ -523,21 +714,24 @@ class PipeSerial:
                 handle = self._kernel.create_pipe(self.name, PIPE_BUFFER)
                 try:
                     if self._kernel.connect(handle, ACCEPT_POLL_S):
-                        # Publish the handle only once a client is actually
-                        # attached. Publishing it earlier would let a concurrent
-                        # write target an instance with no peer, where those
-                        # bytes would be silently dropped.
-                        with self._lock:
-                            self._handle = handle
-                            self._present = True
-                        self._signal_wakeup()
-                        self._serve(handle)
+                        try:
+                            if self._handshake(handle):
+                                # Publish the handle only after the handshake, so
+                                # nothing is written to a peer that has not agreed
+                                # on the protocol.
+                                with self._lock:
+                                    self._handle = handle
+                                    self._present = True
+                                    self._broken = False
+                                    self.protocol_error = None
+                                self._signal_wakeup()
+                                self._serve(handle)
+                        except ProtocolError as exc:
+                            self.protocol_error = str(exc)
+                        except PipeDisconnected:
+                            pass
                 finally:
-                    # Withdraw the handle before tearing the instance down, so
-                    # _flush can never write into a handle being closed.
-                    with self._lock:
-                        self._handle = None
-                        self._present = False
+                    self._withdraw()
                     self._kernel.disconnect(handle)
                     self._kernel.close(handle)
                     handle = None
@@ -546,9 +740,7 @@ class PipeSerial:
             self._dead = True
             self._signal_wakeup()
         finally:
-            with self._lock:
-                self._present = False
-                self._handle = None
+            self._withdraw()
             if handle is not None:
                 try:
                     self._kernel.disconnect(handle)
@@ -557,37 +749,81 @@ class PipeSerial:
                     pass
             self._signal_wakeup()
 
+    def _withdraw(self):
+        """The driver went away: the cable is pulled, so DTR drops."""
+        with self._lock:
+            if self._present and self._dtr:
+                self._dtr_dropped = True
+            self._handle = None
+            self._present = False
+            self._dtr = self._rts = self._open = False
+            self._status_sent = None
+
     def _serve(self, handle):
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._broken:
             try:
-                data = self._kernel.read(handle, 4096, READ_POLL_S)
+                message = self._kernel.read(handle, READ_SIZE, READ_POLL_S)
             except PipeDisconnected:
                 return
+            except ProtocolError:
+                raise
             except OSError:
                 self._dead = True
                 self._signal_wakeup()
                 return
-            if data:
-                self._rx.put(data)
-                self._signal_wakeup()
+            if not message:
+                continue
+            kind, value = decode(message)
+            if kind == "data":
+                self._rx.put(value)
+            elif kind == "control":
+                with self._lock:
+                    dtr = bool(value & CONTROL_DTR)
+                    if self._dtr and not dtr:
+                        self._dtr_dropped = True
+                    self._dtr = dtr
+                    self._rts = bool(value & CONTROL_RTS)
+                    self._open = bool(value & CONTROL_OPEN)
+                    pending = len(self.pending)
+                if PIPE_TRACE:
+                    print("[pipe] %s control dtr=%d rts=%d open=%d pending=%d hardware_rts=%d"
+                          % (self.name, bool(value & CONTROL_DTR), bool(value & CONTROL_RTS),
+                             bool(value & CONTROL_OPEN), pending, self.hardware_rts),
+                          file=sys.stderr, flush=True)
+            elif kind == "line":
+                self.line = value
+            elif kind == "break":
+                if value:
+                    self._breaks.put(1)
+            elif kind == "hello":
+                raise ProtocolError("HELLO repeated mid-session")
+            else:
+                continue    # unknown types are ignored (PROTOCOL.md)
+            self._signal_wakeup()
+
+    def _may_send(self):
+        if self._dead or self._broken or self._handle is None:
+            return False
+        return not self.hardware_rts or self._rts
 
     def _flush(self):
-        if not self.pending or self._dead:
+        if not self.pending or not self._may_send():
             return
         with self._lock:
             handle = self._handle
-        if handle is None:
-            # Driver is away. Hold the backlog (bounded by PENDING_LIMIT) so a
-            # reply in flight is not truncated by a brief reconnect.
-            return
-        try:
-            sent = self._kernel.write(handle, bytes(self.pending), WRITE_TIMEOUT_S)
-        except PipeDisconnected:
-            return
-        except OSError:
-            self._dead = True
-            raise
-        del self.pending[:sent]
+            if handle is None:
+                return
+            try:
+                while self.pending and self._may_send():
+                    chunk = bytes(self.pending[:MAX_DATA])
+                    if not self._send(handle, encode_data(chunk)):
+                        return
+                    del self.pending[:len(chunk)]
+            except PipeDisconnected:
+                return
+            except OSError:
+                self._dead = True
+                raise
 
     # ----- DriverSerial-compatible interface -----
 
@@ -595,14 +831,15 @@ class PipeSerial:
         return [self._wake_r]
 
     def write_fds(self):
-        return [self._wake_r] if self.pending else []
+        return [self._wake_r] if self.pending and self._may_send() else []
 
     def service(self, readable, writable=()):
-        if self._wake_r in writable:
+        if self._wake_r in writable or self._wake_r in readable:
             try:
                 self._flush()
             except OSError:
                 pass
+        self._sync_status()
         data = b""
         if self._wake_r in readable:
             self._drain_wakeup()
@@ -611,7 +848,45 @@ class PipeSerial:
                     data += self._rx.get_nowait()
                 except queue.Empty:
                     break
-        return data, False
+        with self._lock:
+            dropped, self._dtr_dropped = self._dtr_dropped, False
+        return data, dropped
+
+    def take_break_events(self):
+        count = 0
+        while True:
+            try:
+                count += self._breaks.get_nowait()
+            except queue.Empty:
+                return count
+
+    def send_break(self, duration_ms=250):
+        """Send a BREAK of ``duration_ms`` to the terminal (EV_BREAK / CE_BREAK)."""
+        with self._lock:
+            handle = self._handle
+            if handle is None or self._dead or self._broken:
+                return False
+            try:
+                return self._send(handle, encode_break_out(duration_ms))
+            except PipeDisconnected:
+                return False
+            except OSError:
+                self._dead = True
+                return False
+
+    def output_pending(self):
+        """Output not yet handed to the driver."""
+        return len(self.pending)
+
+    def discard_output(self):
+        """Discard output not yet delivered to the DTE (V.42 destructive break)."""
+        self.pending.clear()
+        return True
+
+    def place_break_before_pending_output(self):
+        """Undelivered output is still ours, and ``send_break`` goes out ahead
+        of it, so the BREAK already precedes it."""
+        return True
 
     def write(self, data):
         if self._dead:
@@ -626,13 +901,19 @@ class PipeSerial:
                          " program to the COM port presented by the virtual-COM driver")
 
     def close(self):
+        # Drop DCD/DSR/CTS/RI first, as a modem being switched off would.
+        try:
+            with self._lock:
+                self._status_want = 0
+                self._cts_out = False
+            self._sync_status()
+        except OSError:
+            pass
         self._stop.set()
         self._signal_wakeup()
         # Deliberately no CancelIoEx here. Every pump wait is already bounded
         # (READ_POLL_S, ACCEPT_POLL_S), so the thread notices the stop flag
-        # within ~200ms and closes the instance it created itself. Cancelling
-        # from this thread would race a handle the pump may have already closed,
-        # and a stale CancelIoEx can target an unrelated, reused handle.
+        # within ~200ms and closes the instance it created itself.
         self._reader.join(timeout=3)
         for sock in (self._wake_r, self._wake_w):
             try:

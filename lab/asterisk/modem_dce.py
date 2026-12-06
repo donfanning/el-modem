@@ -170,8 +170,8 @@ def _metrics_json_default(value):
         return item()
     raise TypeError(f"metrics value {type(value).__name__} is not JSON serializable")
 PRODUCT = "EL-MODEM"
-VERSION = "0.5.0-rc1"
-PRODUCT_CODE = "0050"          # four digits: major, minor, patch (V0.5.0)
+VERSION = "0.6.0-rc1"
+PRODUCT_CODE = "0060"          # four digits: major, minor, patch (V0.6.0)
 STORED_NUMBER_SLOTS = 4        # phone-number slots 0-3 (AT&Zn=, ATDSn)
 PNP_ID = "ELM0001"            # three-letter vendor tag + number; not registered with any PnP authority
 PROJECT_URL = "https://github.com/donfanning/el-modem"
@@ -181,6 +181,27 @@ _RUNTIME_CLOCK_INFO = {
     "implementation": time.get_clock_info("monotonic").implementation,
     "resolution_seconds": time.get_clock_info("monotonic").resolution,
 }
+
+
+# Transmit backlog (bits) at which the DTE is made to wait: CTS drops on backends that have the line, and the
+# same figure DriverSerial, ComSerial and PipeSerial use.
+DTE_BACKLOG_BITS = 40960
+
+
+def dte_read_fds(ser, *, online, flow_control, backlog_bits):
+    """The DTE descriptors to read on this pass of the main loop.
+
+    A backend with a CTS line (driver, pipe, COM, device) makes the terminal wait by dropping CTS. A PTY or a
+    TCP socket has no such line, so with flow control on (any &K but 0) El-Modem stops reading it while the
+    transmit backlog is over the CTS threshold: the DTE's writes then block in its own buffers, as they would
+    on CTS. Without that, a host pushing a file (sz into a 14400 bit/s call) had the whole file swallowed in
+    seconds and gave up waiting for the far end's acknowledgement while minutes of it were still queued.
+    ``backlog_bits`` is a callable, asked only when the gate can apply.
+    """
+    if (online and flow_control and not getattr(ser, "supports_modem_control", False)
+            and backlog_bits() >= DTE_BACKLOG_BITS):
+        return []
+    return list(ser.fds())
 
 
 def _configure_runtime_clock(*, platform=None, monotonic_info=None, perf_counter_info=None):
@@ -504,6 +525,11 @@ def _record_equalizer_timing(name, equalizer, by_core, step_profile_by_core,
 TX_GUARD_FRAMES = 10
 RX_DEAF_SAMPLES = 480
 
+# How far behind its schedule the RTP sender may fall and still catch up by sending frames back to back. Beyond it
+# (the process was stopped, a debugger, a long host stall) the far end has long since played out what it had, and a
+# burst of stale frames would only grow its jitter buffer, so the schedule restarts instead.
+TX_CATCH_UP_SECONDS = 0.2
+
 
 class EscapeSequenceDetector:
     """Detects the Hayes "+++" guard-time escape sequence without blocking.
@@ -621,7 +647,18 @@ V22_CONNECT_MAX_RESTARTS = 4
 # filled with silence. See OnlineAudioSession.handle_rtp_packet.
 CONCEAL_MAX_FRAMES = 5
 # Shown after the speed in CONNECT (ATX1-ATX4) when V.42 LAPM error control is
-# up, USR-style: "CONNECT 2400/LAPM". ATX0 stays a bare "CONNECT".
+# up; connect_result_text() builds the USR form from it (&A3: "CONNECT 2400/ARQ/LAPM"). ATX0 stays "CONNECT".
+def usr_modulation_token(name: str) -> str:
+    """The modulation token a USR modem printed in its CONNECT result, or '' where it had none."""
+    upper = (name or "").upper().replace(".", "").replace(" ", "")
+    for token in ("V92", "V90", "V34"):
+        if token in upper:
+            return token
+    if upper.startswith("V32"):
+        return "V32"                    # USR used V32 for V.32bis too
+    return ""
+
+
 CONNECT_LAPM_SUFFIX = "/LAPM"
 CONNECT_V42BIS_SUFFIX = "/V42BIS"
 CONNECT_MNP_SUFFIX = "/MNP"
@@ -650,7 +687,10 @@ class _V22Transmitter:
         self._modem.feed_bytes(data)
 
     def pending(self) -> int:
-        return self._modem.pending_bits()
+        # The V.90/V.92 digital engines expose pending_bits as a property, every other engine as a method; the DTE
+        # flow check calls this on all of them (calling the property's int crashed the digital answerer).
+        pending = self._modem.pending_bits
+        return int(pending() if callable(pending) else pending)
 
     def flow_state(self):
         state = getattr(self._modem, "v42_flow_state", None)
@@ -981,11 +1021,11 @@ class OnlineAudioSession:
             if tx_role == "originate":
                 from v32_stream import V32Modem  # noqa: PLC0415
 
-                self._v22 = V32Modem(fs=8000, my_rates=v32_rates, debug=self.debug, echo=False)
+                self._v22 = V32Modem(fs=8000, my_rates=v32_rates, debug=self.debug, echo=True)
             else:
                 from v32_answer import V32Answerer  # noqa: PLC0415
 
-                self._v22 = V32Answerer(fs=8000, my_rates=v32_rates, debug=self.debug, echo=False)
+                self._v22 = V32Answerer(fs=8000, my_rates=v32_rates, debug=self.debug, echo=True)
             self.transmitter = _V22Transmitter(self._v22)
             self.receiver = _V22Receiver(self._v22)
             negotiate = False
@@ -1461,6 +1501,14 @@ class OnlineAudioSession:
             return {"v22": "V.22", "v22bis": "V.22BIS", "bell212a": "BELL 212A"}.get(
                 profile, "V.22BIS" if eng.bit_rate >= 2400 else "V.22"
             )
+        if "V90" in name.upper() or "V92" in name.upper():
+            # A PCM call: V.92 when it was negotiated (the digital side's report; the analogue caller's selection of
+            # V.92 Phase 3), V.90 otherwise. CONNECT's USR token (/V92, /V90) follows from this.
+            report = getattr(eng, "v92_report", None)
+            if (isinstance(report, dict) and report.get("negotiated")) or getattr(eng, "_v92_selected", False) \
+                    or "V92" in name.upper():
+                return "V.92"
+            return "V.90"
         return name.upper()
 
     def link_stats(self) -> dict:
@@ -3451,8 +3499,13 @@ class OnlineAudioSession:
             delay = next_frame - media_time.CLOCK.now()
             if delay > 0:
                 self._stop.wait(media_time.CLOCK.raw_delay(delay))
-            else:
-                next_frame = media_time.CLOCK.now()
+            elif -delay > TX_CATCH_UP_SECONDS:
+                next_frame = media_time.CLOCK.now()       # a stall too long to make up: start the schedule afresh
+            # else behind by less: send the next frame now and keep the schedule, so a frame that ran past the next
+            # deadline (a long DSP step, the receive thread holding the interpreter) costs no time. Restarting the
+            # schedule on every such frame lost that time for good: a lab host 2026-12-02, V.32 training sent 20.218 ms
+            # per 20 ms frame on Windows, the far end padded the 1.1 % it was short, and our far echo moved 40 ms
+            # every few seconds, out of the canceller.
 
 
 class AtDce:
@@ -3510,6 +3563,11 @@ class AtDce:
         self.default_auto_rate = 0
         self.profile_path: str | None = None        # where &W keeps the stored profiles (JSON); None = in memory only
         self.profiles: dict[int, dict] = {}
+        # Non-volatile memory. Without a backend, --profile-file's JSON (the old layout); with one (el-modem.toml,
+        # config_nvram.TomlNvram) &W/&Z/&Y go through it and ATZ rereads it. &Y picks the profile power-up and a
+        # bare ATZ load.
+        self.nvram = None
+        self.power_up_profile = 0
         # Call diagnostics for ATI6/ATI11 and configuration for ATI10, filled in by the call layer.
         self.connect_modulation = ""
         self.link_stats: Callable[[], dict] | None = None
@@ -3549,11 +3607,23 @@ class AtDce:
         self.calling_tone_once = False
         self.online_return_pending = False
         self.incoming_ringing = False
+        # ATH1: off hook while idle (busy-out). New calls get a busy signal until ATH0.
+        self.busy_out = False
         self.ring_count = 0
+        # RI is asserted for one ring burst after each ring, as a modem's RI
+        # pin follows the ringing voltage rather than the whole incoming call.
+        self._ri_until = 0.0
         self._answering = False
         self._auto_answer_pending = False
         self.carrier_detect = 1
+        # USR &A: how much the CONNECT result says (with X1-X4). &A0 the rate only; &A1 adds /ARQ under error
+        # control; &A2 also the modulation (V32, V34, V90, V92); &A3, the USR default, also the protocol
+        # (LAPM, MNP) and compression (V42BIS): CONNECT 26400/ARQ/V34/LAPM.
+        self.arq_results = 3
         self.dtr_behavior = 2
+        # &S0: DSR on whenever the modem is ready (Hayes default); &S1: DSR
+        # on only while a call is being set up or is connected.
+        self.dsr_mode = 0
         self.flow_control = 3
         self.break_control = 5
         self.icf = (3, 3)  # V.250 recommended 8N1 default
@@ -3578,6 +3648,9 @@ class AtDce:
         # V.250 +CLIP defaults off; the last incoming identity remains
         # available through ATI15 whether or not unsolicited reports are on.
         self.clip_enabled = False
+        # USR #CID: caller ID to the terminal between the first and second RING. 0 off (the USR default),
+        # 1 formatted (DATE/TIME/NMBR/NAME), 2 unformatted (the caller ID message in hex), 3 formatted without NAME.
+        self.cid_mode = 0
         # Project extension: allow a legacy peer that ignores XID to establish
         # LAPM with defaults, or require the XID exchange to complete.
         self.v42_xid_fallback = os.environ.get("V42_XID_FALLBACK", "1") != "0"
@@ -3697,13 +3770,35 @@ class AtDce:
         return bytes(out)
 
     def connect_result_text(self) -> str:
-        """ATX0 reports a bare CONNECT (classic "blind dial" behavior);
-        X1-X4 append the negotiated line speed, matching Hayes/USR
-        convention. The speed is whatever modulation negotiation settled on
-        (300 for Bell 103, 1200 for Bell 212A)."""
+        """ATX0 reports a bare CONNECT (classic "blind dial" behavior); X1-X4 append the negotiated line speed
+        (300 for Bell 103, 1200 for Bell 212A), and USR &A decides what follows it:
+
+            &A0  CONNECT 26400
+            &A1  CONNECT 26400/ARQ                      /ARQ only under error control
+            &A2  CONNECT 26400/ARQ/V34                  plus the modulation, where USR had a token
+            &A3  CONNECT 26400/ARQ/V34/LAPM[/V42BIS]    plus protocol and compression (the USR default)
+
+        USR's modulation tokens were V32 (also V.32bis), V34, V90 and V92; V.22bis and the FSK modes had none, so
+        a 2400 bps call is CONNECT 2400/ARQ/LAPM. A link that is not one of these (the software audio loop) keeps
+        its own suffix."""
         if self.result_mode == 0:
             return "CONNECT"
-        return f"CONNECT {self.connect_speed}{self.connect_suffix}"
+        suffix = self.connect_suffix or ""
+        protocol = [part for part in suffix.split("/") if part]
+        if protocol and not set(protocol) <= {"LAPM", "MNP", "V42BIS"}:
+            return f"CONNECT {self.connect_speed}{suffix}"
+        level = self.arq_results
+        parts = [str(self.connect_speed)]
+        error_control = any(p in ("LAPM", "MNP") for p in protocol)
+        if level >= 1 and error_control:
+            parts.append("ARQ")
+        if level >= 2:
+            token = usr_modulation_token(self.connect_modulation)
+            if token:
+                parts.append(token)
+        if level >= 3:
+            parts.extend(protocol)
+        return "CONNECT " + "/".join(parts)
 
     def busy_detect_enabled(self) -> bool:
         """ATX3/X4 enable busy-cadence detection; X0-X2 are "blind dial"
@@ -3771,8 +3866,23 @@ class AtDce:
         self._pending_dte_character_format = None
         return value
 
+    RING_BURST_S = 2.0
+
+    def ring_indicator(self, now: float | None = None) -> bool:
+        """RI: on for one ring burst after each ring of an incoming call."""
+        now = time.monotonic() if now is None else now
+        return bool(self.incoming_ringing and now < self._ri_until)
+
+    def dsr_ready(self) -> bool:
+        """DSR per &S: always on (&S0), or only while a call is being set up
+        or is connected (&S1)."""
+        if self.dsr_mode == 0:
+            return True
+        return bool(self.online or self.outgoing_pending or self._answering)
+
     def notify_incoming_ring(self) -> None:
         with self._lock:
+            self._ri_until = time.monotonic() + self.RING_BURST_S
             self.incoming_ringing = True
             self.ring_count = min(255, self.ring_count + 1)
             self.registers[1] = self.ring_count
@@ -3781,6 +3891,8 @@ class AtDce:
                 indication = self._clip_indication()
                 if indication:
                     self._notifications.put(indication)
+            if self.ring_count == 1 and self.cid_mode:
+                self._notifications.put(self._usr_caller_id())
             auto_answer_rings = self.registers[0]
             if (
                 auto_answer_rings
@@ -3812,6 +3924,44 @@ class AtDce:
         # V.250's optional subaddress fields are empty; alpha and validity
         # fields distinguish a withheld identity from unavailable caller ID.
         return self._line(f'+CLIP: "{number}",{number_type},,,"{name}",{validity}')
+
+    def _usr_cid_fields(self) -> tuple[str, str, str, str]:
+        """Date, time, number and name as a USR modem reported them: PRIVATE for a withheld identity and
+        OUT OF AREA when no caller ID arrived, in place of both number and name."""
+        caller = self.caller_id or {}
+        lt = time.localtime(caller.get("wall") or time.time())
+        if caller.get("presentation") == "restricted":
+            number = name = "PRIVATE"
+        else:
+            number = self._clip_quote(caller.get("number"), 20) or "OUT OF AREA"
+            name = self._clip_quote(caller.get("name"), 15) or ("OUT OF AREA" if number == "OUT OF AREA" else "")
+        return time.strftime("%m%d", lt), time.strftime("%H%M", lt), number, name
+
+    def _usr_caller_id(self) -> bytes:
+        """The #CID report for this call: formatted tag/value lines (#CID=1, or without NAME at #CID=3), or the
+        caller ID message itself in hex (#CID=2), built as the Bell 202 MDMF message a line would carry."""
+        date, clock, number, name = self._usr_cid_fields()
+        if self.cid_mode == 2:
+            def parameter(kind: int, text: str) -> bytes:
+                data = text.encode("ascii", "ignore")[:255]
+                return bytes((kind, len(data))) + data
+            caller = self.caller_id or {}
+            body = parameter(0x01, date + clock)
+            if number in ("PRIVATE", "OUT OF AREA"):
+                reason = "P" if number == "PRIVATE" else "O"
+                body += parameter(0x04, reason) + parameter(0x08, reason)
+            else:
+                body += parameter(0x02, number)
+                if name and name != "OUT OF AREA":
+                    body += parameter(0x07, name)
+            message = bytes((0x80, len(body))) + body
+            message += bytes(((-sum(message)) & 0xFF,))
+            return self._line("MESG = " + message.hex().upper()) + b"\r\n"
+        lines = [f"DATE = {date}", f"TIME = {clock}", f"NMBR = {number}"]
+        if self.cid_mode != 3 and name:
+            lines.append(f"NAME = {name}")
+        # As on a Courier: the tag/value lines back to back, then the line end before the next RING.
+        return b"".join(self._line(line) for line in lines) + b"\r\n"
 
     def begin_incoming_call(self, caller: dict | None = None) -> None:
         with self._lock:
@@ -3968,9 +4118,9 @@ class AtDce:
             text = code if self.verbose else numeric.get(code, "4")
         return self._line(text) + bytes((self.registers[3], self.registers[4]))
 
-    PROFILE_FIELDS = ("echo", "quiet", "verbose", "result_mode", "dtr_behavior", "flow_control", "break_control", "ifc", "icf", "error_control",
+    PROFILE_FIELDS = ("echo", "quiet", "verbose", "result_mode", "arq_results", "dtr_behavior", "dsr_mode", "flow_control", "break_control", "ifc", "icf", "error_control",
                       "compression", "carrier_detect", "auto_rate_mode", "bell212_char_bits", "bell212_parity", "bell212_line_type", "guard_tone", "v42_xid_fallback",
-                      "v23_backward_channel", "v23_software_loop_role", "clip_enabled")
+                      "v23_backward_channel", "v23_software_loop_role", "clip_enabled", "cid_mode")
 
     def _profile_snapshot(self) -> dict:
         snap = {name: getattr(self, name) for name in self.PROFILE_FIELDS}
@@ -3990,34 +4140,56 @@ class AtDce:
                 if "profiles" in data:
                     self.profiles = {int(k): v for k, v in data["profiles"].items()}
                     self.stored_numbers = {int(k): v for k, v in data.get("numbers", {}).items()}
+                    self.power_up_profile = 1 if data.get("power_up") == 1 else 0
                 else:                                                  # first layout: profiles only
                     self.profiles = {int(k): v for k, v in data.items()}
             except (OSError, ValueError):
                 self.profiles = {}
-        self._load_profile(0)
+        self._load_profile(self.power_up_profile)
+
+    def attach_nvram(self, nvram) -> None:
+        """Use a non-volatile memory backend (load(), save(profiles, numbers, power_up, changed)) and power up."""
+        self.nvram = nvram
+        self.profiles, self.stored_numbers, self.power_up_profile = nvram.load()
+        self._load_profile(self.power_up_profile)
 
     def _store_profile(self, n: int) -> None:
         previous = self.profiles.get(n)
         self.profiles[n] = self._profile_snapshot()
         try:
-            self._save_nvram()
+            self._save_nvram(("profile", n))
         except ValueError:
             if previous is None: self.profiles.pop(n, None)
             else: self.profiles[n] = previous
             raise
 
-    def _save_nvram(self) -> None:
-        """The modem's non-volatile memory: stored profiles and stored phone numbers (a JSON file when --profile-file)."""
+    def _save_nvram(self, changed=("numbers",)) -> None:
+        """The modem's non-volatile memory: stored profiles and stored phone numbers (a JSON file when --profile-file,
+        el-modem.toml through self.nvram). ``changed`` says what this save is for: ("profile", n), ("numbers",) or
+        ("power_up",); a backend that merges with other writers uses it to touch only that part."""
+        if self.nvram is not None:
+            try:
+                self.nvram.save(self.profiles, self.stored_numbers, self.power_up_profile, changed)
+            except (OSError, ValueError, TimeoutError) as exc:
+                raise ValueError("profile could not be saved") from exc
+            return
         if self.profile_path:
             try:
                 from modem_storage import atomic_json
                 atomic_json(self.profile_path, {"profiles": {str(k): v for k, v in self.profiles.items()},
-                                               "numbers": {str(k): v for k, v in self.stored_numbers.items()}})
+                                               "numbers": {str(k): v for k, v in self.stored_numbers.items()},
+                                               "power_up": self.power_up_profile})
             except OSError as exc:
                 raise ValueError("profile could not be saved") from exc
 
     def _load_profile(self, n: int) -> None:
         self._factory_reset()
+        if self.nvram is not None:
+            # ATZ adopts what is saved now, including changes setup made since power-up (plan 12.8).
+            try:
+                self.profiles, self.stored_numbers, self.power_up_profile = self.nvram.load()
+            except (OSError, ValueError, TimeoutError):
+                pass                                                   # keep the copy already in memory
         snap = self.profiles.get(n)
         if snap:
             for name in self.PROFILE_FIELDS:
@@ -4137,13 +4309,13 @@ class AtDce:
 
     def _active_settings(self, get) -> str:
         return (f"E{int(get('echo'))} Q{int(get('quiet'))} V{int(get('verbose'))} X{get('result_mode')} "
-                f"&C{get('carrier_detect')} &D{get('dtr_behavior')} &K{get('flow_control')} &L{get('bell212_line_type')} "
+                f"&A{get('arq_results')} &C{get('carrier_detect')} &D{get('dtr_behavior')} &K{get('flow_control')} &L{get('bell212_line_type')} &S{get('dsr_mode')} "
                 f"\\K{get('break_control')} "
                 f"+IFC={get('ifc')[0]},{get('ifc')[1]} +ICF={get('icf')[0]},{get('icf')[1]} "
                 f"+BDF={get('bell212_char_bits')} +BPAR={get('bell212_parity')} "
                 f"+XID={int(get('v42_xid_fallback'))} +V23BC={int(get('v23_backward_channel'))} "
                 f"+V23DIR={get('v23_software_loop_role')} "
-                f"+CLIP={int(get('clip_enabled'))} "
+                f"+CLIP={int(get('clip_enabled'))} #CID={get('cid_mode')} "
                 f"\\N{get('error_control')} %C{get('compression')}")
 
     def _regs_text(self, regs: dict) -> str:
@@ -4157,7 +4329,7 @@ class AtDce:
         return ["  " + "  ".join(cells[i:i + 7]) for i in range(0, len(cells), 7)]
 
     def _setting_lines(self, get) -> list[str]:
-        return [f"  &C{get('carrier_detect')}  &D{get('dtr_behavior')}  &G{get('guard_tone')}  &K{get('flow_control')}  &L{get('bell212_line_type')}  \\K{get('break_control')}",
+        return [f"  &A{get('arq_results')}  &C{get('carrier_detect')}  &D{get('dtr_behavior')}  &G{get('guard_tone')}  &K{get('flow_control')}  &L{get('bell212_line_type')}  &S{get('dsr_mode')}  \\K{get('break_control')}",
                 f"  E{int(get('echo'))}  Q{int(get('quiet'))}  V{int(get('verbose'))}  X{get('result_mode')}",
                 f"  +IFC={get('ifc')[0]},{get('ifc')[1]}",
                 f"  +ICF={get('icf')[0]},{get('icf')[1]}  (command/result character format)",
@@ -4167,6 +4339,7 @@ class AtDce:
                 f"  +V23BC={int(get('v23_backward_channel'))}  (V.23 75-baud backward channel)",
                 f"  +V23DIR={get('v23_software_loop_role')}  (software-loop role: 0 caller, 1 answerer)",
                 f"  +CLIP={int(get('clip_enabled'))}  (unsolicited incoming SIP caller identity)",
+                f"  #CID={get('cid_mode')}  (USR caller ID: 0 off, 1 formatted, 2 hex, 3 without name)",
                 f"  %C{get('compression')}  \\N{get('error_control')}"]
 
     def _number_slots(self) -> list[str]:
@@ -4593,7 +4766,7 @@ class AtDce:
                 else:
                     return self._result("ERROR")
             elif current == "&":
-                if index >= len(command) or command[index] not in "FCDKVWYSTGPRLMQZT":
+                if index >= len(command) or command[index] not in "AFCDKVWYSTGPRLMQZT":
                     return self._result("ERROR")
                 setting = command[index]
                 index += 1
@@ -4608,7 +4781,7 @@ class AtDce:
                         self.stored_numbers[int(match.group(1))] = number
                     else:
                         self.stored_numbers.pop(int(match.group(1)), None)
-                    try: self._save_nvram()
+                    try: self._save_nvram(("numbers",))
                     except ValueError: return self._result("ERROR")
                     index = len(command)
                 elif setting == "T":
@@ -4658,8 +4831,24 @@ class AtDce:
                         if n not in (0, 1, 2):
                             return self._result("ERROR")
                         self.guard_tone = n
-                    # &Y (power-up profile), &S/&P/&R/&M/&Q: accepted,
-                    # but have no additional behavior on a software line.
+                    elif setting == "S":
+                        # &S0 DSR always on, &S1 DSR only during a call. Driven
+                        # on backends with a DSR line (virtual COM driver,
+                        # serialsim); stored either way.
+                        if n not in (0, 1):
+                            return self._result("ERROR")
+                        self.dsr_mode = n
+                    elif setting == "Y":
+                        # &Yn: the profile loaded at power-up and by a bare ATZ, kept in non-volatile memory.
+                        if n not in (0, 1):
+                            return self._result("ERROR")
+                        previous_power_up = self.power_up_profile
+                        self.power_up_profile = n
+                        try: self._save_nvram(("power_up",))
+                        except ValueError:
+                            self.power_up_profile = previous_power_up
+                            return self._result("ERROR")
+                    # &P/&R/&M/&Q: accepted, but have no additional behavior on a software line.
                 elif setting == "L":
                     match = re.match(r"\d*", command[index:])
                     index += len(match.group())
@@ -4669,6 +4858,13 @@ class AtDce:
                         # models only the two-wire full-duplex interface.
                         return self._result("ERROR")
                     self.bell212_line_type = n
+                elif setting == "A":
+                    value_match = re.match(r"\d?", command[index:])
+                    value = int(value_match.group() or 0)
+                    index += len(value_match.group())
+                    if value > 3:
+                        return self._result("ERROR")
+                    self.arq_results = value
                 elif setting == "F":
                     self._factory_reset()
                     self._net_changed()
@@ -4756,12 +4952,15 @@ class AtDce:
                     result = "NO CARRIER"
                 break
             elif current == "H":
+                off_hook = index < len(command) and command[index] == "1"
                 if index < len(command) and command[index] in "01":
                     index += 1
                 if self._hangup is not None:
                     self._hangup()
                 self.online = False
                 self.call_ended("ATH")
+                # ATH1 takes the idle line off hook: callers get busy until ATH0 (or ATZ) puts it back.
+                self.busy_out = off_hook
             elif current == "O":
                 suffix = command[index:]
                 if suffix not in ('', '0', '1', '3', '4', '5') or self.online_return_pending:
@@ -4783,7 +4982,7 @@ class AtDce:
                 # ATZ resets the profile and the rest of the line still runs (ATZE0X4+MS=... must keep its +MS).
                 match = re.match(r"\d?", command[index:])
                 index += len(match.group())
-                self._load_profile(int(match.group() or 0))
+                self._load_profile(int(match.group()) if match.group() else self.power_up_profile)
             elif current == "I":
                 match = re.match(r"\d*", command[index:])
                 index += len(match.group())
@@ -4821,11 +5020,12 @@ class AtDce:
                         ms = self.ms
                         output.extend(self._line(f"+MS: {ms['mod']},{ms['auto']},{ms['min']},{ms['max']}"))
                     elif arg == "=?":
-                        output.extend(self._line("+MS: (B103,B212,V21,V22,V22B,V23,V32,V32B,V34),(0,1),(300-33600),(300-33600)"))
+                        output.extend(self._line("+MS: (B103,B212,V21,V22,V22B,V23,V32,V32B,V34,V90,V92),(0,1),"
+                                                 "(300-56000),(300-56000)"))
                     else:
                         fields = arg[1:].split(",")
                         mod = fields[0].strip()
-                        if mod not in ("B103", "B212", "V21", "V22", "V22B", "V23", "V32", "V32B", "V34"):
+                        if mod not in MS_MODULATIONS:
                             return self._result("ERROR")
                         try:
                             auto = int(fields[1]) if len(fields) > 1 and fields[1] else self.ms["auto"]
@@ -4833,9 +5033,12 @@ class AtDce:
                             hi = int(fields[3]) if len(fields) > 3 and fields[3] else self.ms["max"]
                         except ValueError:
                             return self._result("ERROR")
-                        if len(fields) > 4 or auto not in (0, 1) or not 300 <= lo <= hi <= 33600:
+                        top = 56000 if mod in PCM_MODULATIONS else 33600     # V.90/V.92 downstream reaches 56000
+                        if len(fields) > 4 or auto not in (0, 1) or not 300 <= lo <= hi <= top:
                             return self._result("ERROR")
                         self.ms = {"mod": mod, "auto": auto, "min": lo, "max": hi}
+                        if mod in PCM_MODULATIONS:
+                            warm_pcm_caller_in_background()
                 # V.250 +ICF controls asynchronous command/result framing.
                 elif name == "ICF":
                     if arg == "?":
@@ -5016,6 +5219,21 @@ class AtDce:
                 if option=='C':self.compression = int(command[index])
                 else:self.auto_rate_mode = int(command[index])
                 index += 1
+            elif current == "#":
+                # USR #CID: caller ID presentation (0 off, 1 formatted, 2 unformatted, 3 formatted without NAME)
+                m = re.match(r"CID(\?|=\?|=\d+)?", command[index:])
+                if not m:
+                    return self._result("ERROR")
+                index += len(m.group())
+                arg = m.group(1) or "=0"
+                if arg == "?":
+                    output.extend(self._line(str(self.cid_mode)))
+                elif arg == "=?":
+                    output.extend(self._line("(0-3)"))
+                elif int(arg[1:]) <= 3:
+                    self.cid_mode = int(arg[1:])
+                else:
+                    return self._result("ERROR")
             elif current in "TPRWM,;":
                 continue
             else:
@@ -5043,9 +5261,77 @@ def sip_failure_result(reason: str) -> str:
     return "NO CARRIER"
 
 
+MS_MODULATIONS = ("B103", "B212", "V21", "V22", "V22B", "V23", "V32", "V32B", "V34", "V90", "V92")
+PCM_MODULATIONS = ("V90", "V92")
+
+
+def builtin_pcm_caller_profile(mod: str) -> dict:
+    """The analogue-caller profile AT+MS=V92 (or V90) uses for outgoing calls: the profile shipped in profiles/
+    (the one live V.92 calls use), with PCM upstream and the other V.92 additions off for V.90."""
+    from pathlib import Path
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "profiles"
+    try:
+        with open(base / "v92-pcm-upstream-analogue-caller.json", encoding="utf-8") as stream:
+            profile = json.load(stream)
+    except (OSError, ValueError) as exc:
+        # A ValueError ends the call with NO CARRIER and this reason; an OSError escaping call setup would leave
+        # the modem silent (no result code at all).
+        raise ValueError(f"{mod}: the built-in analogue-caller profile cannot be read ({exc})") from None
+    if mod == "V90":
+        profile = {k: v for k, v in profile.items() if not k.startswith("v92_")}
+        profile["v92_pcm_upstream"] = False
+    return profile
+
+
+_PCM_WARM = {"started": False}
+
+
+def warm_pcm_caller(profile_selected: bool = True) -> None:
+    """What main() does before media for an analogue-caller profile, so the first V.90/V.92 call does not import
+    or build tables on the RTP thread (see the warm-ups in main)."""
+    if not profile_selected:
+        return
+    from v90_upstream_data import warmup_v90_receiver_power
+    warmup_v90_receiver_power()
+    import v42_lapm  # noqa: F401
+    import v90_analogue_caller_engine  # noqa: F401
+    from v34_datarx import prewarm_v34_receive_tables
+    prewarm_v34_receive_tables()
+
+
+def warm_pcm_caller_in_background() -> None:
+    """AT+MS=V90/V92 after start: warm up once, off the command path."""
+    if _PCM_WARM["started"]:
+        return
+    _PCM_WARM["started"] = True
+
+    def work():
+        try:
+            warm_pcm_caller()
+        except Exception as exc:                       # noqa: BLE001 -- a call still works, only slower at first
+            print(f"[modem] V.90/V.92 warm-up failed: {exc}", file=sys.stderr, flush=True)
+    threading.Thread(target=work, name="pcm-warmup", daemon=True).start()
+
+
+def attach_ms_pcm_caller(session_args: dict, tx_role: str, explicit_profile) -> dict:
+    """AT+MS=V90/V92: an outgoing call offers V.90/V.92 with the built-in caller profile (an explicit
+    --v90-analogue-caller-profile wins); an incoming call answers as V.34. The marker never reaches the session."""
+    configured = dict(session_args)
+    mod = configured.pop("ms_pcm", None)
+    if mod is None or explicit_profile is not None or tx_role != "originate":
+        return configured
+    return attach_v90_analogue_caller_profile(configured, builtin_pcm_caller_profile(mod), tx_role)
+
+
 def line_from_ms(ms: dict) -> dict:
     """Turn an AT+MS selection (modulation, automode, min, max rate) into OnlineAudioSession arguments."""
     mod, hi = ms["mod"], ms["max"]
+    if mod in PCM_MODULATIONS:
+        # V.90/V.92: V.8 automode up to V.34 (what an analogue caller falls back to), and the marker that makes an
+        # outgoing call offer PCM with the built-in caller profile (attach_ms_pcm_caller).
+        line = line_from_ms(dict(ms, mod="V34", auto=1, max=min(int(hi), 33600)))
+        line["ms_pcm"] = mod
+        return line
     if ms.get("auto") and mod in ("V21", "V22", "V22B", "V32", "V32B", "V34"):
         # Automode: V.8 picks the best modulation both ends offer, no higher than the one selected here.
         from v8 import V8_MOD_V21, V8_MOD_V22, V8_MOD_V32, V8_MOD_V34  # noqa: PLC0415
@@ -5315,6 +5601,7 @@ def run_pty(
     sip_register: str | None = None,
     sip_contact_host: str | None = None,
     profile_file: str | None = None,
+    nvram=None,
     serial_backend=None,
     control=None,
     iax_host: str | None = None,
@@ -5405,8 +5692,10 @@ def run_pty(
             main_loop_calls.put((function, args))
         return post
 
-    if sip_host or iax_host or profile_file:
+    if sip_host or iax_host or profile_file or nvram is not None:
         media_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        from udp_reset import no_udp_reset
+        no_udp_reset(media_socket)      # a far end's closed RTP port must not end the worker (Windows WSAECONNRESET)
         media_socket.bind((media_host, media_port))
         media_socket.setblocking(False)
         kernel_timestamps=False
@@ -5426,7 +5715,12 @@ def run_pty(
             113: iax_password or "", 114: caller_number or "", 115: "1" if iax_user else "0",
             120: "1" if os.environ.get("EL_MODEM_NETWORK_TRUNK", "sip").lower() == "iax" else "0",
         }
-        dce.load_profiles(profile_file)
+        if nvram is not None:
+            dce.attach_nvram(nvram)                     # el-modem.toml (config_nvram.TomlNvram)
+        else:
+            dce.load_profiles(profile_file)
+        if dce.ms.get("mod") in PCM_MODULATIONS:
+            warm_pcm_caller_in_background()             # the saved +MS is V.90/V.92: ready before the first call
         sip_g711_codec = os.environ.get("EL_MODEM_SIP_G711_CODEC", "pcmu").lower()
         if sip_g711_codec not in ("pcmu", "pcma"):
             raise ValueError("EL_MODEM_SIP_G711_CODEC must be 'pcmu' or 'pcma'")
@@ -5473,6 +5767,7 @@ def run_pty(
                 ),
                 on_incoming=lambda: dce.begin_incoming_call(sip_server.last_caller),
                 on_ring=dce.notify_incoming_ring,
+                busy=lambda: dce.busy_out,
                 on_hangup=lambda: dce.notify_call_progress("NO CARRIER"),
             )
 
@@ -5537,6 +5832,7 @@ def run_pty(
                     session_args, v90_digital_answerer_profile, tx_role)
                 session_args = attach_v90_analogue_caller_profile(
                     session_args, v90_analogue_caller_profile, tx_role)
+                session_args = attach_ms_pcm_caller(session_args, tx_role, v90_analogue_caller_profile)
                 if session_args.get("line_mode") == "v23":
                     session_args["v23_backward_channel"] = dce.v23_backward_channel
                 if session_args.get("line_mode") in ("v22bis", "auto"):
@@ -5580,6 +5876,7 @@ def run_pty(
             # With negotiation on, CONNECT is announced from the main loop
             # once the modulation (and so the line speed) is settled.
             connect_pending = announce_later
+            pre_connect_rx.clear()
             dce.connect_speed = 300
             dce.connect_suffix = ""
             arq_session = ArqSession() if dce.error_control == 1 else None
@@ -5601,7 +5898,8 @@ def run_pty(
             orderly_release.clear()
             iax_media_active = False
             dce.count_dte_rx_dropped(len(escaped) + len(ifc_output_hold)
-                                     + len(remote_break_post_data))
+                                     + len(remote_break_post_data) + len(pre_connect_rx))
+            pre_connect_rx.clear()
             escaped.clear()
             ifc_output_hold.clear()
             local_break_requests.reset()
@@ -5961,11 +6259,30 @@ def run_pty(
     escaped = EscapeHold()
     ifc_output_hold = bytearray()
     ifc_output_hold_limit = 1 << 20
+    # LAPM payload decoded while CONNECT is still held, delivered right after it (see deliver_received).
+    pre_connect_rx = bytearray()
     local_break_requests = V42BreakRequestQueue()
     remote_break_waiting = []
     remote_break_deadline = 0.0
     remote_break_post_data = bytearray()
     break_transport_warning = False
+
+    def local_loop_backlog_bits():
+        """&T3 sends the terminal's bytes straight back to it, so what has not reached the terminal yet
+        is the loop's transmit backlog: counted toward CTS, it pauses a terminal that sends faster than
+        it reads, as the line backlog does in a call."""
+        pending = getattr(ser, "output_pending", None)
+        try:
+            queued = int(pending()) if callable(pending) else 0
+        except (OSError, TypeError, ValueError):
+            queued = 0
+        return (len(ifc_output_hold) + queued) * 10
+
+    def transmit_backlog_bits():
+        """What the DTE has handed over that the line has not carried yet, in bits."""
+        return ((online_session.transmitter.pending() if online_session else 0) +
+                (arq_session.pending_bytes() * 10 if arq_session else 0) +
+                (local_loop_backlog_bits() if local_digital_loop else 0))
 
     def flush_ifc_output_hold():
         if not ifc_output_hold:
@@ -6013,7 +6330,19 @@ def run_pty(
 
     def deliver_received(decoded):
         # Timer and packet drains use the same DTE/ARQ delivery and prompt ACK.
-        if not decoded or connect_pending:
+        if not decoded:
+            return
+        if connect_pending:
+            # Before CONNECT only LAPM payload is kept: it is CRC-checked and already acknowledged to the peer, so
+            # dropping it loses it for good, while raw-mode bytes here can be training noise. A V.32 caller holds
+            # CONNECT through its whole step-down; the answerer's login banner, decoded on the pass that the final
+            # training completed, was acknowledged and then dropped, and the call sat silent until the terminal gave
+            # up (live circuit, linesim 9a/11a, 2026-12-02: 3 of 32 calls, banner sent during the last retrain).
+            if (getattr(getattr(online_session, "_v22", None), "v42_mode", None) == "lapm"
+                    and len(pre_connect_rx) + len(decoded) <= ifc_output_hold_limit):
+                pre_connect_rx.extend(decoded)
+            else:
+                dce.count_dte_rx_dropped(len(decoded))
             return
         if remote_break_deadline > time.monotonic():
             if len(remote_break_post_data) + len(decoded) > ifc_output_hold_limit:
@@ -6219,13 +6548,14 @@ def run_pty(
 
                 control.poll(dce, ser, registration, online_session, iax_registered,
                              iax_configured=iax_transport is not None)
-                ser.update_lines(dce.online or not dce.carrier_detect, dce.incoming_ringing, True,
+                ser.update_lines(dce.online or not dce.carrier_detect, dce.ring_indicator(), True,
 
                                  dce.flow_control in (1,3),
-                                 ((online_session.transmitter.pending() if online_session else 0) +
-                                  (arq_session.pending_bytes()*10 if arq_session else 0)),
-                                 rts_flow=dce.ifc[0] == 2, cts_flow=dce.ifc[1] == 2)
-            readers = list(ser.fds())
+                                 transmit_backlog_bits(),
+                                 rts_flow=dce.ifc[0] == 2, cts_flow=dce.ifc[1] == 2,
+                                 dsr=dce.dsr_ready())
+            readers = dte_read_fds(ser, online=dce.online, flow_control=dce.flow_control,
+                                   backlog_bits=transmit_backlog_bits)
             if control is not None:
                 readers.append(control.channel.sock)
 
@@ -6263,7 +6593,10 @@ def run_pty(
             if iax_transport is not None:
                 for event in iax_transport.poll():
                     kind = event.get("type")
-                    if kind == "incoming":
+                    if kind == "incoming" and dce.busy_out:
+                        # Busied out (ATH1): IAX2 has no busy response here, so the call is ended unanswered.
+                        iax_transport.hangup()
+                    elif kind == "incoming":
                         dce.begin_incoming_call({"number": event.get("from", ""), "technology": "IAX2"})
                         dce.notify_incoming_ring()
                     elif kind == "registered":
@@ -6393,6 +6726,10 @@ def run_pty(
             notifications = dce.take_notifications()
             if notifications:
                 term_write(notifications)
+            if pre_connect_rx and not connect_pending and online_session is not None:
+                held = bytes(pre_connect_rx)                  # after the CONNECT result code, in order
+                pre_connect_rx.clear()
+                deliver_received(held)
             escape_detector.guard_time = max(0.02, dce.registers[12] / 50.0)      # S12 in 1/50 s
             escape_detector.plus_char = dce.registers[2]                          # S2
             if data:
@@ -6433,7 +6770,15 @@ def run_pty(
                         if software_loop is not None:
                             software_loop.feed_bytes(passthrough)
                         elif local_digital_loop:
-                            term_write(passthrough)
+                            # Through the DTE output hold, not straight to the backend: its write
+                            # queue is bounded (the pipe raises BufferError when full), and a
+                            # terminal may send faster than it reads. Overflowing the hold drops
+                            # and counts, as an overrun modem buffer would.
+                            if len(ifc_output_hold) + len(passthrough) > ifc_output_hold_limit:
+                                dce.count_dte_rx_dropped(len(passthrough))
+                            else:
+                                ifc_output_hold.extend(passthrough)
+                            flush_ifc_output_hold()
                             dce.digital_test_loop_bytes += len(passthrough)
                             dce.count_chars(sent=len(passthrough), received=len(passthrough))
                         elif arq_session is not None:
@@ -6527,6 +6872,8 @@ def run_pty(
                     else:packet,rtp_from=media_socket.recvfrom(2048)
                 except BlockingIOError:
                     continue
+                except ConnectionResetError:
+                    continue            # Windows: ICMP for an earlier send (no_udp_reset should have stopped it)
                 if len(packet) >= 12 and packet[0] >> 6 == 2:
                     payload_type = packet[1] & 0x7F
                     payload = packet[12:]
@@ -6604,7 +6951,7 @@ def _prewarm_v34_receiver_tables_for_v90_profiles(args) -> None:
         prewarm_v34_receive_tables()
 
 
-def main(serial_backend=None, control=None) -> None:
+def main(serial_backend=None, control=None, nvram=None) -> None:
     _configure_runtime_clock()
     parser = argparse.ArgumentParser(prog="el-modem", description=f"{PRODUCT} V{VERSION} - open-source software modem ({PROJECT_URL})")
 
@@ -6837,7 +7184,7 @@ def main(serial_backend=None, control=None) -> None:
             caller_number=args.caller_number,
             serial_tcp=args.serial_tcp or ("127.0.0.1:9100" if os.name == "nt" else None),
             serial_tcp_baud_control=args.serial_tcp_baud_control,
-            serial_backend=serial_backend, control=control,
+            serial_backend=serial_backend, control=control, nvram=nvram,
             iax_host=args.iax_host,
             iax_port=args.iax_port,
             iax_user=args.iax_user,
@@ -6848,7 +7195,10 @@ def main(serial_backend=None, control=None) -> None:
     except FileExistsError as exc:
         parser.error(f"refusing to replace existing path: {exc.filename}")
     except OSError as exc:
-        print(f"could not create modem PTY: {exc}", file=sys.stderr)
+        # Anything the run loop raises lands here, not only a port that could not be created: say what it was.
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        print(f"modem stopped: {type(exc).__name__}: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
 
 

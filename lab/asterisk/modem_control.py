@@ -38,6 +38,11 @@ class WorkerControl:
         self.channel=Channel(fd if isinstance(fd,socket.socket) else socket.socket(fileno=fd))
         self.next_status=0.; self.terminal=None; self.terminal_backend=None; self.pending=bytearray()
         self.rd_until=0.; self.sd_until=0.; self.counts=(0,0)
+        self.resent_seen=None; self.arq_flash_until=0.     # ARQ flashes for a moment on each LAPM retransmission
+        # Each finished call gets an identity that is unique across worker restarts and does not depend on its
+        # timestamp alone: this worker's start plus a sequence number.
+        self.call_nonce=f'{os.getpid()}-{time.time_ns()}'; self.call_seq=0; self.call_last=None; self.call_id=None
+        self.event_marks={}                 # id(engine) -> how many of its events were already sent
     def poll(self, dce, ser, registration, session, iax_registered=False,
              iax_configured=False):
         from modem_settings import snapshot, set_value
@@ -50,8 +55,32 @@ class WorkerControl:
                 elif action=='set': value=set_value(dce,message['name'],message['value'])
                 elif action=='save':
                     dce._store_profile(0); value='saved'
+                elif action=='config':
+                    # el-modem.toml changed (supervisor notice): adopt it by apply class
+                    nvram=getattr(dce,'nvram',None)
+                    value=nvram.reload_live(dce) if nvram is not None else 'no configuration file'
                 elif action=='hangup':
                     dce._execute('ATH0'); dce.notify_call_progress('NO CARRIER'); value='hung up'
+                elif action=='answer':
+                    if not dce._answer_incoming(): raise ValueError('no call is ringing')
+                    value='answering'
+                elif action=='dial':
+                    # A test or quick call from the dashboard: only while no terminal program holds the port and the
+                    # line is idle, so it never fights a terminal for the modem.
+                    number=str(message.get('number','')).strip()
+                    if not number or any(c not in '0123456789*#+,PTW@!' for c in number.upper()):
+                        raise ValueError('enter a number to dial')
+                    holder=getattr(ser,'terminal_present',ser.client_present)()
+                    if holder or self.terminal is not None:
+                        raise ValueError('a terminal program holds the port; dial from there')
+                    if dce.online or dce.outgoing_pending or dce.incoming_ringing or dce.busy_out:
+                        raise ValueError('the line is not idle')
+                    dce._execute('ATDT'+number); value='dialing'
+                elif action=='busy':
+                    # Busy-out (ATH1): off hook while idle, so callers get busy. Toggles; never drops a call.
+                    if dce.online or dce.outgoing_pending or dce.incoming_ringing:
+                        raise ValueError('a call is in progress')
+                    dce._execute('ATH0' if dce.busy_out else 'ATH1'); value='busy' if dce.busy_out else 'released'
                 elif action=='terminal.open':
                     if self.terminal is not None: raise ValueError('terminal already open')
                     self.terminal=ser.open_terminal(); self.terminal_backend=ser; value='acquired'
@@ -125,6 +154,13 @@ class WorkerControl:
             try: rate=int(getattr(eng,'bit_rate',0) or 0)
             except Exception: rate=0
             compress=v42=='lapm' and bool(getattr(error_engine,'v42_compression',False))
+            link=getattr(error_engine,'_v42',None)
+            resent=(getattr(link,'stats',None) or {}).get('i_resent') if link is not None else None
+            if isinstance(resent,int):
+                if self.resent_seen is not None and resent>self.resent_seen:self.arq_flash_until=now+.25
+                self.resent_seen=resent
+            else:
+                self.resent_seen=None
             terminal_present=getattr(ser, 'terminal_present', ser.client_present)()
             if self.terminal is not None:
                 owner='dashboard'
@@ -133,28 +169,153 @@ class WorkerControl:
             else:
                 owner='external' if terminal_present else 'none'
             signals.update(AA=bool(dce.registers[0]),CD=carrier if dce.carrier_detect else True,
-                           OH=bool(carrier or dce.outgoing_pending or dce._answering),
+                           OH=bool(carrier or dce.outgoing_pending or dce._answering or getattr(dce,'busy_out',False)),
                            RD=now<self.rd_until,SD=now<self.sd_until,MR=registered,
-                           HS=rate>=9600,DC=compress,EC=v42=='lapm',ARQ=v42=='lapm',
+                           HS=rate>=9600,DC=compress,EC=v42=='lapm',ARQ=v42=='lapm',ARQ_FLASH=now<self.arq_flash_until,
                            RI=bool(dce.incoming_ringing))
-            value=dict(state='connected' if carrier else 'dialing' if dce.outgoing_pending else 'ringing' if dce.incoming_ringing else 'idle',
+            value=dict(state='connected' if carrier else 'dialing' if dce.outgoing_pending else 'ringing' if dce.incoming_ringing
+                       else 'busy' if getattr(dce,'busy_out',False) else 'idle',
                        lights=signals,serial=ser.name,port=getattr(ser,'presented_port',lambda:None)() or ser.name,owner=owner,
                        registration=('registered' if registered else
                                      'pending' if registration or iax_configured else 'disabled'),
                        error_control=dce.error_control,compression=dce.compression,profile=dict(dce.ms),
-                       call={key:call[key] for key in ('speed','suffix','modulation','chars_sent','chars_received') if key in call},
+                       call=self.call_view(dce,call,now),
+                       caller=self.caller_view(dce),
+                       last_call=self.identified(self.last_call_view(getattr(dce,'last_call',None)),
+                                                 getattr(dce,'last_call',None)),
+                       auto_answer=int(dce.registers[0]),
+                       engine_events=self.new_engine_events(session),
+                       line=self.line_view(session,eng) if carrier else None,
                        recording=os.environ.get('MODEM_CAPTURE',''),
+                       config=self.config_view(dce,now),
                        health=self.health(session))
             self.channel.send(dict(event='status',value=value))
         self.channel.flush()
     @staticmethod
+    def config_view(dce, now):
+        """Which revision of el-modem.toml this modem runs, and what is waiting (restart, idle, behind AT changes)."""
+        nvram=getattr(dce,'nvram',None)
+        if nvram is None:return None
+        try:
+            nvram.apply_idle(dce)                     # network changes held for idle go in as soon as it is
+            return nvram.status(dce,now)
+        except Exception as exc:                      # noqa: BLE001 -- status must keep flowing
+            return dict(error=str(exc))
+    @staticmethod
+    def call_view(dce, call, now):
+        """The current call for the front panel: what was negotiated, who, which way and for how long.
+        Before CONNECT there is no call record yet, but an outgoing dial already has its number."""
+        view={key:call[key] for key in ('speed','suffix','modulation','chars_sent','chars_received') if key in call}
+        if call:
+            view.update(direction=call.get('direction',''),number=call.get('number',''),
+                        elapsed=round(max(0.,now-call.get('start',now)),1))
+            # The result code exactly as the terminal received it (ATX0 sends a bare CONNECT).
+            text=getattr(dce,'connect_result_text',None)
+            if callable(text):
+                try:view['result_text']=str(text())
+                except Exception:pass      # noqa: BLE001 - the dashboard falls back to speed and suffix
+        elif dce.outgoing_pending:
+            view.update(direction='originate',number=getattr(dce,'_number',''))
+        return view
+
+    def identified(self, view, last):
+        """Attach the call's identity; a new last_call object is a new call even with the same timestamp."""
+        if view is None:return None
+        if last is not self.call_last:
+            self.call_last=last;self.call_seq+=1;self.call_id=f'{self.call_nonce}-{self.call_seq}'
+        view['id']=self.call_id
+        return view
+
+    @staticmethod
+    def line_view(session, eng):
+        """Live line figures that are cheap to read every tenth of a second: the rates in each direction, the
+        retrains so far, and the round trip and jitter the call has measured. A figure nobody measured is None."""
+        def number(value, scale=1.0, digits=1):
+            return round(value*scale,digits) if isinstance(value,(int,float)) and not isinstance(value,bool) else None
+        view=dict(tx_rate=None,rx_rate=None,retrains=None,rtt_ms=None,jitter_ms=None)
+        try:
+            view['tx_rate']=number(getattr(eng,'bit_rate',None),digits=0)
+            view['rx_rate']=number(getattr(eng,'rx_bit_rate',None) or getattr(eng,'bit_rate',None),digits=0)
+            stats=getattr(eng,'retrain_stats',None)
+            if isinstance(stats,dict) and isinstance(stats.get('events'),list):view['retrains']=len(stats['events'])
+            elif isinstance(getattr(eng,'retrain_count',None),int):view['retrains']=eng.retrain_count
+            measured=getattr(session,'call_measurements',None)
+            if measured is not None:
+                view['rtt_ms']=number(measured.rtt(),1000.0,0)
+                view['jitter_ms']=number(measured.path_jitter(),1000.0,1)
+        except Exception:                       # noqa: BLE001 - a figure that cannot be read stays None
+            pass
+        return view
+
+    EVENT_BATCH=40
+    def new_engine_events(self, session):
+        """Engine events (V.8, training, rate, retrain lines, each with the engine's own seconds) added since the
+        last status, from the call's engine and from a V.8 chain in front of it. Bounded per status so a burst
+        cannot flood the channel; a new engine starts its own count."""
+        if session is None:
+            self.event_marks.clear();return []
+        sources=[]
+        chain=getattr(session,'_v22',None)
+        for obj in (chain,getattr(chain,'engine',None)):
+            if obj is not None and obj not in sources and isinstance(getattr(obj,'events',None),list):
+                sources.append(obj)
+        live={id(obj) for obj in sources}
+        for key in [k for k in self.event_marks if k not in live]:
+            del self.event_marks[key]
+        out=[]
+        for obj in sources:
+            events=obj.events
+            start=self.event_marks.get(id(obj),0)
+            if start>len(events):start=0                     # the list was replaced
+            take=events[start:start+self.EVENT_BATCH-len(out)]
+            self.event_marks[id(obj)]=start+len(take)
+            for entry in take:
+                try:t,text=entry[0],entry[1]
+                except (TypeError,IndexError):continue
+                out.append([round(float(t),3) if isinstance(t,(int,float)) else None,str(text)[:160]])
+            if len(out)>=self.EVENT_BATCH:break
+        return out
+
+    @staticmethod
+    def caller_view(dce):
+        """Caller ID of the line that is ringing now, or None."""
+        if not dce.incoming_ringing:return None
+        caller=dce.caller_id or {}
+        return dict(number=str(caller.get('number','')),name=str(caller.get('name','')),
+                    restricted=caller.get('presentation')=='restricted',rings=int(getattr(dce,'ring_count',0)))
+
+    @staticmethod
+    def last_call_view(last):
+        """A small, JSON-safe summary of the call that ended last; ``wall`` identifies it. The full statistics stay
+        in the call report: the status message goes out ten times a second."""
+        if not last:return None
+        stats=last.get('stats') or {}
+        measured=stats.get('call_measurements') or {}
+        path=measured.get('path') or {}
+        end=stats.get('call_end') or {}
+        def number(value):
+            return value if isinstance(value,(int,float)) and not isinstance(value,bool) else None
+        return dict(wall=number(last.get('wall')),direction=str(last.get('direction','')),
+                    number=str(last.get('number','')),connected=bool(last.get('connected')),
+                    result=str(last.get('result','')),duration=number(last.get('duration')),
+                    speed=last.get('speed'),suffix=str(last.get('suffix') or ''),
+                    modulation=str(last.get('modulation') or ''),
+                    chars_sent=number(last.get('chars_sent')) or 0,chars_received=number(last.get('chars_received')) or 0,
+                    end_reason=str(end.get('reason') or ''),end_cause=str(end.get('cause') or ''),
+                    tx_rate=number(stats.get('tx_rate')),rx_rate=number(stats.get('rx_rate')),
+                    rtt_ms=number(measured.get('rtt_ms')),jitter_ms=number(path.get('jitter_ms')),
+                    lost_samples=number(path.get('lost_samples')),packets=number(path.get('packets')))
+
+    @staticmethod
     def health(session):
         if session is None: return dict(mean_dsp_ms=0, maximum_sender_lateness_ms=0)
-        stats=session.realtime
-        mean=sum(stats.sums.get(key,0)/max(1,stats.counts.get(key,0))
-                 for key in ('data_tx_seconds','data_rx_seconds'))
+        # RealtimeStats keeps one bounded sample ring per measurement (count, total, maximum).
+        samples=session.realtime.values
+        mean=sum(s.total/max(1,s.count) for s in (samples.get('data_tx_seconds'),samples.get('data_rx_seconds'))
+                 if s is not None)
+        late=samples.get('data_sender_lateness_seconds')
         return dict(mean_dsp_ms=round(mean*1000,3),
-                    maximum_sender_lateness_ms=round(stats.maxima.get('data_sender_lateness_seconds',0)*1000,3))
+                    maximum_sender_lateness_ms=round((late.maximum if late is not None else 0)*1000,3))
     def close_terminal(self):
         if self.terminal is not None:
             try:

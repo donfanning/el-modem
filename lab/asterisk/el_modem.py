@@ -14,7 +14,7 @@ WORKER_PASSTHROUGH_ENV=(
     'V34_GAP_FEEDBACK', 'V34_GAP_RECOVERY', 'V34_EQUALIZER_BACKEND',
     'V34_NATIVE_FEEDBACK', 'V34_SYMBOL_INTERP_NATIVE', 'V32_NUMPY_METRICS',
     'EL_MODEM_WINDOWS_TIMER_RESOLUTION_MS', 'EL_MODEM_TIMING_TRACE',
-    'EL_MODEM_TX_WATCHDOG', 'EL_MODEM_RECORDING', 'EL_MODEM_RECORDING_SECONDS',
+    'EL_MODEM_TX_WATCHDOG', 'EL_MODEM_RECORDING', 'EL_MODEM_RECORDING_SECONDS', 'EL_MODEM_PIPE_TRACE',
 )  # explicitly opted-in experiments/diagnostics; all other modem env is scrubbed
 WORKER_SCRUB_PREFIXES=('V34_','V42_','MODEM_','EL_MODEM_')
 
@@ -53,7 +53,16 @@ def worker(path,fd=None):
     document=json.loads(Path(path).read_text()); spec=document['spec']; directory=Path(document['directory'])
 
     profile=directory/'profiles.json'
-    runtime_env=worker_runtime_environment(os.environ.copy(),worker_profile_settings(directory))
+    nvram=None
+    if document.get('config'):
+        # el-modem.toml: the power-up profile's switches set the environment; &W/&Z/&Y/ATZ go through the file.
+        from config_nvram import TomlNvram
+        from secret_store import open_store
+        nvram=TomlNvram(document['config'],spec['id'],open_store(Path(document['config']).parent))
+        profiles,_,power_up=nvram.load()
+        settings=(profiles.get(power_up) or {}).get('extended_settings',{})
+    else:settings=worker_profile_settings(directory)
+    runtime_env=worker_runtime_environment(os.environ.copy(),settings)
     os.environ.clear()
     os.environ.update(runtime_env)
 
@@ -100,11 +109,12 @@ def worker(path,fd=None):
         Path(prefix).parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         sys.argv=['el-modem','--line-mode','ms','--sip-host',spec['sip_host'],'--sip-port',str(spec['sip_port']),
                   '--media-host',spec['media_host'],'--media-port',str(spec['media_port']),
-                  '--profile-file',str(profile),'--metrics-file',prefix+'.metrics.json']
-        if os.environ.get('EL_MODEM_RECORDING','1')=='1':
+                  '--metrics-file',prefix+'.metrics.json']+([] if nvram else ['--profile-file',str(profile)])
+        from modem_settings import ENV as SETTING_ENV
+        if os.environ.get('EL_MODEM_RECORDING',SETTING_ENV['recording.enabled'][1])=='1':
             sys.argv += ['--capture',prefix,'--dsp-capture',prefix+'.dsp','--capture-seconds',os.environ.get('EL_MODEM_RECORDING_SECONDS','600')]
         # Publish the serial endpoint only after imports and native warm-up.
-        main(serial_backend=create_serial,control=control)
+        main(serial_backend=create_serial,control=control,nvram=nvram)
         serial=None # DCE owns cleanup after successful entry.
     finally:
         if serial is not None:
@@ -112,14 +122,47 @@ def worker(path,fd=None):
             except OSError: pass
         if not control.channel.closed: control.close()
 
+def follow_parent_executable():
+    """Stop like Ctrl+C when the process that started us, running this same executable, goes away.
+
+    A one-file Windows build runs as a child of its own bootloader. Killing only the bootloader (Task
+    Manager's End task, Stop-Process, a service manager) left this process running, and with it every
+    modem and its COM port. A worker's parent is the supervisor, so it follows that too. Started by
+    anything else (a shell, Explorer, a test), nothing is watched."""
+    if sys.platform!='win32' or not getattr(sys,'frozen',False): return False
+    import ctypes,threading,_thread
+    from ctypes import wintypes
+    k32=ctypes.WinDLL('kernel32',use_last_error=True)
+    k32.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD];k32.OpenProcess.restype=wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+    k32.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD];k32.CloseHandle.argtypes=[wintypes.HANDLE]
+    handle=k32.OpenProcess(0x00100000|0x1000,False,os.getppid())   # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle: return False
+    name=ctypes.create_unicode_buffer(32768);size=wintypes.DWORD(len(name))
+    if (not k32.QueryFullProcessImageNameW(handle,0,name,ctypes.byref(size)) or
+            os.path.normcase(os.path.abspath(name.value))!=os.path.normcase(os.path.abspath(sys.executable))):
+        k32.CloseHandle(handle);return False
+    def watch():
+        k32.WaitForSingleObject(handle,0xFFFFFFFF)
+        _thread.interrupt_main()
+    threading.Thread(target=watch,daemon=True,name='parent-watch').start()
+    return True
+
 def main():
     # CTRL_BREAK permits orderly cleanup of Windows process groups.
     import signal
     if hasattr(signal,'SIGBREAK'):
         signal.signal(signal.SIGBREAK,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    follow_parent_executable()
     if '--worker' in sys.argv:
         p=argparse.ArgumentParser();p.add_argument('--worker');p.add_argument('--control-fd',type=int)
         a=p.parse_args();worker(a.worker,a.control_fd);return
+    if len(sys.argv)>1 and sys.argv[1]=='setup':
+        from modem_setup import main as setup_main
+        raise SystemExit(setup_main(sys.argv[2:]))
+    if len(sys.argv)>1 and sys.argv[1]=='config':
+        from config_cli import main as config_main
+        raise SystemExit(config_main(sys.argv[2:]))
     if len(sys.argv)>1 and sys.argv[1]=='provision':
         from modem_provision import main as provision_main
         raise SystemExit(provision_main(sys.argv[2:]))
@@ -141,7 +184,12 @@ def main():
     if a.modems is not None and a.modems<1: p.error('--modems must be positive')
     if not a.headless and not sys.stdin.isatty(): p.error('interactive terminal required; use --headless')
     from modem_supervisor import Supervisor
-    supervisor=Supervisor(a.config)
+    from config_migrate import on_start
+    message=on_start(a.config)                      # once: config.json + profiles.json -> el-modem.toml
+    if message: print(message,file=sys.stderr)
+    try:supervisor=Supervisor(a.config)
+    except ValueError as exc:
+        print(f'el-modem: {exc}',file=sys.stderr);raise SystemExit(1)
     try:
         supervisor.acquire()
         count=a.modems if a.modems is not None else max(1,len(supervisor.specs))
@@ -154,9 +202,12 @@ def main():
         if a.headless:
             import signal
             signal.signal(signal.SIGTERM,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+            from modem_supervisor import Keeper
+            keeper=Keeper(supervisor,report=lambda text: print(f'el-modem: {text}',file=sys.stderr,flush=True))
             while True:
                 supervisor.poll()
-                if not supervisor.workers: raise RuntimeError('no modem workers running')
+                keeper.tick()
+                if not keeper.alive(): raise RuntimeError('no modem workers running')
                 time.sleep(.05)
         else:
             from modem_tui import ModemApp

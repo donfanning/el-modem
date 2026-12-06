@@ -13,9 +13,9 @@ on:
         type: string
         default: ''
       candidate_version:
-        description: Experimental candidate version (for example 0.5.0-rc1)
+        description: Experimental candidate version (for example 0.6.0-rc1)
         type: string
-        default: '0.5.0-rc1'
+        default: '0.6.0-rc1'
 permissions:
   contents: read
 jobs:
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install numpy==1.26.4 numba==0.61.2 textual==0.89.1
+      - run: python -m pip install numpy==1.26.4 numba==0.61.2 textual==0.89.1 tomlkit==0.13.2
       - name: Verify reviewed public source manifest
         run: |
           python packaging/public_manifest.py
@@ -113,7 +113,7 @@ jobs:
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@stable
-      - run: python -m pip install numpy==1.26.4 numba==0.61.2 pyinstaller==6.16.0 setuptools==70.3.0 textual==0.89.1 maturin==1.9.4
+      - run: python -m pip install numpy==1.26.4 numba==0.61.2 pyinstaller==6.16.0 setuptools==70.3.0 textual==0.89.1 tomlkit==0.13.2 maturin==1.9.4
       - name: Set the macOS deployment floor for the IAX extension
         if: startsWith(matrix.target, 'macos-')
         shell: bash

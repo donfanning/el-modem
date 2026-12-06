@@ -4,6 +4,7 @@ import os
 import socket
 import sys
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -165,7 +166,7 @@ class SupervisorTests(unittest.TestCase):
         from modem_serial_pipe import DEFAULT_PIPE_NAME
         with tempfile.TemporaryDirectory() as root:
             s=Supervisor(root+'/config.json');s.add(serial='pipe')
-            for name in ('',DEFAULT_PIPE_NAME,'elmodemserial'):
+            for name in (DEFAULT_PIPE_NAME,'elmodemserial'):
                 with self.assertRaisesRegex(ValueError,'colliding serial pipes'):
                     s.add(serial='pipe',device=name)
                 self.assertEqual(len(s.specs),1)
@@ -173,6 +174,29 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(len(Supervisor(root+'/config.json').specs),2)
             with self.assertRaisesRegex(ValueError,'colliding serial pipes'):
                 s.configure(s.specs[1],{'serial_device':DEFAULT_PIPE_NAME})
+    def test_unnamed_pipe_modems_take_the_driver_port_pipes_in_order(self):
+        from modem_serial_pipe import DEFAULT_PIPE_NAME, normalize_pipe_name
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json')
+            s.add(serial='pipe',device='ElModemSerial2')
+            names=[normalize_pipe_name(s.add(serial='pipe').serial_device) for _ in range(3)]
+            self.assertEqual(names,[DEFAULT_PIPE_NAME,normalize_pipe_name('ElModemSerial3'),
+                                    normalize_pipe_name('ElModemSerial4')])
+            self.assertEqual(len(Supervisor(root+'/config.json').specs),4)
+    def test_worker_health_reads_the_realtime_stats_a_call_keeps(self):
+        # A call's status report runs this on every poll: it once read fields RealtimeStats no longer
+        # has, and every call through the supervisor crashed its worker as it began.
+        from types import SimpleNamespace
+        from modem_control import WorkerControl
+        from v34_realtime import RealtimeStats
+        stats=RealtimeStats()
+        session=SimpleNamespace(realtime=stats)
+        self.assertEqual(WorkerControl.health(session),dict(mean_dsp_ms=0,maximum_sender_lateness_ms=0))
+        for tx,rx in ((.002,.001),(.004,.003)):
+            stats.add('tx_seconds',tx,data=True);stats.add('rx_seconds',rx,data=True)
+        stats.add('sender_lateness_seconds',.007,data=True);stats.add('sender_lateness_seconds',.0015,data=True)
+        self.assertEqual(WorkerControl.health(session),dict(mean_dsp_ms=5.0,maximum_sender_lateness_ms=7.0))
+        self.assertEqual(WorkerControl.health(None),dict(mean_dsp_ms=0,maximum_sender_lateness_ms=0))
     def test_instances_isolated_and_retained_ids_not_reused(self):
         with tempfile.TemporaryDirectory() as root:
             s=Supervisor(root+'/config.json');one=s.add(serial='pty');two=s.add(serial='tcp')
@@ -184,9 +208,7 @@ class SupervisorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path=Path(root)/'config.json';s=Supervisor(path)
             spec=s.add(serial='tcp');other=s.add(serial='tcp')
-            profile=s.root/spec.id/'profiles.json';profile.parent.mkdir(parents=True)
-            profile.write_text(json.dumps({'profiles':{'0':{'extended_settings':{
-                'serial.tcp_port':str(spec.serial_port)}}}}))
+            # el-modem.toml holds the one copy of the port (a worker's AT&W of serial.tcp_port lands there too).
             old_port=spec.serial_port
             # The configured port became unavailable after add(). The first
             # alternative is reserved by another, not-yet-started modem; skip it.
@@ -195,7 +217,8 @@ class SupervisorTests(unittest.TestCase):
             self.assertNotEqual(chosen.serial_port,old_port)
             self.assertNotEqual(chosen.serial_port,other.serial_port)
             self.assertEqual(s.specs[0].serial_port,chosen.serial_port)
-            saved=json.loads(path.read_text())['modems'][0]
+            import config_file
+            saved=config_file.modem_spec_values(config_file.load(s.toml).modems[0])
             self.assertEqual(saved['serial_port'],chosen.serial_port)
             reloaded=Supervisor(path)
             self.assertEqual(reloaded.effective(reloaded.specs[0]).serial_port,chosen.serial_port)
@@ -228,182 +251,274 @@ class SupervisorTests(unittest.TestCase):
             with self.assertRaises(BufferError):left.send({'large':'a'*Channel.LIMIT})
         finally:left.close();right.close()
 
+async def until(pilot,check,timeout=5.0):
+    """Wait for the screen to reach a state. A fixed pause is too short on a slow CI runner: the dashboard draws
+    at 80x25 until its first layout, then redraws at its real size on the next tick."""
+    loop=asyncio.get_running_loop();deadline=loop.time()+timeout
+    while not check() and loop.time()<deadline:await pilot.pause(.05)
+
+async def enter_value(test,pilot,dialog,value):
+    """Answer an EditDialog: pick the value from its list, or type it when it has none."""
+    from textual.widgets import Input,OptionList
+    if dialog.options is not None:
+        values=[v for v,_ in dialog.options]
+        test.assertIn(value,values)
+        dialog.query_one('#edit-list',OptionList).highlighted=values.index(value)
+    else:
+        dialog.query_one('#edit-value',Input).value=value
+    await pilot.press('enter');await pilot.pause()
+
+
 class UITests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # The dashboard's own tests: a fresh modem would otherwise open setup's first run on top of it.
+        from modem_tui import ModemApp
+        patcher=patch.object(ModemApp,'FIRST_RUN',False);patcher.start();self.addCleanup(patcher.stop)
     def test_serial_choices_are_platform_specific(self):
         from modem_tui import serial_backend_choices
         self.assertEqual(serial_backend_choices('win32'),('tcp','pipe','com'))
         self.assertEqual(serial_backend_choices('darwin'),('pty','tcp','device'))
         self.assertEqual(serial_backend_choices('linux'),('driver','pty','tcp','device'))
-    async def test_split_pane_focus_and_ascii_status_surface(self):
-        from modem_tui import ModemApp
-        from textual.widgets import Static
-        with tempfile.TemporaryDirectory() as root:
-            s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
-            async with app.run_test(size=(120,45)) as pilot:
-                await pilot.pause()
-                panel=str(app.query_one('#modems',Static).renderable)
-                self.assertIn('[1/1] Modem 1',panel)
-                rows=panel.splitlines()
-                # One bordered box per modem keeps several modems separate.
-                rules=[r.strip() for r in rows if r.strip().startswith('+') and r.strip().endswith('+')]
-                self.assertGreaterEqual(len(rules),2,'each modem needs a box above and below')
-                stack=app.dashboard_widgets['stack']
-                inner=max(37,stack.size.width-6)
-                names=('HS','AA','CD','OH','RD','SD','TR','MR','DC','CS','EC','ARQ')
-                if inner>=62:
-                    self.assertGreaterEqual(len(rules[0])-2,62,'wide box must fit the 60-column lamp row')
-                    labels=[r for r in rows if all(n in r for n in names)]
-                    self.assertEqual(len(labels),1,'wide labels must occupy one row')
-                    bare=lambda r:r[2:-2][:60]
-                    label_row=bare(labels[0])
-                    lamp_row=bare(rows[rows.index(labels[0])-1])
-                    self.assertEqual(len(label_row),60)
-                    self.assertEqual(len(lamp_row),60)
-                    for i,name in enumerate(names):
-                        self.assertEqual(label_row[i*5:(i+1)*5].strip(),name)
-                        self.assertRegex(lamp_row[i*5:(i+1)*5],r'^\s\(\.\)\s$')
-                    self.assertTrue({'(*)','( )','(.)'}&set(lamp_row.split()))
-                else:
-                    columns=6 if inner>=40 else 4
-                    lamp_rows=[r for r in rows if '(.)' in r]
-                    self.assertEqual(len(lamp_rows),(len(names)+columns-1)//columns)
-                    self.assertEqual([name for row in lamp_rows for name in names if name in row],list(names))
-                # Tab is the only pane switch; the arrow keys belong to the focused pane.
-                # Default level is the system menu; Enter enters modem actions.
-                self.assertEqual(app.focus_pane,'right')
-                self.assertIn('Add modem',str(app.query_one('#menu',Static).renderable))
-                # Enter acts on whatever the > marks; Escape climbs back to the top and
-                # is inert once there.
-                await pilot.press('tab')
-                self.assertEqual(app.focus_pane,'left','Tab reaches the modem stack')
-                await pilot.press('enter')
-                self.assertEqual(app.menu_level,'modem')
-                self.assertIn('Settings',str(app.query_one('#menu',Static).renderable))
-                await pilot.press('escape')
-                self.assertEqual(app.menu_level,'system')
-                self.assertIn('Add modem',str(app.query_one('#menu',Static).renderable))
-                before=(app.focus_pane,app.menu_level)
-                await pilot.press('escape')
-                self.assertEqual((app.focus_pane,app.menu_level),before,'Escape at the top is inert')
-                for key in ('left','right'):
-                    await pilot.press(key)
-                    self.assertEqual(app.focus_pane,'right',f'{key} must not switch panes')
-            s.close()
-
-    async def test_dashboard_indicator_cards_fit_80_columns(self):
+    async def test_one_modem_is_a_front_panel_not_a_stack(self):
         from modem_tui import ModemApp
         from textual.widgets import Static
         names=('HS','AA','CD','OH','RD','SD','TR','MR','DC','CS','EC','ARQ')
-        with tempfile.TemporaryDirectory() as root:
-            s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
-            async with app.run_test(size=(80,45)) as pilot:
-                await pilot.pause()
-                panel=app.query_one('#modems',Static)
-                rendered=str(panel.renderable)
-                rows=rendered.splitlines()
-                stack=app.dashboard_widgets['stack']
-                self.assertLess(stack.size.width,70,'80-column terminal should select compact layout')
-                self.assertLessEqual(max(map(len,rows)),stack.size.width-4,
-                                     f'modem cards must remain inside the left pane: {stack.size.width=} {rows!r}')
-                lamp_rows=[row for row in rows if '(.)' in row]
-                self.assertIn(len(lamp_rows),(2,3),'compact lamps use six or four columns per row')
-                self.assertEqual([name for row in lamp_rows for name in names if name in row],list(names))
-            s.close()
+        for size in ((120,34),(80,25)):
+            with self.subTest(size=size),tempfile.TemporaryDirectory() as root:
+                s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause()
+                    await until(pilot,lambda:len(str(app.query_one('#view',Static).renderable).splitlines())==size[1])
+                    text=str(app.query_one('#view',Static).renderable)
+                    rows=text.splitlines()
+                    self.assertIn('Modem 1',rows[0])
+                    self.assertNotIn('STACK',text.upper())
+                    self.assertNotIn('[1/1]',text)
+                    self.assertNotIn('nodes',rows[0],'one modem is a front panel, not a rack')
+                    labels=[r for r in rows if all(n in r for n in names)]
+                    self.assertEqual(len(labels),1,'all twelve lamps sit on one row, labels over lamps')
+                    # Switched off: MR is the power lamp, so the whole panel is dark, not a third state.
+                    lamps=rows[rows.index(labels[0])+1]
+                    self.assertEqual(lamps.count('\u00b7'),12)
+                    self.assertNotIn('(.)',text)
+                    self.assertIn('switched off',rows[5]);self.assertIn('OFF',rows[5])
+                    self.assertEqual(len(rows),size[1])
+                    self.assertLessEqual(max(map(len,rows)),size[0])
+                    self.assertIn('8Setup',rows[-1])
+                s.close()
 
-    async def test_compression_and_error_correction_lamps_render_live_values(self):
+    async def test_lamps_follow_the_worker_and_go_dark_when_it_stops(self):
         from modem_tui import ModemApp
         from textual.widgets import Static
         with tempfile.TemporaryDirectory() as root:
             s=Supervisor(root+'/config.json');spec=s.add(serial='pty');app=ModemApp(s)
-            async with app.run_test(size=(80,45)) as pilot:
+            async with app.run_test(size=(80,25)) as pilot:
                 await pilot.pause()
-                for compression in (False,True):
-                    s.states[spec.id]={'port':'COM3','serial':r'\\.\pipe\ElModemSerial',
-                                      'lights':{'DC':compression,'EC':True,'ARQ':True}}
-                    app.tick()
-                    rendered=str(app.query_one('#modems',Static).renderable)
-                    self.assertIn('COM3',rendered)
-                    self.assertNotIn('ElModemSerial',rendered)
-                    self.assertIn(('(*)' if compression else '( )')+'DC',rendered)
-                    self.assertIn('(*)EC',rendered)
-                    self.assertIn('(*)ARQ',rendered)
-                    self.assertNotIn('SYN',rendered)
-                    self.assertNotIn('(.)RS',rendered)
+                s.poll=lambda:None
+                s.workers[spec.id]=None          # running, as far as the dashboard can tell
+                try:
+                    for compression in (False,True):
+                        s.states[spec.id]={'state':'idle','port':'COM3','serial':r'\\.\pipe\ElModemSerial',
+                                          'lights':{'MR':True,'DC':compression,'EC':True,'ARQ':True,'CTS':True}}
+                        app.tick()
+                        rows=str(app.query_one('#view',Static).renderable).splitlines()
+                        self.assertIn('COM3','\n'.join(rows))
+                        self.assertNotIn('ElModemSerial','\n'.join(rows))
+                        labels=next(r for r in rows if 'ARQ' in r and 'HS' in r)
+                        lamps=rows[rows.index(labels)+1]
+                        lit={name for name in ('HS','AA','CD','OH','RD','SD','TR','MR','DC','CS','EC','ARQ')
+                             if lamps[labels.index(name)+(len(name)-1)//2]=='\u25a0'}
+                        self.assertEqual(lit,{'MR','EC','ARQ','CS'}|({'DC'} if compression else set()))
+                finally:
+                    s.workers.clear()
+                app.tick()
+                lamps=str(app.query_one('#view',Static).renderable).splitlines()
+                self.assertNotIn('\u25a0','\n'.join(lamps[:6]),'a stopped worker leaves a dark panel')
             s.close()
 
-    async def test_instance_dialog_mounts_and_saves(self):
+    async def test_two_modems_are_a_rack_and_enter_opens_a_front_panel(self):
+        from modem_tui import ModemApp
+        from textual.widgets import Static
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json');s.add(serial='pty');s.add(serial='pty');app=ModemApp(s)
+            async with app.run_test(size=(80,25)) as pilot:
+                await pilot.pause()
+                view=lambda:str(app.query_one('#view',Static).renderable)
+                self.assertIn('2 nodes',view().splitlines()[0])
+                self.assertIn('STATE',view())
+                self.assertLessEqual(max(map(len,view().splitlines())),80)
+                await pilot.press('down');await pilot.press('enter');await pilot.pause()
+                self.assertIn('Node 2 of 2',view().splitlines()[0])
+                self.assertIn('RECENT CALLS',view())
+                self.assertIn('10Back',view().splitlines()[-1],'F10 goes back from a nested panel')
+                await pilot.press('escape');await pilot.pause()
+                self.assertIn('2 nodes',view().splitlines()[0])
+                await pilot.press('1');await pilot.press('enter');await pilot.pause()
+                self.assertIn('Node 1 of 2',view().splitlines()[0])
+                # The selection is the modem, not the row: removing modem 1 leaves modem 2 selected.
+                await pilot.press('escape');await pilot.press('2');await pilot.pause()
+                self.assertEqual(app.selected(),s.specs[1].id)
+                s.remove(s.specs[0].id);s.add(serial='pty');app.tick()
+                self.assertEqual(app.selected(),'modem-2')
+            s.close()
+
+    async def test_setup_opens_on_the_selected_modem_and_removes_only_it(self):
+        from modem_tui import ModemApp
+        from modem_setup import SetupScreen
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json');s.add(serial='pty');s.add(serial='pty');app=ModemApp(s)
+            async with app.run_test(size=(100,30)) as pilot:
+                await pilot.pause()
+                await pilot.press('2');await pilot.press('f8');await pilot.pause()
+                self.assertIsInstance(app.screen,SetupScreen)
+                self.assertEqual(app.screen.state.scope,'modem-2')
+                app.selected_row=0                 # the selection moves while setup is open
+                await pilot.press('f7');await pilot.pause()
+                self.assertEqual([x.id for x in s.specs],['modem-1'],'setup removes the modem it was opened for')
+                self.assertIsNone(app.screen.state.scope)
+                await pilot.press('escape');await pilot.pause()
+                self.assertIs(app.screen,app.dashboard)
+            s.close()
+
+    async def test_list_screens_close_with_escape(self):
+        # Regression: the dashboard-key gate also blocked the lists' own app.pop_screen, so Esc did nothing.
+        from modem_tui import ModemApp,ListScreen
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
+            async with app.run_test(size=(100,30)) as pilot:
+                await pilot.pause()
+                for key in ('f6','f7'):
+                    await pilot.press(key);await pilot.pause()
+                    self.assertIsInstance(app.screen,ListScreen,key)
+                    await pilot.press('escape');await pilot.pause()
+                    self.assertIs(app.screen,app.dashboard,key)
+            s.close()
+
+    async def test_dashboard_keys_do_not_fire_inside_dialogs(self):
+        from modem_tui import ModemApp
+        from modem_setup import SetupScreen
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
+            async with app.run_test(size=(80,25)) as pilot:
+                await pilot.pause()
+                await pilot.press('f8');await pilot.pause()
+                self.assertIsInstance(app.screen,SetupScreen)
+                from modem_setup import render_editor
+                page=render_editor(app.screen.state,80,25).plain
+                self.assertIn('no account yet ',page,'a reason that does not fit at 80 columns shows its gist')
+                self.assertNotIn('set th',page,'never cut mid-word')
+                await pilot.press('p');await pilot.pause()
+                self.assertEqual(s.workers,{},'P inside setup must not switch the modem on')
+                from modem_tui import TelephonySetupScreen
+                self.assertIsInstance(app.screen,TelephonySetupScreen,'P in setup is PBX provisioning')
+                await pilot.press('escape');await pilot.pause()
+                self.assertIsInstance(app.screen,SetupScreen)
+                await pilot.press('escape');await pilot.pause()
+                self.assertIs(app.screen,app.dashboard)
+            s.close()
+
+    async def test_first_run_wizard_sets_up_a_new_modem(self):
+        from modem_tui import ModemApp
+        ModemApp.FIRST_RUN=True                  # restored by setUp's patcher
+        """A modem nobody has set up opens setup's first run on the dashboard; its answers land in one write."""
         from modem_tui import ModemApp,serial_backend_choices
-        with tempfile.TemporaryDirectory() as root:
-            backend=serial_backend_choices()[0]
-            s=Supervisor(root+'/config.json');s.add(serial=backend);app=ModemApp(s)
-            async with app.run_test(size=(120,55)) as pilot:
-                await pilot.pause();app.configure_selected();await pilot.pause()
-                from textual.widgets import Select
-                self.assertEqual(app.screen.query_one('#serial',Select).value,backend)
-                await pilot.click('#save');await pilot.pause()
-                self.assertEqual(s.specs[0].serial,backend)
+        from modem_setup import WizardScreen,EditDialog
+        from textual.widgets import Input
+        import config_file
+        from secret_store import FileStore
+        import modem_ports
+        # No virtual COM driver here: with it installed (a Windows developer's machine), its ports come first.
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ,{'EL_MODEM_SECRET_STORE':'file'}), \
+             mock.patch.object(modem_ports.Driver,'available',return_value=False):
+            s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
+            async with app.run_test(size=(100,30)) as pilot:
+                await pilot.pause();await pilot.pause()
+                self.assertIsInstance(app.screen,WizardScreen)
+                wizard=app.screen
+                self.assertEqual(wizard.state.backends,serial_backend_choices())
+                async def answer(row,value):
+                    wizard.state.row=row;wizard.redraw()
+                    await pilot.press('enter');await pilot.pause()
+                    self.assertIsInstance(app.screen,EditDialog)
+                    await enter_value(self,pilot,app.screen,value)
+                await pilot.press('f3');await pilot.pause()               # Line: SIP
+                await pilot.press('f3');await pilot.pause()               # Account: refused, nothing typed
+                self.assertEqual(wizard.state.step,1)
+                self.assertIn('needed',wizard.state.message)
+                await answer(0,'pbx.lab');await answer(2,'301');await answer(3,'pw-301')
+                await pilot.press('f3');await pilot.pause()
+                await pilot.press('f3');await pilot.pause()               # Port: as found
+                self.assertEqual(wizard.state.answers['modem.error_control'],'3','V.42, not MNP, unless asked')
+                wizard.state.row=2;wizard.redraw()                         # error control is picked, never typed
+                await pilot.press('enter');await pilot.pause()
+                self.assertEqual([v for v,_ in app.screen.options],['3','2','0'])
+                self.assertFalse(app.screen.query('#edit-value'))
+                await pilot.press('escape');await pilot.pause()
+                await answer(0,'V34')
+                self.assertEqual(wizard.state.answers['modem.max_rate'],'33600','a new standard starts at its top rate')
+                await answer(0,'V92');await answer(3,'0')                  # Modem: V.92, never answer
+                await pilot.press('f3');await pilot.pause()
+                self.assertEqual(wizard.state.step,4)                     # Test: skipped here (no DSP on this host)
+                await pilot.press('f3');await pilot.pause()
+                self.assertEqual(wizard.state.step,5)
+                await pilot.press('enter');await pilot.pause()            # Save
+                self.assertIs(app.screen,app.dashboard)
+            config=config_file.load(s.toml)
+            modem=config.modems[0];values=modem.profiles[0].values
+            self.assertEqual(config.accounts[modem.profiles[0].account],{'sip.server':'pbx.lab','sip.port':'5060'})
+            self.assertEqual((values['sip.user'],values['s0'],values['modem.error_control']),('301',0,3))
+            self.assertEqual((values['modem.modulation'],values['modem.max_rate']),('V92',56000))
+            self.assertEqual(FileStore(Path(root)/'secrets.json').get(values['sip.password']),'pw-301')
+            self.assertNotIn('pw-301',s.toml.read_text())
             s.close()
 
-    async def test_instance_dialog_offers_native_serial_device_on_posix(self):
-        import sys
-        if os.name!='posix':self.skipTest('POSIX only')
-        from modem_tui import InstanceDialog,ModemApp,serial_backend_choices
-        with tempfile.TemporaryDirectory() as root:
-            s=Supervisor(root+'/config.json');spec=s.add(serial='pty');app=ModemApp(s)
-            async with app.run_test(size=(120,55)) as pilot:
-                app.push_screen(InstanceDialog(spec,lambda changes:None));await pilot.pause()
-                self.assertIn('device',serial_backend_choices())
-                if sys.platform=='darwin':self.assertNotIn('driver',serial_backend_choices())
-                if sys.platform.startswith('linux'):self.assertIn('driver',serial_backend_choices())
-            s.close()
-    async def test_dashboard_dialog_and_settings_screen(self):
-        from modem_tui import ModemApp,SettingsScreen
-        from textual.widgets import Select,DataTable
+    async def test_cancelling_the_first_run_writes_nothing(self):
+        from modem_tui import ModemApp
+        ModemApp.FIRST_RUN=True                  # restored by setUp's patcher
+        from modem_tui import ModemApp
+        from modem_setup import WizardScreen
         with tempfile.TemporaryDirectory() as root:
             s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
-            async with app.run_test(size=(120,45)) as pilot:
-                await pilot.pause();app.configure_selected();await pilot.pause()
-                await pilot.click('#cancel');await pilot.pause()
-                self.assertIn('[1/1] Modem 1',app.dashboard.query_one('#modems').renderable)
-                app.push_screen(SettingsScreen('modem-1'));await pilot.pause()
-                app.screen.load_rows(snapshot(AtDce()));await pilot.pause()
-                app.screen.query_one('#category',Select).value='routing';await pilot.pause()
-                self.assertEqual(app.screen.query_one(DataTable).row_count,1)
-                self.assertEqual(app.screen.query_one(DataTable).get_row_at(0)[0],'Transport')
-                self.assertEqual(app.screen.selected(),'network.trunk')
-                app.screen.query_one('#category',Select).value='sip';await pilot.pause()
-                self.assertEqual(app.screen.query_one(DataTable).get_row_at(0)[0],'Server')
-                self.assertEqual(len(app.screen.query_one(DataTable).columns),2)
-                self.assertEqual(app.screen.query_one(DataTable).row_count,6)
-                self.assertNotIn('sip.bind_host',app.screen.visible_names)
-                app.screen.action_back();await pilot.pause()
+            before=s.toml.read_bytes()
+            async with app.run_test(size=(80,25)) as pilot:
+                await pilot.pause();await pilot.pause()
+                self.assertIsInstance(app.screen,WizardScreen)
+                await pilot.press('escape');await pilot.pause()
+                self.assertIs(app.screen,app.dashboard)
+            self.assertEqual(s.toml.read_bytes(),before)
             s.close()
-    async def test_settings_views_and_apply_by_widget_id_and_setting_key(self):
-        # The packaged PTY harness finds settings by their on-screen labels, so the settings redesign (#13) broke
-        # it at release time (#19). This drives the same flows by widget id, selector value and setting key, which
-        # survive relabelling: every view loads, and Apply sends the selected setting's key and the typed value.
-        from modem_tui import ModemApp,SettingsScreen
-        from textual.widgets import Select,DataTable,Input
+
+    async def test_setup_editor_groups_and_an_edit_reaches_the_file(self):
+        # Driven by setting key and group, not by on-screen labels (a relabelling once broke the packaged harness):
+        # every group has rows, and Enter / type / Enter writes the selected key for the modem setup was opened on.
+        from modem_tui import ModemApp
+        from modem_setup import SetupScreen,EditDialog
+        from textual.widgets import Input
+        import config_file
         with tempfile.TemporaryDirectory() as root:
             s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
-            async with app.run_test(size=(120,45)) as pilot:
-                await pilot.pause();app.configure_selected();await pilot.pause()
-                await pilot.click('#cancel');await pilot.pause()
-                app.push_screen(SettingsScreen('modem-1'));await pilot.pause()
-                screen=app.screen;screen.load_rows(snapshot(AtDce()));await pilot.pause()
-                for value in ('sip','iax','routing','advanced','modem'):
-                    screen.query_one('#category',Select).value=value;await pilot.pause()
-                    self.assertTrue(screen.visible_names,value)
-                    self.assertEqual(screen.query_one(DataTable).row_count,len(screen.visible_names))
-                self.assertIn('modem.echo',screen.visible_names)
-                sent=[]
-                app.command=lambda ident,op,callback=None,**fields:sent.append((ident,op,fields))
-                screen.query_one(DataTable).move_cursor(row=screen.visible_names.index('modem.echo'));await pilot.pause()
-                self.assertEqual(screen.selected(),'modem.echo')
-                screen.query_one('#value',Input).value='0'
-                await pilot.click('#apply');await pilot.pause()
-                self.assertIn(('modem-1','set',{'name':'modem.echo','value':'0'}),sent)
-                screen.action_back();await pilot.pause()
+            async with app.run_test(size=(120,34)) as pilot:
+                await pilot.pause()
+                await pilot.press('f8');await pilot.pause()
+                screen=app.screen
+                self.assertIsInstance(screen,SetupScreen)
+                for i,(name,_) in enumerate(screen.state.groups):
+                    screen.state.group=i
+                    self.assertTrue(screen.state.rows(),name)
+                screen.state.group=[n for n,_ in screen.state.groups].index('Responses')
+                screen.state.row=[r.name for r in screen.state.rows()].index('modem.echo');screen.redraw()
+                await pilot.press('enter');await pilot.pause()
+                self.assertIsInstance(app.screen,EditDialog)
+                self.assertEqual(app.screen.options,[('0','commands not echoed'),('1','commands echoed')])
+                await enter_value(self,pilot,app.screen,'0')
+                self.assertIs(app.screen,screen)
+                block=config_file.load(s.toml).modems[0]
+                self.assertEqual(block.profiles[0].values['modem.echo'],0)
+                self.assertIn('saved',screen.state.message)
+                await pilot.press('u');await pilot.pause()           # inherit again
+                self.assertNotIn('modem.echo',config_file.load(s.toml).modems[0].profiles[0].values)
+                await pilot.press('s');await pilot.pause()           # All modems
+                self.assertIsNone(screen.state.scope)
             s.close()
     def test_ascii_controls_and_bounds(self):
         from modem_tui import AsciiBuffer
@@ -411,7 +526,73 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.feed(b'abc\rX\nq\x08Y\x1b'),'Xbc\nY<1B>')
         self.assertEqual(b.feed(b'\nend'),'Y<1B>\nend')
 
+class WizardInputTests(unittest.TestCase):
+    def state(self, backends=('tcp','pipe','com')):
+        import config_file,config_schema
+        from modem_setup import WizardState
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        s=Supervisor(self.tmp.name+'/el-modem.toml');s.add(serial='tcp');s.close()
+        table=config_schema.keys()
+        return WizardState(config_file.load(s.toml,table),table,'modem-1',backends)
+
+    def test_a_port_the_supervisor_would_refuse_is_refused_at_the_port_step(self):
+        from modem_setup import WIZARD_STEPS
+        w=self.state();w.step=WIZARD_STEPS.index('Port')
+        w.answer('serial.backend','com');w.answers['serial.device']='1'
+        self.assertFalse(w.next())
+        self.assertIn("invalid COM port '1'",w.message)
+        w.answers['serial.device']='COM5'
+        self.assertTrue(w.next())
+
+    def test_changing_the_port_type_clears_the_port(self):
+        w=self.state()
+        w.answer('serial.backend','com');w.answers['serial.device']='COM5'
+        w.answer('serial.backend','pipe')
+        self.assertEqual(w.answers['serial.device'],'')
+
+    def test_lists_for_fixed_values(self):
+        from modem_setup import WizardField
+        w=self.state()
+        options,_=w.options(WizardField('serial.backend','Port type',choices=('pipe','tcp')))
+        self.assertEqual([v for v,_ in options],['pipe','tcp'])
+        self.assertIn('El-Modem',options[0][1])
+        w.step=3
+        rates=next(f for f in w.fields() if f.name=='modem.max_rate')
+        self.assertEqual(rates.choices[0],'56000')
+        with mock.patch('modem_ports.port_choices',return_value=[('COM5','COM5  x')]) as probe:
+            w.answer('serial.backend','com')
+            self.assertEqual(w.options(WizardField('serial.device','Port'))[0],[('COM5','COM5  x')])
+            self.assertEqual(probe.call_args.args[0],'com')
+
+    def test_help_fits_80_columns(self):
+        from modem_setup import WIZARD_STEPS
+        w=self.state()
+        for step in range(len(WIZARD_STEPS)-2):
+            for field in w.fields(step):
+                with self.subTest(field=field.name):self.assertLessEqual(len(field.help),76)
+
+    def test_defaults_are_v92_and_v42(self):
+        w=self.state()
+        self.assertEqual((w.answers['modem.modulation'],w.answers['modem.max_rate'],w.answers['modem.error_control']),
+                         ('V92','56000','3'))
+
+    def test_a_broken_modem_in_the_file_is_named(self):
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/el-modem.toml');s.add(serial='tcp');s.close()
+            import re
+            text=re.sub(r'serial\.device = "[^"]*"','serial.device = "1"',
+                        s.toml.read_text().replace('serial.backend = "tcp"','serial.backend = "com"'))
+            s.toml.write_text(text)
+            with self.assertRaises(ValueError) as caught:Supervisor(root+'/el-modem.toml')
+            self.assertIn("modem-1",str(caught.exception))
+            self.assertIn("invalid COM port '1'",str(caught.exception))
+
+
 class TerminalUITests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # The dashboard's own tests: a fresh modem would otherwise open setup's first run on top of it.
+        from modem_tui import ModemApp
+        patcher=patch.object(ModemApp,'FIRST_RUN',False);patcher.start();self.addCleanup(patcher.stop)
     async def test_ascii_keys_do_not_trigger_dashboard_shortcuts(self):
         from modem_tui import ModemApp,TerminalScreen
         with tempfile.TemporaryDirectory() as root:
@@ -423,6 +604,7 @@ class TerminalUITests(unittest.IsolatedAsyncioTestCase):
             app=ModemApp(s)
             async with app.run_test(size=(120,40)) as pilot:
                 app.action_terminal();await pilot.pause(.2)
+                await until(pilot,lambda:isinstance(app.screen,TerminalScreen) and app.focused is not None)
                 self.assertIsInstance(app.screen,TerminalScreen)
                 self.assertIs(app.focused,app.screen.query_one('#term-input'))
                 await pilot.press('a','t','q');await pilot.pause(.1)
@@ -442,8 +624,10 @@ class BootSettingsTests(unittest.TestCase):
     def test_hayes_boot_overrides_and_instance_edit_are_consistent(self):
         with tempfile.TemporaryDirectory() as root:
             s=Supervisor(root+'/config.json');spec=s.add(serial='pty')
-            d=AtDce();d.load_profiles(str(s.root/spec.id/'profiles.json'))
-            set_value(d,'sip.bind_port',5200);d._store_profile(0)
+            from config_nvram import TomlNvram
+            from secret_store import FileStore
+            d=AtDce();d.attach_nvram(TomlNvram(s.toml,spec.id,FileStore(Path(root)/'secrets.json')))
+            set_value(d,'sip.bind_port',5200);d._store_profile(0)       # the worker's AT+CFG ... AT&W0
             self.assertEqual(s.effective(spec).sip_port,5200)
             s.configure(spec,{'sip_port':5202})
             self.assertEqual(s.effective(s.specs[0]).sip_port,5202)

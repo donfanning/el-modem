@@ -65,7 +65,7 @@ PBX or provider; no service account or trunk credentials are supplied.
 [Asterisk telephony provisioning](docs/TELEPHONY_PROVISIONING.md) ·
 [Release OS/runtime requirements](docs/RUNTIME_REQUIREMENTS.md)
 
-For source development, install NumPy, Numba, `textual==0.89.1`, Rust/Cargo and
+For source development, install NumPy, Numba, `textual==0.89.1`, `tomlkit==0.13.2`, Rust/Cargo and
 Maturin. Build and install the IAX2 extension into the active Python environment
 with `maturin develop --release --locked --manifest-path native/iax/Cargo.toml`,
 then use:

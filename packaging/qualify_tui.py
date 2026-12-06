@@ -95,13 +95,28 @@ def run(executable, output):
             read(.04)
         read(.3)
 
-    def select_modem_action(index):
-        """Use the dashboard's visible pane/menu navigation, not old hotkeys."""
-        send(b'\t')       # system menu -> modem stack
-        send(b'\r')       # selected modem -> modem actions
-        for _ in range(index):
-            send(b'\x1b[B')  # Down through the modem action list
-        send(b'\r')       # activate the marked action
+    def setup(group=0):
+        """F8 (S) opens el-modem setup on the modem on the front panel; Right steps through the groups (Phone line,
+        Dialing, Answering, Speed & standards, Error control, Serial port, Responses, ...)."""
+        send(b's')
+        wait(lambda:'SETUP' in view() and 'APPLIES' in view() and 'SIP server' in view())
+        for _ in range(group):
+            send(b'\x1b[C')
+            read(.15)
+
+    profile=output/'el-modem.toml'                 # setup and AT&W both write the modem's block of el-modem.toml
+    def saved_echo():
+        import tomllib
+        modems=tomllib.loads(profile.read_text()).get('modem',[])
+        block=next((m for m in modems if m.get('id')=='modem-1'),{})
+        return block.get('modem',{}).get('echo')
+
+    def idle():
+        # The headline of an idle modem: OK, its auto-answer setting, and READY.
+        return 'READY' in view() and 'auto-answer' in view()
+
+    def switched_off():
+        return 'P switches it on' in view()
 
     def click(text):
         for y,line in reversed(list(enumerate(screen.display))):
@@ -113,44 +128,38 @@ def run(executable, output):
         raise AssertionError(f'UI text not visible: {text}')
 
     try:
-        # The dashboard summarizes worker availability as ONLINE/OFFLINE;
-        # internal states such as ``idle`` are intentionally not shown.
-        wait(lambda:'ONLINE' in view() and 'UI qualification' in view(), 120)
+        # A fresh install: the old config.json migrates to el-modem.toml, and a modem nobody has set up opens
+        # setup's first run over the dashboard. Esc cancels it and writes nothing.
+        wait(lambda:'first run' in view() and '1 Line' in view() and '5 Test' in view() and '6 Save' in view(), 120)
+        save('first-run')
+        checks.append('a fresh install migrates config.json and opens the first-run wizard')
+        send(b'\x1b')
+        # One modem: the dashboard is its front panel, idle once the worker is ready.
+        wait(lambda:idle() and 'UI qualification' in view(), 120)
         save('dashboard')
-        assert '(.)' in view() and 'HS' in view() and 'ARQ' in view()
-        checks.append('dashboard displays actual idle worker and modem lamp columns')
-        send(b's')
-        # Settings open on the Modem view: a VIEW selector over a SETTING/VALUE
-        # table with fields shown by label (Echo, User, Transport), not key.
-        wait(lambda:'SETTINGS' in view() and 'VIEW' in view() and 'Echo' in view())
-        save('settings')
-        def choose_view(current, option, ready):
-            click(current)                      # open the VIEW selector
-            wait(lambda:'Advanced' in view())   # its option list is showing
-            click(option)
-            wait(ready)
-        choose_view('Modem','IAX2',lambda:'Register' in view() and 'User' in view())
-        save('settings-iax')
-        choose_view('IAX2','Route',lambda:'Transport' in view() and 'Register' not in view())
-        save('settings-route')
-        choose_view('Route','Modem',lambda:'Echo' in view() and 'Transport' not in view())
-        checks.append('settings screen loads live modem, IAX2 and routing values through the view selector')
-        click('Echo')
-        wait(lambda:'ECHO' in view())           # the editor label names the selected field
-        save('settings-selected')
-        click_input_after('ECHO')               # into the value editor beside its label
-        send(b'\x1b[H\x1b[3~')  # Home, Delete: replace the current Input value.
+        assert 'RECENT CALLS' in view() and 'HS' in view() and 'ARQ' in view() and 'STACK' not in view()
+        checks.append('dashboard displays the actual idle worker on a front panel with its lamps')
+        setup()
+        save('setup')
+        assert 'Phone line' in view() and 'S100' in view() and 'when idle' in view()
+        checks.append('setup opens on the front panel modem with grouped settings, AT equivalents and apply times')
+        for _ in range(6):                      # Right to Responses
+            send(b'\x1b[C');read(.15)
+        wait(lambda:'Echo commands (E)' in view())
+        save('setup-responses')
+        for _ in range(3):                      # CONNECT detail, Words, Quiet, then Echo
+            send(b'\x1b[B');read(.1)
+        send(b'\r')
+        wait(lambda:'applies now' in view() and 'AT E' in view())
+        send(b'\x1b[H\x1b[3~')  # Home, Delete: replace the current value
         type_text('0')
-        save('settings-editor')
-        click('Apply')
-        wait(lambda:re.search(r'Echo\s+(~ )?0\s',view()) is not None)
-        save('settings-applied')
-        click('Save profile')
-        profile=output/'instances/modem-1/profiles.json'
-        wait(lambda:profile.exists() and json.loads(profile.read_text()).get('profiles',{}).get('0',{}).get('echo') == 0)
-        checks.append('setting edited and saved through actual UI callbacks into worker profile')
-        click('Close')
-        wait(lambda:'UI qualification' in view() and 'ONLINE' in view())
+        save('setup-editor')
+        send(b'\r')
+        wait(lambda:'saved' in view() and profile.exists() and saved_echo() == 0)
+        save('setup-saved')
+        checks.append('setting edited in setup and written to the modem block of el-modem.toml')
+        send(b'\x1b')                           # Esc: back to the dashboard
+        wait(lambda:'UI qualification' in view() and idle())
         send(b't')
         wait(lambda:'ASCII TERMINAL' in view().upper())
         type_text('ATS0?')
@@ -164,28 +173,26 @@ def run(executable, output):
         wait(lambda:'APPLY: immediate' in view())
         type_text('AT&W0')
         send(b'\r')
-        wait(lambda:json.loads(profile.read_text()).get('profiles',{}).get('0',{}).get('echo') == 1)
+        wait(lambda:saved_echo() == 1)
         save('terminal-shared-setting')
         checks.append('Hayes terminal edits shared setting and persists it in live worker')
         send(b'\x1b[21~')  # F10 releases terminal rather than transmitting it.
         wait(lambda:'UI qualification' in view() and 'ASCII TERMINAL' not in view().upper())
-        send(b's')
-        wait(lambda:'SETTINGS' in view() and 'Echo' in view())
-        save('settings-after-terminal')
-        wait(lambda:re.search(r'Echo\s+(~ )?1\s',view()) is not None)
-        save('settings-echo-restored')
-        click('Close')
-        select_modem_action(4)  # fifth modem action: start/stop
-        wait(lambda:'OFFLINE' in view())
-        select_modem_action(3)  # fourth modem action: configure instance
-        wait(lambda:'/  CONNECTION' in view() and 'SIP port' in view())
-        save('instance-dialog')
-        assert 'SIP port' in view() and 'RTP port' in view() and '27232' in view()
-        click('Cancel')
-        wait(lambda:'UI qualification' in view() and 'OFFLINE' in view())
-        select_modem_action(4)
-        wait(lambda:'ONLINE' in view(),120)
-        checks.append('instance dialog displays actual ports; worker stops and restarts through dashboard')
+        setup(6)
+        wait(lambda:re.search(r'Echo commands \(E\)\s+1\s',view()) is not None)
+        save('setup-echo-restored')
+        send(b'\x1b')
+        wait(lambda:'UI qualification' in view() and idle())
+        send(b'p')              # P: power the modem off
+        wait(switched_off)
+        setup(5)                # Serial port: the modem's own port, written to the file (applies on restart)
+        wait(lambda:'Port type' in view() and 'Port speed (bps)' in view() and 'restart' in view())
+        save('setup-serial-port')
+        send(b'\x1b')
+        wait(lambda:'UI qualification' in view() and switched_off())
+        send(b'p')              # and back on
+        wait(idle,120)
+        checks.append('setup shows the modem\'s own port settings; worker stops and restarts through the dashboard')
         # Use Textual's explicit interrupt binding here. The lowercase quit
         # shortcut can be consumed by a focused menu/list widget on macOS,
         # leaving a successful UI run with a live process at teardown.

@@ -2,7 +2,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from audit_windows_install import audit, DRIVER_FILES, DRIVER_SCRIPTS
+from audit_windows_install import audit
 
 
 class WindowsInstallAuditTests(unittest.TestCase):
@@ -25,20 +25,19 @@ class WindowsInstallAuditTests(unittest.TestCase):
             (installed/'driver').mkdir();(installed/'driver/runner.log').write_bytes(b'private')
             self.assertEqual(audit(archive,installed)['extra'],['driver/runner.log'])
 
-    def test_explicit_driver_contents_only(self):
+    def test_directory_source_is_installed_file_for_file(self):
         with tempfile.TemporaryDirectory() as folder:
-            root=Path(folder);installed=root/'installed';installed.mkdir()
-            archive=root/'package.zip'
-            with zipfile.ZipFile(archive,'w') as data:data.writestr('modem/app',b'app')
-            (installed/'app').write_bytes(b'app')
-            driver=root/'driver';driver.mkdir();scripts=root/'scripts';scripts.mkdir()
-            (installed/'driver').mkdir()
-            for name in DRIVER_FILES+DRIVER_SCRIPTS:
-                payload=name.encode();source=driver if name in DRIVER_FILES else scripts
-                (source/name).write_bytes(payload);(installed/'driver'/name).write_bytes(payload)
-            self.assertTrue(audit(archive,installed,driver,scripts)['valid'])
-            (installed/'driver/other.pfx').write_bytes(b'key')
-            self.assertEqual(audit(archive,installed,driver,scripts)['extra'],['driver/other.pfx'])
+            root=Path(folder);installed=root/'installed';bundle=root/'bundle'
+            for base in (installed,bundle):
+                (base/'driver').mkdir(parents=True)
+                (base/'driver/VirtualSerial2um.dll').write_bytes(b'dll')
+                (base/'SHA256SUMS').write_bytes(b'sums')
+            (installed/'unins000.exe').write_bytes(b'generated')
+            self.assertTrue(audit(bundle,installed)['valid'])
+            (installed/'driver/wudf.cat').write_bytes(b'catalog')
+            self.assertEqual(audit(bundle,installed)['extra'],['driver/wudf.cat'])
+            (installed/'driver/wudf.cat').unlink();(installed/'driver/VirtualSerial2um.dll').write_bytes(b'other')
+            self.assertEqual(audit(bundle,installed)['changed'],['driver/virtualserial2um.dll'])
 
     def test_unsafe_or_duplicate_package_paths_fail(self):
         with tempfile.TemporaryDirectory() as folder:

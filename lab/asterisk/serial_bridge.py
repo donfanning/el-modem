@@ -26,9 +26,25 @@ import threading
 import time
 import tty
 
-from serial_port import (get_tty_baud, set_tty_baud, get_tty_character_format,
-                         set_tty_character_format)
+from serial_port import (SERIAL_TCP_BUFFER, get_tty_baud, set_tty_baud, get_tty_character_format,  # noqa: F401
+                         set_tty_character_format, small_buffers)
+
 from serial_metadata import encode_baud, encode_character_format, take_metadata_frames
+
+
+def connect_serial(host: str, port: int, timeout: float) -> socket.socket:
+    """create_connection, with the small buffers set before the connection's window is negotiated."""
+    last = None
+    for family, kind, proto, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        sock = small_buffers(socket.socket(family, kind, proto))
+        sock.settimeout(timeout)
+        try:
+            sock.connect(address)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last = exc
+    raise last if last is not None else OSError("no address for %s:%s" % (host, port))
 
 
 def _pump(tty_fd: int, sock: socket.socket, tty_closed, *, baud_sock=None,
@@ -164,7 +180,7 @@ def _pump(tty_fd: int, sock: socket.socket, tty_closed, *, baud_sock=None,
 def serve_pty_over_tcp(path: str, host: str, port: int, stop: threading.Event | None = None,
                        *, baud_control_port: int | None = None) -> threading.Thread:
     """Listen for raw serial; optionally mirror tty baud over a separate control port."""
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv = small_buffers(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, port))
     srv.listen(1)
@@ -188,6 +204,7 @@ def serve_pty_over_tcp(path: str, host: str, port: int, stop: threading.Event | 
                 conn, _ = srv.accept()
             except (socket.timeout, OSError):
                 continue
+            small_buffers(conn)
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
                 fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -239,7 +256,7 @@ def run_client(link: str, host: str, port: int, stop: threading.Event | None = N
                 time.sleep(0.1)
                 continue
             try:
-                sock = socket.create_connection((host, port), timeout=3)
+                sock = connect_serial(host, port, timeout=3)
             except OSError as exc:
                 print(f"serial bridge: modem not reachable ({exc}); retrying", file=sys.stderr, flush=True)
                 time.sleep(1.0)

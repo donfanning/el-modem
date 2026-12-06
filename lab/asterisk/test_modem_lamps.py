@@ -58,9 +58,7 @@ class Handover:
 
 
 class Realtime:
-    sums = {}
-    counts = {}
-    maxima = {}
+    values = {}             # RealtimeStats: one bounded sample ring per measurement (WorkerControl.health)
 
 
 class Session:
@@ -143,6 +141,45 @@ class LampTest(unittest.TestCase):
         status = [e for e in events if e.get("event") == "status"]
         self.assertTrue(status, "poll() must publish a status event")
         return status[-1]["value"]
+
+    # --- busy-out and the ARQ flash --------------------------------------
+
+    def test_busy_out_lights_oh_and_reports_busy(self):
+        dce = Dce(); dce.busy_out = True
+        control_sock, peer = socket.socketpair()
+        try:
+            control = WorkerControl(control_sock)
+            control.poll(dce, Serial(), None, None)
+            control.channel.close()
+            data = b""
+            while True:
+                chunk = peer.recv(65536)
+                if not chunk: break
+                data += chunk
+        finally:
+            peer.close()
+        value = [json.loads(l) for l in data.splitlines() if l][-1]["value"]
+        self.assertEqual(value["state"], "busy")
+        self.assertIs(value["lights"]["OH"], True)
+
+    def test_arq_flashes_when_lapm_resends(self):
+        from types import SimpleNamespace
+        link = SimpleNamespace(stats={"i_resent": 0})
+        engine = SimpleNamespace(v42_mode="lapm", v42_compression=False, bit_rate=14400, _v42=link)
+        session = SimpleNamespace(_auto=None, _v22=engine, negotiation_complete=True,
+                                  realtime=SimpleNamespace(values={}), call_measurements=None)
+        control_sock, peer = socket.socketpair()
+        try:
+            control = WorkerControl(control_sock)
+            control.poll(Dce(), Serial(), None, session)
+            first = control.arq_flash_until
+            link.stats["i_resent"] = 3
+            control.next_status = 0
+            control.poll(Dce(), Serial(), None, session)
+            self.assertEqual(first, 0.0, "no flash before anything was resent")
+            self.assertGreater(control.arq_flash_until, 0.0, "a resend starts a flash")
+        finally:
+            control.channel.close(); peer.close()
 
     # --- MR: registered to Asterisk, SIP or IAX ---------------------------
 
@@ -227,9 +264,9 @@ class LampTest(unittest.TestCase):
         self.assertEqual(silent, dict(TR=False, RTS=False, CTS=True))
 
     def test_unknown_signal_lines_stay_unknown(self):
-        # The pipe carries no signal lines. TR/RTS/CTS must report "not known"
-        # rather than a fabricated boolean. Driver presence is tracked
-        # separately and is not a substitute for any of them.
+        # A backend that reports no signal lines (TCP, say) must leave TR/RTS/CTS
+        # "not known" rather than a fabricated boolean. Driver presence is
+        # tracked separately and is not a substitute for any of them.
         lights = self.lamps(serial=Serial(present=True))["lights"]
         self.assertIsNone(lights["TR"])
         self.assertIsNone(lights["RTS"])
@@ -338,23 +375,23 @@ class DashboardLampTest(unittest.TestCase):
     """The mapping is the other half: poll() computing MR is no use if the
     dashboard renders None for it. Both halves have to hold."""
 
-    def test_no_lamp_is_left_hardcoded(self):
-        from pathlib import Path
-        import modem_tui
-        source = Path(modem_tui.__file__).read_text(encoding="utf-8")
-        line = next(l for l in source.splitlines() if "mapped={" in l)
-        for name in ("HS", "AA", "CD", "OH", "RD", "SD", "TR", "MR",
-                     "DC", "CS", "EC", "ARQ"):
+    def test_every_lamp_reads_the_worker_value(self):
+        from modem_dashboard import LAMPS, Node
+        self.assertEqual(LAMPS, ("HS", "AA", "CD", "OH", "RD", "SD", "TR", "MR", "DC", "CS", "EC", "ARQ"))
+        source = {"CS": "CTS"}
+        for name in LAMPS:
             with self.subTest(lamp=name):
-                self.assertIn(f"'{name}':", line)
-        # Nothing may be a bare None: that is what silently swallowed TR, and
-        # then HS, SYN and ARQ. RS/CS legitimately come from RTS/CTS.
-        self.assertNotIn(":None", line)
-        self.assertIn("'TR':lights.get('TR')", line)
-        self.assertIn("'DC':lights.get('DC')", line)
-        self.assertIn("'EC':lights.get('EC')", line)
-        self.assertNotIn("'RS':", line)
-        self.assertNotIn("'SYN':", line)
+                lit = Node(1, "modem-1", "Modem 1", running=True, state="idle",
+                           lights={source.get(name, name): True})
+                dark = Node(1, "modem-1", "Modem 1", running=True, state="idle",
+                            lights={source.get(name, name): False})
+                unknown = Node(1, "modem-1", "Modem 1", running=True, state="idle", lights={})
+                self.assertTrue(lit.lamp(name))
+                self.assertFalse(dark.lamp(name))
+                self.assertFalse(unknown.lamp(name))
+        # RS and SYN were replaced by DC and EC on the owner's panel.
+        self.assertNotIn("RS", LAMPS)
+        self.assertNotIn("SYN", LAMPS)
 
 
 class PresentedPortTest(unittest.TestCase):

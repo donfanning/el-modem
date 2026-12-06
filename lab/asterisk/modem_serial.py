@@ -61,13 +61,13 @@ class DriverSerial:
     def signals(self):
         bits=self.remote()
         return dict(TR=bool(bits & termios.TIOCM_DTR),RTS=bool(bits & termios.TIOCM_RTS),CTS=bool(bits & termios.TIOCM_CTS))
-    def update_lines(self,carrier,ring,ready,hardware,backlog=0,*,rts_flow=None,cts_flow=None):
+    def update_lines(self,carrier,ring,ready,hardware,backlog=0,*,rts_flow=None,cts_flow=None,dsr=None):
         # Receiver backpressure controls peer CTS; RTS controls output flushing.
         gate_rts = bool(hardware if rts_flow is None else (hardware or rts_flow))
         gate_cts = bool(hardware if cts_flow is None else (hardware or cts_flow))
         cts=ready and (not gate_cts or backlog < 40960)
         mask=termios.TIOCM_CAR|termios.TIOCM_DSR|termios.TIOCM_CTS|termios.TIOCM_RNG
-        value=(termios.TIOCM_CAR if carrier else 0)|(termios.TIOCM_DSR if ready else 0)|(termios.TIOCM_RNG if ring else 0)|(termios.TIOCM_CTS if cts else 0)
+        value=(termios.TIOCM_CAR if carrier else 0)|(termios.TIOCM_DSR if (ready if dsr is None else dsr) else 0)|(termios.TIOCM_RNG if ring else 0)|(termios.TIOCM_CTS if cts else 0)
         fcntl.ioctl(self.fd,SET_REMOTE,(mask<<16)|value)
         self.hardware=gate_rts
     def output_pending(self):

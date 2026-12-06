@@ -12,34 +12,6 @@ def serial_backend_choices(platform=None):
     if platform.startswith('linux'):return ('driver','pty','tcp','device')
     return ('pty','tcp','device')
 
-SETTING_LABELS={
-    'network.trunk':'Transport',
-    'sip.server':'Server','sip.port':'Port','sip.user':'User','sip.password':'Password',
-    'sip.registrar':'Registrar','sip.caller_number':'Caller ID','sip.contact_host':'Contact host',
-    'iax.server':'Server','iax.port':'Port','iax.user':'User','iax.password':'Password',
-    'iax.caller_number':'Caller ID','iax.register':'Register',
-    'sip.bind_host':'Bind address','sip.bind_port':'SIP port',
-    'sip.media_host':'Media address','sip.media_port':'RTP port',
-    'modem.modulation':'Standard','modem.automatic':'Automode',
-    'modem.min_rate':'Minimum rate','modem.max_rate':'Maximum rate',
-    'modem.error_control':'Error control','modem.compression':'Compression',
-    'recording.enabled':'Recording','recording.seconds':'Limit (seconds)',
-    'serial.backend':'Port type','serial.device':'Device','serial.tcp_port':'TCP port',
-    'serial.baud':'Baud rate','instance.name':'Name',
-}
-SIP_NETWORK_FIELDS={'sip.contact_host','sip.bind_host','sip.bind_port','sip.media_host','sip.media_port'}
-
-def setting_label(name):
-    if name in SETTING_LABELS:return SETTING_LABELS[name]
-    if name.startswith('dsp.') or name.startswith('runtime.'):
-        return name.split('.',1)[1].replace('_',' ').title()
-    if name.startswith('modem.'):
-        return name.split('.',1)[1].replace('_',' ').title()
-    if name.startswith('network.'):
-        return name.split('.',1)[1].replace('_',' ').title()
-    if name.startswith('s') and name[1:].isdigit():return f'S-register {name[1:]}'
-    return name.replace('_',' ').replace('.',' / ').title()
-
 class AsciiBuffer:
     def __init__(self,limit=1000): self.lines=[''];self.limit=limit
     def feed(self,data):
@@ -71,118 +43,6 @@ class Confirm(ModalScreen):
         event.stop()
         self.dismiss()
         if event.button.id=='yes':self.callback()
-
-class InstanceDialog(ModalScreen):
-    def __init__(self,spec,callback):super().__init__();self.spec=spec;self.callback=callback
-    def compose(self):
-        serial_options=serial_backend_choices()
-        with Vertical(id='instance-window'):
-            yield Static(f'{self.spec.name.upper()}  /  CONNECTION',id='instance-title')
-            yield Static('Stop modem to edit endpoints.',id='instance-note')
-            labels={'name':'Name','sip_host':'SIP bind','sip_port':'SIP port',
-                    'media_host':'Media bind','media_port':'RTP port',
-                    'serial_port':'TCP port','serial_device':'Serial device','serial_baud':'Baud'}
-            for name in ('name','sip_host','sip_port','media_host','media_port','serial_port','serial_device','serial_baud'):
-                with Horizontal(classes='field'):
-                    yield Label(labels[name])
-                    yield Input(str(getattr(self.spec,name,'')),id=name)
-            current=self.spec.serial if self.spec.serial in serial_options else serial_options[0]
-            with Horizontal(classes='field'):
-                yield Label('serial')
-                yield Select([(x,x) for x in serial_options],value=current,id='serial',allow_blank=False)
-            yield Static('',id='error')
-            with Horizontal():yield Button('Save',id='save');yield Button('Cancel',id='cancel')
-    def on_button_pressed(self,event):
-        event.stop()
-        if event.button.id=='cancel':self.dismiss();return
-        try:
-            changes={name:self.query_one('#'+name,Input).value for name in ('name','sip_host','sip_port','media_host','media_port','serial_port','serial_device','serial_baud')}
-            for name in ('sip_port','media_port','serial_port','serial_baud'):changes[name]=int(changes[name])
-            changes['serial']=self.query_one('#serial',Select).value
-            self.callback(changes);self.dismiss()
-        except (ValueError,OSError) as exc:self.query_one('#error',Static).update(str(exc))
-
-class SettingsScreen(ModalScreen):
-    BINDINGS=[('escape','back','Back')]
-    def __init__(self,ident,category='modem'):super().__init__();self.ident=ident;self.rows={};self.visible_names=[];self.initial_category=category
-    def compose(self):
-        with Vertical(id='settings-window'):
-            yield Static(f'{self.ident.upper()}  /  SETTINGS',id='settings-title')
-            with Horizontal(id='settings-toolbar'):
-                yield Static('VIEW',id='category-label')
-                yield Select([('Modem','modem'),('SIP','sip'),('IAX2','iax'),
-                              ('Route','routing'),('Advanced','advanced')],
-                             value=self.initial_category,allow_blank=False,id='category')
-            yield DataTable(id='settings')
-            with Horizontal(id='field-editor'):
-                yield Label('VALUE',id='value-label')
-                yield Input(id='value',placeholder='Select a setting')
-            yield Static('Choose a field',id='field-status')
-            with Horizontal():
-                yield Button('Apply',id='apply');yield Button('Save profile',id='save');yield Button('Close',id='back')
-    def on_mount(self):
-        self.query_one(DataTable).add_columns('SETTING','VALUE');self.query_one(DataTable).cursor_type='row';self.refresh_settings()
-    def refresh_settings(self):self.app.command(self.ident,'settings',self.load_rows)
-    def load_rows(self,rows):self.rows={x['name']:x for x in rows};self.render_rows()
-    def render_rows(self):
-        # The settings response can arrive after the dialog has been closed. The
-        # callback then runs against a screen that no longer has its table, and
-        # the resulting NoMatches escapes the tick loop and takes the dashboard
-        # down. A closed screen simply has nothing left to draw.
-        from textual.css.query import NoMatches
-        try: table=self.query_one(DataTable)
-        except NoMatches: return
-        selected_before=(self.visible_names[table.cursor_row]
-                         if table.row_count and table.cursor_row<len(self.visible_names) else None)
-        table.clear()
-        self.visible_names=[]
-        category=self.query_one('#category',Select).value
-        for name,row in self.rows.items():
-            if category=='modem' and not (name.startswith('modem.') or name.startswith('s') and name[1:].isdigit()):continue
-            if category=='sip' and (not name.startswith('sip.') or name in SIP_NETWORK_FIELDS):continue
-            if category=='iax' and not name.startswith('iax.'):continue
-            if category=='routing' and name!='network.trunk':continue
-            if category=='advanced' and not (name.startswith(('dsp.','runtime.','recording.','serial.','instance.'))
-                                             or name in SIP_NETWORK_FIELDS):continue
-            shown=str(row['value'])
-            if name=='network.trunk':shown={'0':'SIP','1':'IAX2'}.get(shown,shown)
-            if row['secret']:shown='SET' if row['value'] else 'NOT SET'
-            elif len(shown)>44:shown=shown[:41]+'...'
-            state='~ ' if str(row['active'])!=str(row['value']) else ''
-            table.add_row(setting_label(name),state+shown,key=name)
-            self.visible_names.append(name)
-        if table.row_count:
-            row=self.visible_names.index(selected_before) if selected_before in self.visible_names else 0
-            table.move_cursor(row=row)
-        else:
-            self.query_one('#value',Input).value=''
-            self.query_one('#field-status',Static).update('No settings in this view')
-    def on_select_changed(self,event):
-        if self.rows:self.render_rows()
-    def selected(self):
-        table=self.query_one(DataTable)
-        if not table.row_count:raise ValueError('select a setting')
-        return self.visible_names[table.cursor_row]
-    def on_data_table_row_highlighted(self,event):
-        name=str(event.row_key.value)
-        if name in self.rows:
-            row=self.rows[name]
-            field=self.query_one('#value',Input);field.password=row['secret']
-            field.placeholder='Enter new password' if row['secret'] else 'Enter value'
-            field.value='' if row['secret'] else str(row['value'])
-            active=str(row['active']);configured=str(row['value'])
-            timing={'immediate':'Now','idle':'When idle','restart':'After restart'}.get(row['apply'],row['apply'])
-            pending=' | pending' if active!=configured else ''
-            self.query_one('#value-label',Label).update(setting_label(name).upper())
-            self.query_one('#field-status',Static).update(f'{timing}{pending}')
-    def on_button_pressed(self,event):
-        event.stop()
-        if event.button.id=='back':self.action_back()
-        elif event.button.id=='save':self.app.command(self.ident,'save',lambda _:self.app.notify('Profile saved'))
-        elif event.button.id=='apply':
-            try:self.app.command(self.ident,'set',lambda _:self.refresh_settings(),name=self.selected(),value=self.query_one('#value',Input).value)
-            except ValueError as exc:self.app.notify(str(exc),severity='error')
-    def action_back(self):self.app.pop_screen()
 
 class TelephonySetupScreen(ModalScreen):
     """Small per-modem Asterisk setup flow; account secrets stay in the profile."""
@@ -475,7 +335,9 @@ class TelephonySetupScreen(ModalScreen):
         event.stop()
         if event.button.id=='close':self.action_back()
         elif event.button.id=='refresh':self.refresh_account()
-        elif event.button.id=='sip':self.app.push_screen(SettingsScreen(self.ident,'sip'))
+        elif event.button.id=='sip':
+            from modem_setup import SetupScreen               # the editor opens on Phone line, this modem
+            self.app.push_screen(SetupScreen(self.app.supervisor.toml,self.ident))
         elif event.button.id=='save-map':
             try:self.save_map()
             except (ValueError,OSError,TypeError) as exc:self.query_one('#provision-status',Static).update(str(exc))
@@ -545,21 +407,55 @@ class TerminalScreen(Screen):
     def action_hangup(self):self.app.destructive(self.ident,lambda:self.app.command(self.ident,'hangup'))
     def action_close(self):self.app.command(self.ident,'terminal.close',lambda _:self.app.pop_screen())
 
+
+class DialPrompt(ModalScreen):
+    """F2: one line for the number, Enter dials, Esc cancels."""
+    BINDINGS=[Binding('escape','cancel','Cancel')]
+    def __init__(self,number,callback):super().__init__();self.number=number;self.callback=callback
+    def compose(self):
+        with Vertical(id='dial-window'):
+            yield Static('DIAL  number, then Enter; Esc cancels',id='dial-title')
+            yield Input(self.number,id='dial-number',placeholder='number or extension')
+    def on_mount(self):self.query_one('#dial-number',Input).focus()
+    def on_input_submitted(self,event):
+        number=event.value.strip()
+        self.dismiss()
+        if number:self.callback(number)
+    def action_cancel(self):self.dismiss()
+
+class TextPanel(ModalScreen):
+    BINDINGS=[Binding('escape,f10,enter,q,f1','dismiss_panel','Close')]
+    def __init__(self,title,rows,width=78):super().__init__();self.title_text=title;self.rows=rows;self.width=width
+    def compose(self):
+        from modem_dashboard import frame
+        yield Static(frame(self.title_text,self.rows,self.width),id='text-panel')
+    def action_dismiss_panel(self):self.dismiss()
+
+class ListScreen(Screen):
+    """F6 call history and F7 event log, full screen. Esc goes back."""
+    BINDINGS=[Binding('escape,f10,f6,f7','app.pop_screen','Back')]
+    def __init__(self,title,rows):super().__init__();self.title_text=title;self.rows=rows
+    def compose(self):yield Static('',id='view')
+    def on_mount(self):self.redraw()
+    def on_resize(self,event):self.redraw()
+    def redraw(self):
+        from datetime import datetime
+        from modem_dashboard import render_list
+        self.query_one('#view',Static).update(render_list(self.title_text,self.rows,datetime.now(),
+                                                          self.size.width or 80,self.size.height or 25))
+
 class ModemApp(App):
+    """The dashboard. One modem: its front panel. Two or more: a rack of nodes, and Enter opens a node's front
+    panel. It shows state and acts on calls; F8 leads to configuration."""
     TITLE='EL-MODEM'
     CSS='''
     Screen { background: #080d08; color: #c4d7b2; }
     Footer { background: #152315; color: #b9ca9d; }
-    #masthead { height: 1; padding: 0 1; color: #f3c969; }
-    #workarea { height: 1fr; margin: 0 1; }
-    #stack, #context { border: ascii $success; padding: 0 1; }
-    #stack { width: 2fr; }
-    #context { width: 1fr; margin-left: 1; }
-    #stack-title, #context-title { height: 1; color: #f3c969; text-style: bold; }
-    #modems { height: 1fr; overflow-y: auto; }
-    #menu { height: 1fr; }
-    #help { height: 1; padding: 0 1; color: #f3c969; }
-    #details { height: 2; color: #ef9a8d; }
+    #view { width: 1fr; height: 1fr; }
+    #setup-menu, #text-panel { width: auto; height: auto; background: #101810; }
+    #dial-window { width: 50; height: auto; padding: 1 2; border: ascii $warning; background: #101810; }
+    #dial-title { height: 1; color: #f3c969; }
+    #dial-number { height: 3; }
     #term-head { height: 3; padding: 0 1; color: #f3c969; border: ascii $success; }
     #terminal { height: 1fr; border: ascii $success; padding: 0 1; color: #c4d7b2; }
     #terminal-output { width: 1fr; height: auto; color: #c4d7b2; }
@@ -580,8 +476,6 @@ class ModemApp(App):
     #field-status { height: 1; color: #8fa17e; }
     # Textual's Input draws a tall border. At height 1 both rows are border and
     # the text has nowhere to render, so the field looked empty and untypable.
-    # Keep the normal height and put the label beside the field instead, which
-    # is what brings the dialog back inside its own window.
     #settings-window Input, #instance-window Input { height: 3; }
     #instance-window .field { height: 3; }
     #instance-note { height: 1; color: #8fa17e; }
@@ -598,58 +492,93 @@ class ModemApp(App):
     #provision-window .field Input { width: 1fr; height: 3; }
     #provision-window Button, #settings-window Button, #instance-window Button, #confirm-window Button { margin: 0 1; }
     '''
-    BINDINGS=[Binding('ctrl+c','interrupt',show=False,priority=True),('q','quit_checked','Quit'),('n','create','New modem'),('s','settings','Settings'),('t','terminal','Terminal'),('h','hangup','Hang up')]
-    def __init__(self,supervisor):super().__init__();self.supervisor=supervisor;self.callbacks={}
-    def compose(self):
-        yield Static('',id='masthead')
-        with Horizontal(id='workarea'):
-            with VerticalScroll(id='stack'):
-                yield Static(' MODEM STACK',id='stack-title')
-                yield Static('',id='modems')
-            with Vertical(id='context'):
-                yield Static(' SYSTEM ACTIONS',id='context-title')
-                yield Static('',id='menu')
-        yield Static('',id='details')
-        yield Static('[Enter] act on >  [Esc] up a level  [↑/↓] move >  [Tab] switch pane  [N] add  [Q] quit',id='help')
-        yield Footer()
+    BINDINGS=[Binding('ctrl+c','interrupt',show=False,priority=True),
+              Binding('f1,question_mark','help','Help'),Binding('f2,d','dial','Dial'),
+              Binding('f3,a','answer','Answer'),Binding('f4,b','busy','Busy'),
+              Binding('f5,t','terminal','Terminal'),Binding('f6,c','calls','Calls'),Binding('f7,l','log','Log'),
+              Binding('f8,s','setup','Setup'),Binding('f9,h','hangup','Hang up'),Binding('f10,escape','back','Back'),
+              Binding('q','quit_checked','Quit'),Binding('p','power','Power'),Binding('n','create','New modem'),
+              Binding('enter','open','Open'),Binding('up,k','move(-1)',show=False),Binding('down,j','move(1)',show=False),
+              Binding('left,pageup','flip(-1)',show=False),Binding('right,pagedown','flip(1)',show=False),
+              ]+[Binding(str(i),f'pick({i})',show=False) for i in range(1,10)]
+    def __init__(self,supervisor):
+        super().__init__();self.supervisor=supervisor;self.callbacks={}
+        self.selected_ident=None;self.panel_open=False
+    @property
+    def selected_row(self):
+        """The selection is a modem, not a row: adding or removing another modem never moves it to a neighbour."""
+        ids=[s.id for s in self.supervisor.specs]
+        if self.selected_ident not in ids:
+            self.selected_ident=ids[0] if ids else None
+        return ids.index(self.selected_ident) if self.selected_ident in ids else 0
+    @selected_row.setter
+    def selected_row(self,row):
+        ids=[s.id for s in self.supervisor.specs]
+        self.selected_ident=ids[max(0,min(len(ids)-1,row))] if ids else None
+    def compose(self):yield Static('',id='view')
     def on_mount(self):
         self.dashboard=self.screen
-        self.dashboard_widgets={w.id:w for w in self.dashboard.query('*') if w.id}
-        self.dashboard_table=self.dashboard_widgets['modems']
-        self.details=self.dashboard_widgets['details']
-        # The action menu has two levels. The system menu is the default because a
-        # modem is not being acted on until you choose one; Enter enters the
-        # modem's own actions, Escape steps back out to the system menu.
-        self.menu_level='system';self.focus_pane='right';self.modem_row=0;self.menu_row=0
-        self.set_interval(.1,self.tick);self.set_interval(1,self.clock_tick);self.tick();self.clock_tick()
+        self.view=self.query_one('#view',Static)
+        self.set_interval(.1,self.tick);self.tick()
+        self.call_after_refresh(self.offer_first_run)
+    FIRST_RUN=True          # tests of the dashboard itself turn the first-run wizard off
+    def offer_first_run(self,ident=None):
+        """A modem nobody has set up (no line, nothing saved): el-modem setup's first run, once per start."""
+        if not self.FIRST_RUN:return
+        if getattr(self.supervisor,'mode','json')!='toml' or not self.supervisor.toml.exists():return
+        import config_file
+        from modem_setup import WizardScreen,needs_first_run
+        ident=ident or self.selected()
+        if ident is None or ident in getattr(self,'_first_run_offered',set()):return
+        self._first_run_offered=getattr(self,'_first_run_offered',set())|{ident}
+        try:config=config_file.load(self.supervisor.toml)
+        except (OSError,ValueError):return
+        if needs_first_run(config,ident):
+            self.push_screen(WizardScreen(self.supervisor.toml,ident,on_done=self.after_first_run))
+    def after_first_run(self,ident,saved):
+        """Its line and port changed: a running modem restarts to take them up."""
+        if not saved:return
+        if ident in self.supervisor.workers:
+            def restart():
+                self.supervisor.stop(ident);self.supervisor.start(ident)
+            self.guard(restart)
+        self.notify(f'{ident} set up')
     def on_resize(self,event):
-        # The initial mount tick can run before Textual has distributed the
-        # horizontal fr widths. Re-render cards after layout so the lamp row
-        # is sized for the actual pane, not the transient mount width.
-        table=getattr(self,'dashboard_table',None)
-        if table is not None and table.is_mounted:
-            self.call_after_refresh(self.tick)
-    def clock_tick(self):
-        from datetime import datetime
-        masthead=self.dashboard_widgets.get('masthead')
-        if not (masthead and masthead.is_mounted):return
-        # Pad between the two halves so the clock sits flush at the right edge
-        # of the current terminal width, instead of a fixed column that drifts.
-        left='EL-MODEM  |  DSP MODEM POOL'
-        right=datetime.now().strftime('%d-%b-%Y %H:%M:%S')
-        gap=max(1,self.size.width-2-len(left)-len(right))
-        masthead.update(left+' '*gap+right)
-    def check_action(self, action, parameters):
-        if isinstance(self.screen,TerminalScreen) and action in ('quit_checked','create','settings','terminal','hangup'):
-            return False
-        return True
+        if getattr(self,'view',None) is not None and self.view.is_mounted:self.call_after_refresh(self.redraw)
+    # The dashboard's own keys. On any other screen (a dialog, the terminal, a list) they are not commands: a letter
+    # typed there must not switch a modem off. Other actions, such as a list's Esc (app.pop_screen), still run.
+    DASHBOARD_ACTIONS=frozenset({'help','dial','busy','answer','terminal','calls','log','setup','hangup','back',
+                                 'quit_checked','power','create','open','move','flip','pick'})
+    def check_action(self,action,parameters):
+        if action not in self.DASHBOARD_ACTIONS:return True
+        return self.screen is getattr(self,'dashboard',self.screen)
+    # --------------------------------------------------------------- model
+    def nodes(self):
+        from modem_dashboard import Node
+        out=[]
+        for i,spec in enumerate(self.supervisor.specs,1):
+            try:name=self.supervisor.effective(spec).name
+            except (ValueError,OSError,TypeError):name=spec.name
+            node=Node.from_supervisor(i,spec,self.supervisor.states.get(spec.id),spec.id in self.supervisor.workers,
+                                      self.supervisor.calls(spec.id))
+            node.name=name;out.append(node)
+        return out
+    @property
+    def multi(self):return len(self.supervisor.specs)>1
+    def selected(self):
+        if not self.supervisor.specs:raise ValueError('add a modem first (N)')
+        return self.supervisor.specs[self.selected_row].id
+    def guard(self,action):
+        try:action()
+        except (ValueError,OSError) as exc:self.notify(str(exc),severity='error')
+    # --------------------------------------------------------------- worker traffic and drawing
     def command(self,ident,action,callback=None,**fields):
         try:
             request=self.supervisor.request(ident,action,**fields);self.callbacks[request]=(callback,__import__('time').monotonic()+5)
         except (ValueError,OSError,BufferError) as exc:self.notify(str(exc),severity='error')
     def tick(self):
-        self.supervisor.poll()
         import time
+        self.supervisor.poll()
         for request,(callback,deadline) in list(self.callbacks.items()):
             response=self.supervisor.responses.pop(request,None)
             if response is not None:
@@ -662,185 +591,157 @@ class ModemApp(App):
         for ident,data in self.supervisor.events:
             if isinstance(self.screen,TerminalScreen) and self.screen.ident==ident:self.screen.data(bytes.fromhex(data))
         self.supervisor.events.clear()
-        if not self.dashboard_table.is_mounted:return
-        cards=[]; self.visible_ids=[]
-        # One bordered box per modem so several modems stay visually separate.
-        # At narrow terminal widths, split the 12 lamps into rows that fit;
-        # otherwise the fixed 60-column row overflows the two-thirds stack pane.
-        # The card's rules and side borders must fit inside the widget's border
-        # and padding, hence the six-column allowance below.
-        inner=max(37,self.dashboard_widgets['stack'].size.width-6)
-        rule='+'+'-'*inner+'+'
-        for spec in self.supervisor.specs:
-            state=self.supervisor.states.get(spec.id,{})
-            lights=state.get('lights',{})
-            names=('HS','AA','CD','OH','RD','SD','TR','MR','DC','CS','EC','ARQ')
-            # Owner-selected twelve-slot panel: RS -> DC, SYN -> EC.
-            # Retain ARQ alongside EC; both report negotiated error control.
-            mapped={'HS':lights.get('HS'),'AA':lights.get('AA'),'CD':lights.get('CD'),'OH':lights.get('OH'),'RD':lights.get('RD'),'SD':lights.get('SD'),'TR':lights.get('TR'),'MR':lights.get('MR'),'DC':lights.get('DC'),'CS':lights.get('CTS'),'EC':lights.get('EC'),'ARQ':lights.get('ARQ')}
-            # Three states: (*) on, ( ) off, (.) not reported. The third state
-            # matters: a modem that failed to start must not look identical
-            # to a healthy idle one.
-            lamp=lambda n:'(*)' if mapped[n] is True else '( )' if mapped[n] is False else '(.)'
-            if inner>=62:
-                # Wide layout: fixed 5-column slots, 12 indicators per row.
-                lamps=''.join(f' {lamp(n)} ' for n in names)
-                labels=''.join(f' {n}  ' for n in names)
-                indicator_rows=[lamps,labels]
-            else:
-                # Compact layout: use six columns when they fit, otherwise
-                # three rows of four. ARQ takes one extra column, so the
-                # narrowest card must not truncate the final indicator.
-                columns=6 if inner>=40 else 4
-                indicator_rows=[' '.join(f'{lamp(n)}{n}' for n in names[start:start+columns])
-                                for start in range(0,len(names),columns)]
-            try: name=self.supervisor.effective(spec).name
-            except (ValueError,OSError,TypeError): name=spec.name
-            self.visible_ids.append(spec.id)
-            idx=len(self.visible_ids);focus='>' if self.focus_pane=='left' and idx-1==self.modem_row else ' '
-            call=state.get('call') or {}
-            running=spec.id in self.supervisor.workers
-            availability=('STARTING' if running and state.get('state')=='starting' else
-                          'ONLINE' if running else 'OFFLINE')
-            rows=[f"{focus} [{idx}/{len(self.supervisor.specs)}] {name} | {state.get('port') or state.get('serial','')} | "
-                  f"Ext {state.get('extension','—')} | {state.get('registration','unknown').upper()} | "
-                  f"{availability}",
-                  *indicator_rows,
-                  f"DSP {state.get('health',{}).get('mean_dsp_ms','—')} ms   Owner {state.get('owner','—')}   "
-                  f"{call.get('speed','')}"]
-            if inner<62:
-                rows[0:1]=[f"{focus} [{idx}/{len(self.supervisor.specs)}] {name}",
-                           f"{state.get('port') or state.get('serial','')} Ext {state.get('extension','—')} | "
-                           f"{state.get('registration','unknown').upper()} | "
-                           f"{'START' if availability=='STARTING' else 'ON' if running else 'OFF'}"]
-            rows=[r[:inner-2] for r in rows]
-            self.card_stride=len(rows)+3 # top/bottom rules plus separator before next card
-            cards.append(rule+''.join('\n| '+r.ljust(inner-2)+' |' for r in rows)+'\n'+rule)
-        self.dashboard_table.update('\n'.join(cards) if cards else '  No modem instances. Press N to add one.')
-        # 'Settings' edits live modem values; 'Instance' edits name/port/baud and
-        # needs the modem stopped. Distinct labels so they are not confusable.
-        selected=self.visible_ids[min(self.modem_row,len(self.visible_ids)-1)] if self.visible_ids else None
-        start_label='Stop' if selected in self.supervisor.workers else 'Start'
-        actions=(['Settings','Terminal','Statistics','Instance','Start / Stop','Hang up','Remove','Telephony setup'],['Add modem','Save config','Load config','Background','Quit'])
-        actions=(['Settings','Terminal','Statistics','Instance',f'{start_label} modem','Hang up','Remove','Telephony setup'],actions[1])
-        labels=actions[0] if self.in_modem_menu() else actions[1]
-        self.dashboard_widgets['context-title'].update(' MODEM ACTIONS' if self.in_modem_menu() else ' SYSTEM ACTIONS')
-        # Only mark the pane that actually has the keyboard. Up/Down moves modem_row
-        # while the left pane is focused and menu_row while the right pane is,
-        # so a marker on the unfocused menu just sat frozen on one entry.
-        marker='>' if self.focus_pane=='right' else ' '
-        self.dashboard_widgets['menu'].update('\n'.join((marker if i==self.menu_row else ' ')+f' {i+1}. {item}' for i,item in enumerate(labels)))
-        self.dashboard_widgets['stack'].border_title='FOCUS' if self.focus_pane=='left' else 'MODEMS'
-        self.dashboard_widgets['context'].border_title='FOCUS' if self.focus_pane=='right' else 'ACTIONS'
-        self.modem_row=min(self.modem_row,max(0,len(self.visible_ids)-1))
-        if self.visible_ids:
-            ident=self.visible_ids[self.modem_row]
-            self.details.update(self.supervisor.states.get(ident,{}).get('error',''))
-    def on_key(self,event):
-        if isinstance(self.screen,TerminalScreen):return
-        if event.key=='tab':
-            # Tab is the only pane switch. Up/Down always moves the marker in
-            # whichever pane holds focus, so the arrow keys mean the same thing
-            # in both panes instead of only when an "actions" menu is showing.
-            event.stop();event.prevent_default();self.focus_pane='right' if self.focus_pane=='left' else 'left';self.tick()
-        elif event.key in ('up','down'):
-            event.stop();event.prevent_default()
-            if self.focus_pane=='left':self.modem_row=max(0,min(len(self.supervisor.specs)-1,self.modem_row+(-1 if event.key=='up' else 1)))
-            else:self.menu_row=max(0,min(self.menu_count()-1,self.menu_row+(-1 if event.key=='up' else 1)))
-            self.tick()
-            if self.focus_pane=='left':self.dashboard_widgets['stack'].scroll_to(y=self.modem_row*getattr(self,'card_stride',7),animate=False)
-        elif event.key=='escape':
-            # Climb one level: out of the modem's actions, back to the system
-            # menu at the top. Escape is already at the top and does nothing,
-            # and it never stops a running modem.
-            event.stop();event.prevent_default()
-            if self.menu_level=='modem':
-                self.menu_level='system';self.focus_pane='right';self.menu_row=0
-            self.tick()
-        elif event.key=='enter':
-            # Enter acts on whatever the marker is on: a modem in the stack
-            # opens its actions, an entry in the menu runs that action.
-            event.stop();event.prevent_default()
-            if self.focus_pane=='left':
-                self.menu_level='modem';self.focus_pane='right';self.menu_row=0
-            else:
-                self.activate_menu()
-            self.tick()
-        elif self.focus_pane=='left' and event.character and event.character in '12345678':
-            self.menu_row=int(event.character)-1;self.activate_menu()
-    def menu_count(self):
-        """How many entries the action menu currently offers."""
-        return 8 if self.in_modem_menu() else 5
-    def in_modem_menu(self):
-        """True once Enter has moved from the system menu into the modem's actions."""
-        return self.menu_level=='modem' and bool(self.visible_ids)
-    def activate_menu(self):
-        if not self.in_modem_menu():
-            (self.action_create,self.save_config,self.load_config,self.background,self.action_quit_checked)[self.menu_row]()
+        self.redraw()
+    def redraw(self):
+        from datetime import datetime
+        from modem_dashboard import render_panel,render_rack,render_welcome
+        view=getattr(self,'view',None)
+        if view is None or not view.is_mounted:return
+        w,h=self.dashboard.size.width or 80,self.dashboard.size.height or 25
+        now=datetime.now();nodes=self.nodes();log=list(self.supervisor.log)
+        layout=getattr(self.supervisor,'display',{}).get('lamps','classic')
+        if not nodes:
+            view.update(render_welcome(now,w,h));return
+        if self.multi and not self.panel_open:
+            view.update(render_rack(nodes,self.selected_row,log,now,w,h,layout))
         else:
-            actions=(self.action_settings,self.action_terminal,self.show_statistics,self.configure_selected,self.toggle_selected,self.action_hangup,self.remove_selected,self.action_telephony_setup)
-            if self.visible_ids:actions[self.menu_row]()
-    def selected(self):
-        if not self.supervisor.specs:raise ValueError('create a modem first')
-        self.modem_row=min(self.modem_row,len(self.supervisor.specs)-1)
-        return self.supervisor.specs[self.modem_row].id
-    def save_config(self):self.supervisor.save();self.notify('Configuration saved')
-    def load_config(self):
-        import json
-        from modem_supervisor import ModemSpec
-        if self.supervisor.workers:
-            self.notify('Stop all modem workers before reloading configuration',severity='warning');return
-        try:
-            data=json.loads(self.supervisor.path.read_text())
-            if data.get('schema')!=1:raise ValueError('unsupported configuration schema')
-            old=self.supervisor.specs
-            self.supervisor.specs=[ModemSpec(**item).validate() for item in data['modems']]
-            try:self.supervisor.validate()
-            except BaseException:self.supervisor.specs=old;raise
-            self.notify('Configuration loaded')
-        except (OSError,ValueError,TypeError,KeyError) as exc:self.notify(f'Configuration not loaded: {exc}',severity='error')
-    def background(self):self.notify('Use Ctrl-Z in the launching terminal to background the process')
-    def show_statistics(self):
-        state=self.supervisor.states.get(self.selected(),{})
-        self.push_screen(Confirm(f"Statistics: {state.get('state','unknown')} | {state.get('call') or 'No active call'} | {state.get('health') or 'No DSP metrics'}",lambda:None))
-    def configure_selected(self):
-        ident=self.selected()
-        if ident in self.supervisor.workers:raise ValueError('stop the modem before changing its instance configuration')
-        spec=next(s for s in self.supervisor.specs if s.id==ident)
-        self.push_screen(InstanceDialog(self.supervisor.effective(spec),lambda changes:self.configure_spec(spec,changes)))
+            view.update(render_panel(nodes[self.selected_row],log,now,w,h,len(nodes) if self.multi else None,layout))
+    # --------------------------------------------------------------- navigation
+    def action_move(self,step):
+        if self.multi and not self.panel_open:
+            self.selected_row=self.selected_row+step;self.redraw()
+    def action_flip(self,step):
+        if self.multi:self.selected_row=(self.selected_row+step)%len(self.supervisor.specs);self.redraw()
+    def action_pick(self,number):
+        if self.multi and number<=len(self.supervisor.specs):self.selected_row=number-1;self.redraw()
+    def action_open(self):
+        if self.multi:self.panel_open=True;self.redraw()
+    def action_back(self):
+        if self.multi and self.panel_open:self.panel_open=False;self.redraw()
+        else:self.action_quit_checked()
+    # --------------------------------------------------------------- acting on the selected modem
+    def action_dial(self):
+        def ask():
+            ident=self.selected()
+            state=self.supervisor.states.get(ident,{})
+            if state.get('state')!='idle':raise ValueError('the modem is not idle')
+            if state.get('owner') in ('external','dashboard'):raise ValueError('a terminal program holds the port; dial from there')
+            last=(list(self.supervisor.calls(ident)) or [{}])[-1].get('number','') if self.supervisor.calls(ident) else ''
+            self.push_screen(DialPrompt(last,lambda number:self.command(ident,'dial',number=number)))
+        self.guard(ask)
+    def action_busy(self):
+        def toggle():
+            ident=self.selected()
+            if self.supervisor.states.get(ident,{}).get('state') not in ('idle','busy'):raise ValueError('a call is in progress')
+            self.command(ident,'busy')
+        self.guard(toggle)
+    def action_answer(self):
+        self.guard(lambda:self.command(self.selected(),'answer'))
+    def action_hangup(self):
+        def hang():
+            ident=self.selected()
+            if self.supervisor.states.get(ident,{}).get('state') not in ('connected','dialing','ringing'):
+                raise ValueError('no call to hang up')
+            self.push_screen(Confirm('Hang up the call?',lambda:self.command(ident,'hangup')))
+        self.guard(hang)
+    def action_power(self):self.guard(self.toggle_selected)
     def toggle_selected(self):
         ident=self.selected()
         if ident in self.supervisor.workers:self.destructive(ident,lambda:self.supervisor.stop(ident))
         else:self.supervisor.start(ident)
-    def remove_selected(self):
-        ident=self.selected();self.destructive(ident,lambda:self.supervisor.remove(ident))
-    def action_hangup(self):
-        ident=self.selected();self.destructive(ident,lambda:self.command(ident,'hangup'))
-    def action_settings(self):self.push_screen(SettingsScreen(self.selected()))
-    def action_telephony_setup(self):self.push_screen(TelephonySetupScreen(self.selected()))
     def action_terminal(self):
-        ident=self.selected();self.command(ident,'terminal.open',lambda _:self.push_screen(TerminalScreen(ident)))
+        def open_terminal():
+            ident=self.selected()
+            self.command(ident,'terminal.open',lambda _:self.push_screen(TerminalScreen(ident)))
+        self.guard(open_terminal)
+    def action_calls(self):
+        from datetime import datetime
+        from modem_dashboard import call_rows
+        def show():
+            now=datetime.now()
+            if self.multi and not self.panel_open:
+                tagged=sorted(((c,i) for i,spec in enumerate(self.supervisor.specs,1)
+                               for c in self.supervisor.calls(spec.id)),key=lambda x:x[0].get('wall') or 0)
+                node_of={id(c):i for c,i in tagged}
+                rows=call_rows([c for c,_ in tagged],now,number=lambda c:node_of.get(id(c),''))
+            else:
+                rows=call_rows(list(self.supervisor.calls(self.selected())),now)
+            self.push_screen(ListScreen('Call history',rows[::-1]))
+        self.guard(show)
+    def action_log(self):
+        from modem_dashboard import log_rows
+        def show():
+            entries=list(self.supervisor.log)
+            if self.multi and not self.panel_open:
+                rows=log_rows(entries,{s.id:i for i,s in enumerate(self.supervisor.specs,1)})
+            else:
+                ident=self.selected();rows=log_rows([e for e in entries if e[1]==ident])
+            self.push_screen(ListScreen('Event log',rows))
+        self.guard(show)
+    def action_setup(self):
+        """F8: the settings editor (el-modem setup) on the selected modem; Esc comes back to the dashboard."""
+        def show():
+            from modem_setup import SetupScreen
+            ident=self.selected()
+            self.push_screen(SetupScreen(self.supervisor.toml,ident,
+                                         pbx=lambda modem:self.push_screen(TelephonySetupScreen(modem)),
+                                         remove=self.remove_from_setup))
+        self.guard(show)
+    def remove_from_setup(self,ident,done):
+        def remove():
+            self.supervisor.remove(ident);done()
+        self.destructive(ident,remove)
+    def action_help(self):
+        from modem_dashboard import help_rows
+        self.push_screen(TextPanel('Help',help_rows(),min(78,max(40,self.size.width-2))))
+    def action_telephony_setup(self):self.push_screen(TelephonySetupScreen(self.selected()))
+    def remove_selected(self):self.remove_modem(self.selected())
+    def remove_modem(self,ident):self.destructive(ident,lambda:self.supervisor.remove(ident))
     def action_create(self):
-        from modem_supervisor import ModemSpec
-        def save(changes):
-            spec=self.supervisor.add(name=changes['name'],serial=changes['serial'],
-                                     device=changes.get('serial_device',''),
-                                     baud=changes.get('serial_baud',115200))
-            try:self.configure_spec(spec,changes)
-            except BaseException:self.supervisor.specs.remove(spec);self.supervisor.save();raise
-        number=1
-        while any(s.id==f'modem-{number}' for s in self.supervisor.specs) or (self.supervisor.root/f'modem-{number}').exists(): number+=1
-        self.push_screen(InstanceDialog(ModemSpec(f'modem-{number}',f'Modem {number}',sip_port=5060+number*2,media_port=15996+number*4,serial_port=9099+number),save))
+        # N: a modem like the selected one (next ports, next extension, its own password to set). With no modem yet,
+        # the connection dialog asks for everything.
+        if self.supervisor.specs:
+            import sys
+            source=next(s for s in self.supervisor.specs if s.id==self.selected())
+            if sys.platform=='win32' and source.serial=='pipe':
+                self.add_with_port(source.id);return
+            def add():
+                spec,notes=self.supervisor.add_like(self.selected())
+                self.selected_ident=spec.id
+                self.notify(f'{spec.name} added' + (': ' + ', '.join(notes) if notes else '') + '; P switches it on')
+            self.guard(add);return
+        self.create_from_dialog()
+    def add_with_port(self,like):
+        """N on Windows: the new modem gets its own COM port, created by the driver installer if no free one exists
+        (one Windows prompt), in a thread so the dashboard keeps running while the prompt waits."""
+        import modem_ports
+        self.notify('Adding a modem: Windows may ask to allow the El-Modem driver installer')
+        def work():
+            try:
+                spec,notes=modem_ports.add_modem(self.supervisor,like=like)
+            except (modem_ports.PortError,ValueError,OSError,TimeoutError) as exc:
+                self.call_from_thread(self.notify,f'Modem not added: {exc}',severity='error');return
+            def done():
+                self.selected_ident=spec.id
+                self.notify(f'{spec.name} added: '+', '.join(notes)+'; P switches it on')
+            self.call_from_thread(done)
+        self.run_worker(work,thread=True,exclusive=True,group='add-port')
+    def create_from_dialog(self):
+        """No modem yet: add one (ports chosen automatically) and run setup's first run on it."""
+        def add():
+            spec=self.supervisor.add();self.selected_ident=spec.id
+            self.offer_first_run(spec.id)
+        self.guard(add)
     def configure_spec(self,spec,changes):
         self.supervisor.configure(spec,changes)
     def destructive(self,ident,callback):
         state=self.supervisor.states.get(ident,{}).get('state')
-        if state in ('connected','dialing','ringing'):self.push_screen(Confirm('This will terminate the active call.',callback))
+        if state in ('connected','dialing','ringing'):self.push_screen(Confirm('This will end the call in progress.',callback))
         else:callback()
     def action_interrupt(self):
         if isinstance(self.screen,TerminalScreen):self.screen.action_send_control(3)
         else:self.action_quit_checked()
     def action_quit_checked(self):
         active=any(x.get('state') in ('connected','dialing','ringing') for x in self.supervisor.states.values())
-        if active:self.push_screen(Confirm('Hang up all owned calls and exit?',self.exit))
+        if active:self.push_screen(Confirm('Hang up all calls and exit?',self.exit))
         else:self.exit()

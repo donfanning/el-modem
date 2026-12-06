@@ -57,9 +57,47 @@ def _profile_for(config_path: Path, modem_id: str) -> dict:
         raise ProvisionError(str(exc)) from exc
 
 
+def _modem_list(config_path: Path) -> dict:
+    """The modems in the shape the old config.json had ({'schema': 1, 'modems': [{'id', 'enabled'}]}), from
+    el-modem.toml when it exists (after migration config.json is gone), otherwise from config.json."""
+    config_path = Path(config_path)
+    toml = config_path if config_path.suffix == '.toml' else config_path.with_name('el-modem.toml')
+    if toml.exists():
+        import config_file
+        try:
+            config = config_file.load(toml)
+        except (OSError, ValueError) as exc:
+            raise ProvisionError(f'cannot read {toml.name}: {exc}') from exc
+        return {'schema': 1, 'modems': [{'id': m.id, 'enabled': m.enabled} for m in config.modems if not m.removed]}
+    return _read_json(config_path)
+
+
+def _modem_addresses(config_path: Path, modem_ids) -> list[str]:
+    """The addresses the bound modems register from (contact host, else SIP bind address; loopback left out), for the
+    identify check. Empty when they are not known."""
+    config_path = Path(config_path)
+    toml = config_path if config_path.suffix == '.toml' else config_path.with_name('el-modem.toml')
+    if not toml.exists():
+        return []
+    import config_file
+    try:
+        config = config_file.load(toml)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for modem in config.modems:
+        if modem.id not in modem_ids:
+            continue
+        values = modem.profiles.get(0, config_file.Profile()).values
+        address = values.get('sip.contact_host') or values.get('sip.bind_host') or ''
+        if address and not address.startswith('127.'):
+            out.append(str(address))
+    return out
+
+
 def load_plan_inputs(config_path: Path, mapping_path: Path) -> tuple[dict, dict, list[dict]]:
     """Load explicit PBX mappings and credentials from opted-in modem profiles."""
-    config = _read_json(config_path)
+    config = _modem_list(config_path)
     mapping = _read_json(mapping_path)
     if config.get('schema') != 1 or not isinstance(config.get('modems'), list):
         raise ProvisionError('unsupported El-Modem configuration schema')
@@ -143,6 +181,7 @@ def build_provision_request(config_path: Path, mapping_path: Path,
     configured_target = target_override or pbx.get('config_dir')
     if configured_target:
         pbx['config_dir'] = str(Path(configured_target).expanduser().resolve())
+    pbx.setdefault('modem_addresses', _modem_addresses(config_path, [item['modem'] for item in endpoints]))
     accounts = tuple(ModemSipAccount(
         modem_id=item['modem'], username=item['username'], password=item['password'],
         registrar=item['registrar'], caller_id=item['caller_id']) for item in endpoints)
@@ -181,9 +220,79 @@ def render_pjsip(mapping: dict, endpoints: list[dict]) -> str:
     return '\n'.join(lines).rstrip() + '\n'
 
 
-def managed_include(original: str) -> str:
+# ---- the pool (S6): inbound calls to the first free modem ---------------------------------------------------------
+POOL = 'elmodem-pool'
+RINGALL = 'elmodem-ringall'
+QUEUE_INCLUDE = 'queues_elmodem.conf'
+DIALPLAN_INCLUDE = 'extensions_elmodem.conf'
+POOL_KINDS = ('queue', 'hunt', 'ringall', 'none')
+
+
+def pool_kind(settings: Mapping, target: Path | None) -> str:
+    """queue (app_queue, linear: the first free modem in order) when queues.conf exists, otherwise hunt (a dialplan
+    walk over DEVICE_STATE in the same order); ringall rings every modem at once; none leaves routing alone."""
+    kind=settings.get('pool')
+    if kind is None:
+        kind='queue' if target is None or (target/'queues.conf').is_file() else 'hunt'
+    if kind not in POOL_KINDS:
+        raise ProvisionError(f'pool must be one of {", ".join(POOL_KINDS)}')
+    return kind
+
+
+def render_queue(endpoints: list[dict]) -> str:
+    """A linear queue: every call starts at the first modem and takes the first one free, in this fixed order."""
+    lines=[FRAGMENT_HEADER, '; The rotary group: inbound calls go to the first free modem, in this order.', '',
+           f'[{POOL}]', 'strategy=linear', 'ringinuse=no', 'timeout=20', 'retry=1', 'wrapuptime=0',
+           'autofill=yes', 'joinempty=unavailable,invalid', 'leavewhenempty=unavailable,invalid']
+    lines+=[f'member => PJSIP/{item["endpoint"]}' for item in endpoints]
+    return '\n'.join(lines)+'\n'
+
+
+def render_dialplan(endpoints: list[dict], kind: str) -> str:
+    """[elmodem-pool] (rotary: queue or hunt) and [elmodem-ringall]. Route inbound calls with Goto(elmodem-pool,s,1)."""
+    lines=[FRAGMENT_HEADER,
+           f'; Inbound calls: in your inbound context, exten => <number>,1,Goto({POOL},s,1)', '',
+           f'[{POOL}]', f'exten => s,1,NoOp(El-Modem rotary: {len(endpoints)} modems, {kind})']
+    if kind=='queue':
+        lines+=[f' same => n,Queue({POOL},,,,180)', ' same => n,Busy(5)', ' same => n,Hangup()']
+    else:
+        # The first modem not in use, in order; one that does not answer moves the call on to the next.
+        for item in endpoints:
+            device=f'PJSIP/{item["endpoint"]}'
+            lines+=[f' same => n,Set(DIALSTATUS=)',
+                    f' same => n,ExecIf($["${{DEVICE_STATE({device})}}" = "NOT_INUSE"]?Dial({device},20))',
+                    f' same => n,GotoIf($["${{DIALSTATUS}}" = "ANSWER"]?done)']
+        lines+=[' same => n,Busy(5)', ' same => n(done),Hangup()']
+    lines+=[f'exten => _X.,1,Goto(s,1)', '',
+            f'[{RINGALL}]', f'exten => s,1,Dial({"&".join("PJSIP/"+i["endpoint"] for i in endpoints)},30)',
+            ' same => n,Hangup()', 'exten => _X.,1,Goto(s,1)']
+    return '\n'.join(lines)+'\n'
+
+
+def ensure_pool_names_available(target: Path, kind: str) -> None:
+    """The pool's names must not already be someone else's: refuse rather than shadow a PBX's own context or queue."""
+    taken=_defined_dialplan_contexts(target/'extensions.conf', skip=target/DIALPLAN_INCLUDE)
+    for name in (POOL, RINGALL):
+        if name in taken:
+            raise ProvisionError(f'dialplan context [{name}] already exists outside El-Modem\'s include')
+    if kind=='queue':
+        if not (target/'queues.conf').is_file():
+            raise ProvisionError('queues.conf does not exist: app_queue is not set up here; use pool hunt')
+        if POOL in _defined_dialplan_contexts(target/'queues.conf', skip=target/QUEUE_INCLUDE):
+            raise ProvisionError(f'queue [{POOL}] already exists outside El-Modem\'s include')
+
+
+def routing_hint(kind: str) -> str:
+    if kind=='none':
+        return 'no pool written: route inbound calls to the modems yourself'
+    return (f'route inbound calls to the pool: in your inbound context, exten => <number>,1,Goto({POOL},s,1)'
+            f'  (or Goto({RINGALL},s,1) to ring every modem at once)')
+
+
+def managed_include(original: str, include_name: str = INCLUDE_NAME) -> str:
+    """``original`` with exactly one marked block that includes ``include_name`` (added at the end if absent)."""
     newline = '\r\n' if '\r\n' in original else '\n'
-    block = newline.join((BEGIN, INCLUDE_LINE, END))
+    block = newline.join((BEGIN, f'#include {include_name}', END))
     begin_count = original.count(BEGIN)
     end_count = original.count(END)
     if begin_count != end_count or begin_count > 1:
@@ -195,20 +304,20 @@ def managed_include(original: str) -> str:
             raise ProvisionError('Asterisk config has malformed El-Modem include markers')
         finish = end + len(END)
         outside=original[:start]+original[finish:]
-        if _has_include_line(outside):
-            raise ProvisionError(f'{INCLUDE_NAME} is also included outside the El-Modem managed block; review it before applying')
+        if _has_include_line(outside, include_name):
+            raise ProvisionError(f'{include_name} is also included outside the El-Modem managed block; review it before applying')
         return original[:start] + block + original[finish:]
-    if _has_include_line(original):
-        raise ProvisionError(f'{INCLUDE_NAME} is included without El-Modem ownership markers; review it before applying')
+    if _has_include_line(original, include_name):
+        raise ProvisionError(f'{include_name} is included without El-Modem ownership markers; review it before applying')
     return original.rstrip('\r\n') + (newline * 2 if original.strip() else '') + block + newline
 
 
-def _has_include_line(original: str) -> bool:
-    pattern = r'^\s*#include\s+["\']?' + re.escape(INCLUDE_NAME) + r'["\']?\s*(?:;.*)?$'
+def _has_include_line(original: str, include_name: str = INCLUDE_NAME) -> bool:
+    pattern = r'^\s*#include\s+["\']?' + re.escape(include_name) + r'["\']?\s*(?:;.*)?$'
     return re.search(pattern, original, re.M) is not None
 
 
-def has_managed_include(original: str) -> bool:
+def has_managed_include(original: str, include_name: str = INCLUDE_NAME) -> bool:
     begin_count=original.count(BEGIN)
     end_count=original.count(END)
     if begin_count!=1 or end_count!=1:return False
@@ -217,7 +326,7 @@ def has_managed_include(original: str) -> bool:
     finish=end+len(END)
     managed=original[start:finish]
     outside=original[:start]+original[finish:]
-    return _has_include_line(managed) and not _has_include_line(outside)
+    return _has_include_line(managed, include_name) and not _has_include_line(outside, include_name)
 
 
 def _asterisk_included_files(main: Path) -> set[Path]:
@@ -283,10 +392,72 @@ def _defined_objects(main: Path, managed_fragment: Path) -> set[tuple[str, str]]
     return objects
 
 
-def _defined_dialplan_contexts(main: Path) -> set[str]:
-    """Find static dialplan contexts reachable from extensions.conf includes."""
+def ip_identifies(main: Path, managed_fragment: Path) -> list[tuple[str, str, str]]:
+    """(section, endpoint, match) for every type=identify in the statically included PJSIP files outside El-Modem's
+    include. Asterisk identifies by source address before username, so an identify matching the modems' address makes
+    every request from it count as that endpoint: their REGISTERs are checked against the wrong password."""
+    found = []
+    for path in _asterisk_included_files(main):
+        if path == managed_fragment.resolve():
+            continue
+        try:
+            lines = path.read_text(encoding='utf-8').splitlines()
+        except (OSError, UnicodeError):
+            continue
+        section, values = None, {}
+
+        def save():
+            if section and values.get('type') == 'identify' and values.get('match'):
+                found.append((section, values.get('endpoint', '?'), values['match']))
+        for line in lines:
+            if line.lstrip().startswith((';', '#')):
+                continue
+            header = re.match(r'^\s*\[([^\]]+)\]', line)
+            if header:
+                save()
+                section, values = header.group(1).strip(), {}
+                continue
+            pair = re.match(r'^\s*([A-Za-z_]+)\s*=\s*([^;#]*)', line)
+            if section and pair:
+                values[pair.group(1).lower()] = pair.group(2).strip()
+        save()
+    return found
+
+
+def identify_warnings(main: Path, fragment: Path, addresses) -> tuple[str, ...]:
+    """Warnings for identify sections that match an address the modems register from."""
+    import ipaddress
+    out = []
+    for section, endpoint, match in ip_identifies(main, fragment):
+        for item in re.split(r'[,\s]+', match):
+            if not item:
+                continue
+            try:
+                network = ipaddress.ip_network(item.split(':')[0], strict=False)
+            except ValueError:
+                continue
+            hits = [a for a in addresses if a and _in_network(a, network)]
+            if hits:
+                out.append(f'[{section}] sends all SIP from {item} to endpoint {endpoint}: the modems registering from '
+                           f'{", ".join(sorted(set(hits)))} would be checked against {endpoint}\'s password. Remove '
+                           f'that address from the identify, or run the modems from another address.')
+    return tuple(out)
+
+
+def _in_network(address, network):
+    import ipaddress
+    try:
+        return ipaddress.ip_address(address) in network
+    except ValueError:
+        return False
+
+
+def _defined_dialplan_contexts(main: Path, skip: Path | None = None) -> set[str]:
+    """Find static dialplan (or queue) sections reachable from a main file's includes; ``skip`` leaves out
+    El-Modem's own managed include, so its names count as taken only when someone else defines them."""
     contexts=set()
     for path in _asterisk_included_files(main):
+        if skip is not None and path==skip.resolve():continue
         try:
             lines=path.read_text(encoding='utf-8').splitlines()
         except (OSError,UnicodeError) as exc:
@@ -511,9 +682,17 @@ class AsteriskPjsipAdapter:
                          registrar=account.registrar) for account in request.accounts]
         configured_target=settings.get('config_dir')
         target=Path(configured_target).expanduser().resolve() if configured_target else None
+        endpoints.sort(key=lambda item:int(item['modem'].split('-')[1]))     # rotary order: modem-1 first
         rendered = render_pjsip(mapping, endpoints)
+        kind = pool_kind(settings, target)
+        queue = render_queue(endpoints) if kind=='queue' else None
+        dialplan_text = render_dialplan(endpoints, kind) if kind!='none' else None
         warnings = ()
         if target:
+            if kind!='none':
+                ensure_pool_names_available(target, kind)
+            warnings = warnings + identify_warnings(target / 'pjsip.conf', target / INCLUDE_NAME,
+                                                    settings.get('modem_addresses') or ())
             ensure_names_available(target / 'pjsip.conf', target / INCLUDE_NAME, endpoints)
             objects=_defined_objects(target/'pjsip.conf',target/INCLUDE_NAME)
             if ('transport',mapping['pbx']['transport']) not in objects:
@@ -525,10 +704,10 @@ class AsteriskPjsipAdapter:
         else:
             warnings = ('Asterisk config directory not selected; file conflicts cannot be checked.',)
         summary = tuple(f'{item["modem"]} -> endpoint {item["endpoint"]} / AoR {item["aor"]}'
-                        for item in endpoints)
+                        for item in endpoints) + (f'pool: {kind}', routing_hint(kind))
         return ProvisionPlan(self.adapter_id, str(target) if target else None, summary,
                              ({'mapping': mapping, 'endpoints': endpoints, 'target':target,
-                               'pjsip': rendered},), warnings)
+                               'pjsip': rendered, 'pool': kind, 'queue': queue, 'dialplan': dialplan_text},), warnings)
 
     def apply(self, plan):
         target=plan.artifacts[0].get('target')
@@ -547,7 +726,14 @@ class AsteriskPjsipAdapter:
         context=artifact['mapping']['pbx']['context']
         if context not in contexts:
             raise ProvisionError(f'Asterisk dialplan context {context!r} disappeared or is no longer statically included; refusing to apply stale plan')
-        return apply_files(target, artifact['pjsip'])
+        items=[('pjsip.conf', INCLUDE_NAME, artifact['pjsip'])]
+        kind=artifact.get('pool','none')
+        if kind!='none':
+            ensure_pool_names_available(target, kind)
+            if artifact.get('queue'):
+                items.append(('queues.conf', QUEUE_INCLUDE, artifact['queue']))
+            items.append(('extensions.conf', DIALPLAN_INCLUDE, artifact['dialplan']))
+        return apply_managed(target, items)
 
     def check(self, plan, *, live: bool = False):
         from modem_provisioning import ProvisionCheck
@@ -580,6 +766,17 @@ class AsteriskPjsipAdapter:
             details.append('pjsip.conf includes the managed fragment')
         else:
             details.append('pjsip.conf does not include the managed fragment')
+        pool_match=True
+        for main_name,include_name,key in (('queues.conf',QUEUE_INCLUDE,'queue'),('extensions.conf',DIALPLAN_INCLUDE,'dialplan')):
+            wanted=artifact.get(key)
+            if not wanted:continue
+            path,main_path=target/include_name,target/main_name
+            ok=(path.is_file() and path.read_text(encoding='utf-8')==wanted and main_path.is_file()
+                and has_managed_include(main_path.read_text(encoding='utf-8'), include_name))
+            pool_match=pool_match and ok
+            details.append(f'{include_name} '+('matches and is included' if ok else 'differs or is not included')
+                           +f' from {main_name}')
+        include_match=include_match and pool_match
         registrations=tuple(live_registration_status(artifact['endpoints'])) if live else ()
         runtime=tuple(live_endpoint_status(artifact['endpoints'],artifact['mapping'])) if live else ()
         live_match=(not live or
@@ -699,7 +896,7 @@ def _state_pointer(directory: Path) -> tuple[Path, dict | None]:
     if receipt.is_symlink():raise ProvisionError('refusing to follow a symlinked rollback receipt')
     record=_read_json(receipt)
     receipt_schema=record.get('schema')
-    if type(receipt_schema) is not int or receipt_schema not in (1,2) or record.get('adapter_id')!='asterisk':
+    if type(receipt_schema) is not int or receipt_schema not in (1,2,3) or record.get('adapter_id')!='asterisk':
         raise ProvisionError('unsupported provisioning rollback receipt')
     return pointer,record
 
@@ -717,13 +914,19 @@ def rollback_files(asterisk_dir: Path) -> list[Path]:
         raise ProvisionError(f'cannot inspect provisioning state pointer: {exc}') from exc
     if Path(record.get('target','')).resolve()!=directory:
         raise ProvisionError('rollback receipt belongs to a different Asterisk directory')
-    main=directory/'pjsip.conf'
-    fragment=directory/INCLUDE_NAME
-    if main.is_symlink() or fragment.is_symlink():
+    if record.get('schema')>=3:
+        entries=[]
+        for entry in record.get('files',[]):
+            name=entry.get('name')
+            if not isinstance(name,str) or Path(name).name!=name or not name.endswith('.conf'):
+                raise ProvisionError('rollback receipt names an unexpected file')
+            entries.append((directory/name,entry))
+    else:                                              # schema 1 and 2: pjsip.conf and its fragment
+        entries=[(directory/'pjsip.conf',record.get('main',{})),(directory/INCLUDE_NAME,record.get('fragment',{}))]
+    if any(path.is_symlink() for path,_ in entries):
         raise ProvisionError('refusing to roll back symlinked Asterisk configuration files')
     originals=[]
-    for key,path in (('main',main),('fragment',fragment)):
-        before=record.get(key,{})
+    for path,before in entries:
         if not before.get('changed'):continue
         try:
             current=path.stat()
@@ -805,74 +1008,94 @@ def rollback_files(asterisk_dir: Path) -> list[Path]:
 
 
 def apply_files(asterisk_dir: Path, rendered: str) -> list[Path]:
-    """Install the managed include and PJSIP fragment with backups."""
+    """Install the managed PJSIP include and fragment with backups (one pair of apply_managed)."""
+    return apply_managed(asterisk_dir, [('pjsip.conf', INCLUDE_NAME, rendered)])
+
+
+def apply_managed(asterisk_dir: Path, items) -> list[Path]:
+    """Install managed includes, all or none. ``items``: (main file, include file, rendered include) per PBX file,
+    for example pjsip.conf / pjsip_elmodem.conf. Each main file gains one marked #include block; each include is
+    written with the main file's owner and a private mode. Every changed file is backed up first, and one receipt
+    records them all so rollback_files restores them together. A failure part-way puts back what was written."""
     from modem_storage import atomic_json
-    main = asterisk_dir / 'pjsip.conf'
-    fragment = asterisk_dir / INCLUDE_NAME
-    if main.is_symlink() or fragment.is_symlink():
-        raise ProvisionError('refusing to replace symlinked Asterisk configuration files')
-    if not main.is_file():
-        raise ProvisionError(f'{main} does not exist; refusing to create a new PBX config')
-    try:
-        main_stat = main.stat()
-        previous_main = main.read_bytes()
-        main_text = previous_main.decode('utf-8')
-    except (OSError, UnicodeError) as exc:
-        raise ProvisionError(f'cannot read {main}: {exc}') from exc
-    new_main = managed_include(main_text).encode('utf-8')
-    fragment_stat = fragment.stat() if fragment.exists() else None
-    old_fragment = fragment.read_bytes() if fragment_stat else None
-    main_mode = main_stat.st_mode & 0o777
-    fragment_mode = main_mode & 0o640
-    fragment_owner = main_stat
-    main_changed = new_main != previous_main
-    fragment_changed = (old_fragment != rendered.encode('utf-8') or fragment_stat is None or
-        (fragment_stat.st_uid,fragment_stat.st_gid,fragment_stat.st_mode&0o777) !=
-        (main_stat.st_uid,main_stat.st_gid,fragment_mode))
-    if not main_changed and not fragment_changed:return []
+    plans = []
+    for main_name, include_name, rendered in items:
+        main, fragment = asterisk_dir / main_name, asterisk_dir / include_name
+        if main.is_symlink() or fragment.is_symlink():
+            raise ProvisionError('refusing to replace symlinked Asterisk configuration files')
+        if not main.is_file():
+            raise ProvisionError(f'{main} does not exist; refusing to create a new PBX config')
+        try:
+            main_stat = main.stat()
+            previous_main = main.read_bytes()
+            main_text = previous_main.decode('utf-8')
+        except (OSError, UnicodeError) as exc:
+            raise ProvisionError(f'cannot read {main}: {exc}') from exc
+        new_main = managed_include(main_text, include_name).encode('utf-8')
+        fragment_stat = fragment.stat() if fragment.exists() else None
+        old_fragment = fragment.read_bytes() if fragment_stat else None
+        main_mode = main_stat.st_mode & 0o777
+        fragment_mode = main_mode & 0o640
+        main_changed = new_main != previous_main
+        fragment_changed = (old_fragment != rendered.encode('utf-8') or fragment_stat is None or
+            (fragment_stat.st_uid,fragment_stat.st_gid,fragment_stat.st_mode&0o777) !=
+            (main_stat.st_uid,main_stat.st_gid,fragment_mode))
+        plans.append(dict(main=main, fragment=fragment, rendered=rendered.encode('utf-8'), new_main=new_main,
+                          main_stat=main_stat, previous_main=previous_main, main_mode=main_mode,
+                          fragment_stat=fragment_stat, old_fragment=old_fragment, fragment_mode=fragment_mode,
+                          main_changed=main_changed, fragment_changed=fragment_changed))
+    if not any(p['main_changed'] or p['fragment_changed'] for p in plans):
+        return []
     pointer,previous_record=_state_pointer(asterisk_dir)
     previous_receipt=_read_json(pointer).get('receipt') if previous_record is not None else None
-    main_backup=_backup(main) if main_changed else None
-    fragment_backup=_backup(fragment) if fragment_changed and fragment_stat else None
-    backups=[path for path in (main_backup,fragment_backup) if path]
+    backups=[]
+    for p in plans:
+        p['main_backup']=_backup(p['main']) if p['main_changed'] else None
+        p['fragment_backup']=_backup(p['fragment']) if p['fragment_changed'] and p['fragment_stat'] else None
+        backups+=[b for b in (p['main_backup'],p['fragment_backup']) if b]
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     receipt=asterisk_dir/f'.elmodem-provision-{stamp}.json'
     if receipt.exists():raise ProvisionError('rollback receipt name collision; retry apply')
+    written=[]
     try:
-        if (not _same_file_state(main,main_stat,previous_main) or
-                not _same_file_state(fragment,fragment_stat,old_fragment)):
-            raise ProvisionError('Asterisk configuration changed during planning; rerun the command')
-        if fragment_changed:_atomic_write(fragment, rendered.encode('utf-8'), fragment_mode, fragment_owner)
-        if main_changed:_atomic_write(main, new_main, main_mode, main_stat)
-        def prior(path_stat,backup):
-            record=dict(existed=path_stat is not None,
+        for p in plans:
+            if (not _same_file_state(p['main'],p['main_stat'],p['previous_main']) or
+                    not _same_file_state(p['fragment'],p['fragment_stat'],p['old_fragment'])):
+                raise ProvisionError('Asterisk configuration changed during planning; rerun the command')
+        for p in plans:
+            if p['fragment_changed']:
+                _atomic_write(p['fragment'], p['rendered'], p['fragment_mode'], p['main_stat'])
+                written.append((p['fragment'], p['old_fragment'], p['fragment_stat']))
+            if p['main_changed']:
+                _atomic_write(p['main'], p['new_main'], p['main_mode'], p['main_stat'])
+                written.append((p['main'], p['previous_main'], p['main_stat']))
+        def prior(path, path_stat, backup, changed):
+            entry=dict(name=path.name, existed=path_stat is not None, changed=changed,
                 backup=backup.name if backup else None,
                 uid=path_stat.st_uid if path_stat else None,
                 gid=path_stat.st_gid if path_stat else None,
                 mode=(path_stat.st_mode&0o777) if path_stat else None)
             if backup:
                 backup_stat=backup.stat()
-                record.update(backup_uid=backup_stat.st_uid,backup_gid=backup_stat.st_gid,
-                              backup_mode=backup_stat.st_mode&0o777,
-                              backup_sha256=_file_hash(backup))
-            return record
-        record=dict(schema=2,adapter_id='asterisk',target=str(asterisk_dir.resolve()),
-                    previous_receipt=previous_receipt,
-                    main=prior(main_stat,main_backup),fragment=prior(fragment_stat,fragment_backup))
-        for key,path,changed in (('main',main,main_changed),('fragment',fragment,fragment_changed)):
-            record[key]['changed']=changed
+                entry.update(backup_uid=backup_stat.st_uid,backup_gid=backup_stat.st_gid,
+                             backup_mode=backup_stat.st_mode&0o777,backup_sha256=_file_hash(backup))
             if changed:
                 st=path.stat()
-                record[key]['after']=dict(uid=st.st_uid,gid=st.st_gid,mode=st.st_mode&0o777,
-                                          sha256=_file_hash(path))
+                entry['after']=dict(uid=st.st_uid,gid=st.st_gid,mode=st.st_mode&0o777,sha256=_file_hash(path))
+            return entry
+        files=[]
+        for p in plans:
+            files.append(prior(p['main'],p['main_stat'],p['main_backup'],p['main_changed']))
+            files.append(prior(p['fragment'],p['fragment_stat'],p['fragment_backup'],p['fragment_changed']))
+        record=dict(schema=3,adapter_id='asterisk',target=str(asterisk_dir.resolve()),
+                    previous_receipt=previous_receipt,files=files)
         atomic_json(receipt,record)
         atomic_json(pointer,{'schema':1,'receipt':receipt.name})
     except BaseException:
-        # Best-effort rollback if the second file write fails.
-        if fragment_changed:
-            if old_fragment is None:fragment.unlink(missing_ok=True)
-            else:_atomic_write(fragment,old_fragment,fragment_stat.st_mode&0o777,fragment_stat)
-        if main_changed:_atomic_write(main,previous_main,main_mode,main_stat)
+        # Put back everything this apply wrote, newest first.
+        for path,old,old_stat in reversed(written):
+            if old is None:path.unlink(missing_ok=True)
+            else:_atomic_write(path,old,old_stat.st_mode&0o777,old_stat)
         receipt.unlink(missing_ok=True)
         raise
     return backups
@@ -887,7 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='el-modem provision',
         description='Plan and reconcile El-Modem-owned PBX resources.')
     parser.add_argument('action', choices=('plan', 'apply', 'check', 'rollback'))
-    parser.add_argument('--config', help='El-Modem supervisor config.json')
+    parser.add_argument('--config', help='El-Modem configuration (el-modem.toml, or config.json before migration)')
     parser.add_argument('--map', help='explicit telephony mapping JSON')
     parser.add_argument('--asterisk-dir', help='Asterisk config directory (overrides the path saved in the map)')
     parser.add_argument('--live',action='store_true',help='query loaded PJSIP endpoints and AoR contacts on the local Asterisk host')

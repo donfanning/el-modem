@@ -168,6 +168,10 @@ class ExchangeTests(unittest.TestCase):
             e.transmitted(e.next_unit())
         for r in rotations(wire('answer', 64, precoder=precoder)):
             e.feed_rotation(r)
+        # the background warm-ups would refill the caches cleared below if they finished after the clear
+        import threading
+        for t in [t for t in threading.enumerate() if t.name.startswith('v34-rate-warm')]:
+            t.join(timeout=30)
         v34_rate_change._EXACT_POWER.pop(e._profile_key(), None)     # as if the warm-up had not finished
         p = e.negotiated.tx
         zkey = (p.rate, p.baud, bool(p.shaping), bool(p.nonlinear), p.trellis)

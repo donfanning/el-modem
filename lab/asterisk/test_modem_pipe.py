@@ -1,10 +1,11 @@
-"""Pipe backend tests.
+"""Pipe backend tests (protocol version 2, packaging/windows-driver/PROTOCOL.md).
 
-The mocked cases run everywhere and cover the state machine, buffering and
-supervisor validation. The Win32 cases are the ones that actually matter for
-this backend: they prove a real client can connect to the pipe El-Modem
-creates, that bytes cross in both directions, and that the server re-arms
-after the client goes away.
+The mocked cases run everywhere. A fake kernel plays the driver: it says
+HELLO, then drives DTR/RTS/OPEN/LINE/BREAK and DATA, and records every
+message El-Modem writes, so each RS-232 line is checked in both directions.
+The Win32 cases prove a real message-mode client can connect to the pipe
+El-Modem creates, complete the handshake, move data both ways, and that the
+server re-arms after the client goes away.
 """
 import os
 import socket
@@ -17,11 +18,33 @@ import ctypes
 from ctypes import wintypes
 
 from modem_serial_pipe import (
+    CONTROL_DTR,
+    CONTROL_OPEN,
+    CONTROL_RTS,
     DEFAULT_PIPE_NAME,
+    HELLO_TIMEOUT_S,
+    MAX_DATA,
+    MSG_BREAK_OUT,
+    MSG_DATA,
+    MSG_HELLO,
+    MSG_STATUS,
     PENDING_LIMIT,
+    PIPE_CTS_BACKLOG_BITS,
     PIPE_SDDL,
+    STATUS_CTS,
+    STATUS_DCD,
+    STATUS_DSR,
+    STATUS_RI,
     PipeDisconnected,
     PipeSerial,
+    ProtocolError,
+    decode,
+    encode_break_in,
+    encode_control,
+    encode_data,
+    encode_hello,
+    encode_line,
+    encode_status,
     normalize_pipe_name,
     probe_device,
 )
@@ -109,7 +132,8 @@ class FakePipeKernel:
         if self.write_partial is not None:
             part = self.write_partial
             self.write_partial = None
-            self.written.append(bytes(data[:part]))
+            if part:
+                self.written.append(bytes(data[:part]))
             return part
         self.written.append(bytes(data))
         return len(data)
@@ -171,104 +195,316 @@ class ConstructionTests(unittest.TestCase):
         ser, _ = make_ser()
         try:
             self.assertTrue(ser.is_com)
+            self.assertTrue(ser.supports_modem_control)
             self.assertEqual(ser.name, DEFAULT_PIPE_NAME)
             self.assertEqual(ser.baud, 115200)
         finally:
             ser.close()
 
 
-class PresenceTests(unittest.TestCase):
-    def test_absent_until_the_driver_connects(self):
+def attach(ser, kernel, hello=True):
+    """Play the driver connecting: it says HELLO first."""
+    if hello:
+        kernel.read_chunks.append(encode_hello())
+    kernel.auto_connect = True
+    if not wait_for(ser.driver_present):
+        raise AssertionError("driver never completed the handshake")
+    kernel.auto_connect = False
+
+
+def sent(kernel, kind):
+    return [m for m in kernel.written if m and m[0] == kind]
+
+
+def drive(ser, kernel, *messages):
+    """The driver sends messages; wait until the reader has consumed them all."""
+    kernel.read_chunks.extend(messages)
+    if not wait_for(lambda: not kernel.read_chunks):
+        raise AssertionError("reader never consumed the driver's messages")
+    time.sleep(0.02)
+
+
+class CodecTests(unittest.TestCase):
+    def test_hello_round_trip_and_version_check(self):
+        self.assertEqual(decode(encode_hello()), ("hello", 2))
+        with self.assertRaises(ProtocolError):
+            decode(encode_hello(version=1))
+        with self.assertRaises(ProtocolError):
+            decode(bytes([MSG_HELLO]) + b"XXXX" + b"\x02\x00\x00\x00")
+
+    def test_every_driver_message_decodes(self):
+        self.assertEqual(decode(encode_data(b"\x00\xff+++")), ("data", b"\x00\xff+++"))
+        self.assertEqual(decode(encode_control(CONTROL_DTR | CONTROL_OPEN)), ("control", 5))
+        self.assertEqual(decode(encode_line(9600, 7, 2, 2)),
+                         ("line", dict(baud=9600, data_bits=7, parity="E", stop_bits="2")))
+        self.assertEqual(decode(encode_break_in(True)), ("break", True))
+        self.assertEqual(decode(encode_break_in(False)), ("break", False))
+
+    def test_malformed_and_oversized_are_errors_unknown_is_ignored(self):
+        for bad in (b"", bytes([MSG_DATA]), bytes([0x10]), bytes([0x10, 1, 2]),
+                    bytes([0x11]) + b"\x00" * 6, encode_line(9600, 9, 0, 0),
+                    bytes([MSG_DATA]) + b"x" * (MAX_DATA + 1)):
+            with self.assertRaises(ProtocolError, msg=repr(bad[:8])):
+                decode(bad)
+        self.assertEqual(decode(bytes([0x7E, 1, 2, 3])), ("unknown", 0x7E))
+        with self.assertRaises(ValueError):
+            encode_data(b"x" * (MAX_DATA + 1))
+
+
+class HandshakeTests(unittest.TestCase):
+    def test_absent_until_hello_then_answers_hello_and_status(self):
         ser, kernel = make_ser()
         try:
+            self.assertFalse(ser.driver_present())
+            ser.update_lines(False, False, True, False)
+            attach(ser, kernel)
+            self.assertEqual(kernel.written[0], encode_hello())
+            self.assertEqual(kernel.written[1], encode_status(STATUS_DSR | STATUS_CTS))
+        finally:
+            ser.close()
+
+    def test_no_hello_means_no_driver(self):
+        kernel = FakePipeKernel()
+        kernel.auto_connect = True           # connected from the first instance on
+        started = time.monotonic()
+        ser, _ = make_ser(kernel)
+        try:
+            # Connected, but silent: never present, and the instance is
+            # recycled only once the HELLO timeout has run out.
+            self.assertTrue(wait_for(lambda: len(kernel.created) > 1, timeout=HELLO_TIMEOUT_S + 2))
+            self.assertGreaterEqual(time.monotonic() - started, HELLO_TIMEOUT_S - 0.1)
+            self.assertFalse(ser.driver_present())
+            self.assertEqual(sent(kernel, MSG_HELLO), [])
+        finally:
+            ser.close()
+
+    def test_wrong_first_message_or_version_is_refused(self):
+        for first in (encode_data(b"AT\r"), encode_hello(version=1)):
+            ser, kernel = make_ser()
+            try:
+                kernel.read_chunks.append(first)
+                kernel.auto_connect = True
+                self.assertTrue(wait_for(lambda: ser.protocol_error is not None), repr(first))
+                self.assertFalse(ser.driver_present())
+                self.assertEqual(sent(kernel, MSG_HELLO), [])
+            finally:
+                ser.close()
+
+
+class DteLineTests(unittest.TestCase):
+    """DTE -> modem: DTR, RTS, OPEN, LINE, BREAK."""
+
+    def test_dtr_presence_and_drop(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
             self.assertFalse(ser.client_present())
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present), "driver never registered as present")
+            self.assertEqual(ser.signals()["TR"], False)
+            drive(ser, kernel, encode_control(CONTROL_DTR | CONTROL_RTS | CONTROL_OPEN))
+            self.assertTrue(ser.client_present())
+            self.assertTrue(ser.terminal_present())
+            self.assertEqual(ser.signals(), dict(TR=True, RTS=True, CTS=False))
+            self.assertEqual(ser.service([ser._wake_r], [])[1], False)
+            drive(ser, kernel, encode_control(CONTROL_RTS | CONTROL_OPEN))
+            self.assertEqual(ser.service([ser._wake_r], [])[1], True, "DTR drop not reported")
+            self.assertEqual(ser.service([ser._wake_r], [])[1], False, "drop reported twice")
+            self.assertFalse(ser.client_present())
         finally:
             ser.close()
 
-    def test_signals_report_unknown_flow_lines(self):
+    def test_driver_going_away_drops_dtr(self):
         ser, kernel = make_ser()
         try:
-            # No modem-control line exists on a byte pipe, so none of them may
-            # report a boolean. TR included: it used to follow driver presence,
-            # on the reasoning that the driver connecting means a terminal is
-            # using the port. It lit before ZOC was ever started. "Can use" is
-            # not "is using" -- the driver attaches as soon as the modem serves
-            # the pipe, and opening COM3 puts nothing on the wire, so a
-            # terminal attaching is not observable from this side at all.
-            self.assertEqual(ser.signals(), dict(TR=None, RTS=None, CTS=None))
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present))
-            # Presence is still tracked, for the dashboard's "who owns the
-            # port", but it is not a signal line and must not light one.
-            self.assertEqual(ser.signals(), dict(TR=None, RTS=None, CTS=None))
-        finally:
-            ser.close()
-
-    def test_update_lines_never_enables_hardware_flow(self):
-        ser, _ = make_ser()
-        try:
-            ser.update_lines(True, True, True, True, backlog=0)
-            self.assertTrue(ser._ring)
-            # Gating on a CTS the peer cannot drive would stall the transmitter.
-            self.assertFalse(ser.hardware)
-            ser.update_lines(False, False, True, False, backlog=0)
-            self.assertFalse(ser._ring)
-        finally:
-            ser.close()
-
-    def test_rearms_after_the_driver_disconnects(self):
-        ser, kernel = make_ser()
-        try:
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present))
-            # Stop auto-connecting before dropping the peer, otherwise the
-            # server re-arms and reconnects faster than the poll can observe
-            # the absent phase.
-            kernel.auto_connect = False
-            kernel.read_chunks.append(PipeDisconnected("peer went away"))
-            self.assertTrue(wait_for(lambda: not ser.client_present()), "presence never cleared")
+            attach(ser, kernel)
+            drive(ser, kernel, encode_control(CONTROL_DTR))
+            kernel.read_chunks.append(PipeDisconnected("WUDFHost went away"))
+            self.assertTrue(wait_for(lambda: not ser.driver_present()))
+            self.assertTrue(ser.service([ser._wake_r], [])[1])
+            self.assertIsNone(ser.terminal_present())
             self.assertTrue(wait_for(lambda: len(kernel.created) > 1), "server never re-armed")
         finally:
             ser.close()
+
+    def test_open_without_dtr_is_a_terminal_but_not_a_client(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            self.assertFalse(ser.terminal_present())
+            drive(ser, kernel, encode_control(CONTROL_OPEN))
+            self.assertTrue(ser.terminal_present())
+            self.assertFalse(ser.client_present())
+        finally:
+            ser.close()
+
+    def test_line_settings_and_break_from_the_terminal(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            drive(ser, kernel, encode_line(2400, 7, 1, 0), encode_break_in(True),
+                  encode_break_in(False), encode_break_in(True))
+            self.assertEqual(ser.line, dict(baud=2400, data_bits=7, parity="O", stop_bits="1"))
+            self.assertEqual(ser.take_break_events(), 2)
+            self.assertEqual(ser.take_break_events(), 0)
+        finally:
+            ser.close()
+
+    def test_unknown_message_is_ignored_and_session_continues(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            drive(ser, kernel, bytes([0x7E, 9]), encode_data(b"ok"))
+            self.assertTrue(ser.driver_present())
+            self.assertEqual(ser.service([ser._wake_r], [])[0], b"ok")
+        finally:
+            ser.close()
+
+    def test_malformed_message_drops_the_connection(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            kernel.read_chunks.append(bytes([0x10, 1, 2]))
+            self.assertTrue(wait_for(lambda: not ser.driver_present()))
+            self.assertIn("CONTROL", ser.protocol_error)
+        finally:
+            ser.close()
+
+
+class ModemLineTests(unittest.TestCase):
+    """Modem -> DTE: DCD, DSR, CTS, RI, BREAK."""
+
+    def test_status_follows_update_lines_and_is_sent_only_on_change(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            base = len(sent(kernel, MSG_STATUS))
+            ser.update_lines(True, False, True, False)
+            ser.update_lines(True, False, True, False)
+            ser.update_lines(True, True, True, False)
+            ser.update_lines(False, False, True, False, dsr=False)
+            self.assertEqual(sent(kernel, MSG_STATUS)[base:], [
+                encode_status(STATUS_DCD | STATUS_DSR | STATUS_CTS),
+                encode_status(STATUS_DCD | STATUS_RI | STATUS_DSR | STATUS_CTS),
+                encode_status(STATUS_CTS)])
+        finally:
+            ser.close()
+
+    def test_status_set_before_the_driver_arrives_is_sent_in_the_handshake(self):
+        ser, kernel = make_ser()
+        try:
+            ser.update_lines(True, False, True, False, dsr=True)
+            attach(ser, kernel)
+            self.assertEqual(sent(kernel, MSG_STATUS), [encode_status(STATUS_DCD | STATUS_DSR | STATUS_CTS)])
+        finally:
+            ser.close()
+
+    def test_k3_drops_cts_on_backlog_and_holds_output_on_rts(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            drive(ser, kernel, encode_control(CONTROL_DTR))      # RTS low
+            ser.update_lines(True, False, True, True, backlog=PIPE_CTS_BACKLOG_BITS)
+            self.assertEqual(sent(kernel, MSG_STATUS)[-1], encode_status(STATUS_DCD | STATUS_DSR))
+            self.assertFalse(ser.signals()["CTS"])
+            ser.write(b"held")
+            self.assertEqual(sent(kernel, MSG_DATA), [], "output sent while the terminal's RTS was low")
+            self.assertEqual(ser.write_fds(), [], "busy-loop: write_fds offered while held")
+            drive(ser, kernel, encode_control(CONTROL_DTR | CONTROL_RTS))
+            ser.service([ser._wake_r], [])
+            self.assertEqual(sent(kernel, MSG_DATA), [encode_data(b"held")])
+            ser.update_lines(True, False, True, True, backlog=0)
+            self.assertEqual(sent(kernel, MSG_STATUS)[-1], encode_status(STATUS_DCD | STATUS_DSR | STATUS_CTS))
+        finally:
+            ser.close()
+
+    def test_without_k3_rts_low_does_not_hold_output(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            drive(ser, kernel, encode_control(CONTROL_DTR))
+            ser.update_lines(True, False, True, False)
+            ser.write(b"free")
+            self.assertEqual(sent(kernel, MSG_DATA), [encode_data(b"free")])
+        finally:
+            ser.close()
+
+    def test_send_break_to_the_terminal(self):
+        ser, kernel = make_ser()
+        try:
+            self.assertFalse(ser.send_break(300), "BREAK claimed with no driver")
+            attach(ser, kernel)
+            self.assertTrue(ser.send_break(300))
+            self.assertEqual(sent(kernel, MSG_BREAK_OUT), [bytes([MSG_BREAK_OUT, 0x2C, 0x01])])
+            self.assertTrue(ser.place_break_before_pending_output())
+        finally:
+            ser.close()
+
+    def test_close_drops_every_modem_line(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            ser.update_lines(True, True, True, False)
+        finally:
+            ser.close()
+        self.assertEqual(sent(kernel, MSG_STATUS)[-1], encode_status(0))
 
 
 class DataPathTests(unittest.TestCase):
     def test_service_delivers_bytes_from_the_driver(self):
         ser, kernel = make_ser()
         try:
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present))
-            kernel.read_chunks.extend([b"AT", b"\r\n"])
-            self.assertTrue(wait_for(lambda: ser._rx.qsize() == 2))
+            attach(ser, kernel)
+            drive(ser, kernel, encode_data(b"AT"), encode_data(b"\r\n"))
             data, dropped = ser.service([ser._wake_r], [])
             self.assertEqual(data, b"AT\r\n")
             self.assertFalse(dropped)
         finally:
             ser.close()
 
-    def test_write_reaches_the_pipe(self):
+    def test_binary_that_looks_like_control_stays_data(self):
         ser, kernel = make_ser()
         try:
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present))
-            ser.write(b"CONNECT 9600\r\n")
-            self.assertEqual(b"".join(kernel.written), b"CONNECT 9600\r\n")
+            attach(ser, kernel)
+            tricky = encode_control(CONTROL_DTR) + encode_hello() + bytes(range(256))
+            drive(ser, kernel, encode_data(tricky))
+            self.assertEqual(ser.service([ser._wake_r], [])[0], tricky)
+            self.assertFalse(ser.client_present())
+        finally:
+            ser.close()
+
+    def test_write_is_framed_in_data_messages_of_at_most_4096(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            payload = bytes(i & 0xFF for i in range(MAX_DATA * 2 + 5))
+            ser.write(payload)
+            frames = sent(kernel, MSG_DATA)
+            self.assertEqual([len(f) - 1 for f in frames], [MAX_DATA, MAX_DATA, 5])
+            self.assertEqual(b"".join(f[1:] for f in frames), payload)
             self.assertEqual(ser.write_fds(), [])
         finally:
             ser.close()
 
-    def test_partial_write_keeps_remainder(self):
+    def test_full_pipe_keeps_the_backlog(self):
         ser, kernel = make_ser()
         try:
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present))
+            attach(ser, kernel)
+            kernel.write_partial = 0             # no room: nothing written
+            ser.write(b"ABCDE")
+            self.assertEqual(bytes(ser.pending), b"ABCDE")
+            ser.service([], [ser._wake_r])
+            self.assertEqual(sent(kernel, MSG_DATA)[-1], encode_data(b"ABCDE"))
+            self.assertEqual(ser.output_pending(), 0)
+        finally:
+            ser.close()
+
+    def test_partial_message_write_drops_the_connection(self):
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
             kernel.write_partial = 2
             ser.write(b"ABCDE")
-            self.assertEqual(bytes(ser.pending), b"CDE")
-            _, _ = ser.service([], [ser._wake_r])
-            self.assertEqual(b"".join(kernel.written), b"ABCDE")
+            self.assertTrue(wait_for(lambda: not ser.driver_present()), "corrupt stream kept")
+            self.assertEqual(bytes(ser.pending), b"ABCDE", "bytes lost with the connection")
         finally:
             ser.close()
 
@@ -277,11 +513,20 @@ class DataPathTests(unittest.TestCase):
         try:
             ser.write(b"HELD")
             self.assertEqual(bytes(ser.pending), b"HELD")
-            self.assertEqual(kernel.written, [])
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present))
-            ser.write(b"")  # nudge; pending is already non-empty
-            self.assertEqual(b"".join(kernel.written), b"HELD")
+            self.assertEqual(ser.write_fds(), [], "busy-loop while the driver is away")
+            attach(ser, kernel)
+            ser.service([ser._wake_r], [])
+            self.assertEqual(sent(kernel, MSG_DATA), [encode_data(b"HELD")])
+        finally:
+            ser.close()
+
+    def test_discard_output(self):
+        ser, _ = make_ser()
+        try:
+            ser.write(b"drop me")
+            self.assertEqual(ser.output_pending(), 7)
+            self.assertTrue(ser.discard_output())
+            self.assertEqual(ser.output_pending(), 0)
         finally:
             ser.close()
 
@@ -296,9 +541,8 @@ class DataPathTests(unittest.TestCase):
     def test_dead_pipe(self):
         ser, kernel = make_ser()
         try:
+            attach(ser, kernel)
             kernel.fail_write = True
-            kernel.auto_connect = True
-            self.assertTrue(wait_for(ser.client_present))
             with self.assertRaises(OSError):
                 ser.write(b"AT\r")
             with self.assertRaises(OSError):
@@ -316,17 +560,113 @@ class DataPathTests(unittest.TestCase):
 
     def test_close_stops_the_reader_and_closes_the_wake_sockets(self):
         kernel = FakePipeKernel()
-        kernel.auto_connect = True
         ser, _ = make_ser(kernel)
-        self.assertTrue(wait_for(ser.client_present))
+        attach(ser, kernel)
         wake_r, wake_w = ser._wake_r, ser._wake_w
         ser.close()
         self.assertTrue(kernel.closed, "no pipe instance was closed")
-        # Both wake sockets are closed and the reader thread has exited, so the
-        # worker can be torn down without a lingering thread.
         self.assertEqual(wake_r.fileno(), -1)
         self.assertEqual(wake_w.fileno(), -1)
         self.assertFalse(ser._reader.is_alive())
+
+
+@unittest.skipUnless(sys.platform == "win32", "ctypes.set_last_error is Windows only")
+class KernelCancelRaceTests(unittest.TestCase):
+    """The poll timeout and a message's arrival can cross: the wait times out, the read completes,
+    then CancelIoEx finds nothing to cancel. The message was already taken from the pipe."""
+
+    class FakeKernel32:
+        WAIT_TIMEOUT = 258
+
+        def __init__(self, message, cancelled=False):
+            self.message, self.cancelled, self.buffer = message, cancelled, None
+
+        def CreateEventW(self, *args):
+            return 1
+
+        def CloseHandle(self, handle):
+            return 1
+
+        def ReadFile(self, handle, buf, size, read, overlapped):
+            self.buffer = buf
+            ctypes.set_last_error(997)              # ERROR_IO_PENDING
+            return 0
+
+        def WriteFile(self, handle, data, size, written, overlapped):
+            ctypes.set_last_error(997)
+            return 0
+
+        def WaitForSingleObject(self, handle, ms):
+            return self.WAIT_TIMEOUT
+
+        def CancelIoEx(self, handle, overlapped):
+            return 0                                # nothing left to cancel: it completed
+
+        def GetOverlappedResult(self, handle, overlapped, done, wait):
+            if self.cancelled:
+                ctypes.set_last_error(995)          # ERROR_OPERATION_ABORTED
+                return 0
+            if self.buffer is not None:
+                ctypes.memmove(self.buffer, self.message, len(self.message))
+            done._obj.value = len(self.message)
+            return 1
+
+    def kernel(self, fake):
+        from modem_serial_pipe import _PipeKernel
+        k = _PipeKernel.__new__(_PipeKernel)
+        k._k32 = fake
+        k._invalid = -1
+        return k
+
+    def test_message_completed_at_the_timeout_is_returned_not_dropped(self):
+        rts_up = bytes((0x10, 0x07))                # CONTROL: DTR | RTS | OPEN
+        self.assertEqual(self.kernel(self.FakeKernel32(rts_up)).read(1, 4096, 0.01), rts_up)
+
+    def test_cancelled_read_returns_nothing(self):
+        self.assertEqual(self.kernel(self.FakeKernel32(b"x", cancelled=True)).read(1, 4096, 0.01), b"")
+
+    def test_write_completed_at_the_timeout_counts_as_sent(self):
+        self.assertEqual(self.kernel(self.FakeKernel32(b"abc")).write(1, b"abc", 0.01), 3)
+
+    def test_cancelled_write_reports_nothing_sent(self):
+        self.assertEqual(self.kernel(self.FakeKernel32(b"abc", cancelled=True)).write(1, b"abc", 0.01), 0)
+
+    class ConnectKernel32(FakeKernel32):
+        """Records the order of calls around a ConnectNamedPipe that times out."""
+
+        def __init__(self, cancelled=True):
+            super().__init__(b"", cancelled)
+            self.calls = []
+
+        def ConnectNamedPipe(self, handle, overlapped):
+            self.calls.append("connect")
+            ctypes.set_last_error(997)              # ERROR_IO_PENDING
+            return 0
+
+        def CancelIoEx(self, handle, overlapped):
+            self.calls.append("cancel")
+            return 1
+
+        def GetOverlappedResult(self, handle, overlapped, done, wait):
+            self.calls.append("settle" if wait else "peek")
+            return super().GetOverlappedResult(handle, overlapped, done, wait)
+
+        def CloseHandle(self, handle):
+            self.calls.append("close-event")
+            return 1
+
+    def test_a_connect_that_times_out_is_cancelled_and_settled_before_its_memory_goes(self):
+        """The kernel completes a cancelled connect into its OVERLAPPED and signals its event. Freeing
+        them first (as the accept loop did five times a second with no driver) corrupted the heap:
+        workers died in python312.dll within seconds of a port being removed."""
+        fake = self.ConnectKernel32(cancelled=True)
+        self.assertFalse(self.kernel(fake).connect(1, 0.01))
+        self.assertEqual(fake.calls, ["connect", "cancel", "settle", "close-event"])
+
+    def test_a_client_that_attaches_as_the_connect_is_cancelled_is_kept(self):
+        fake = self.ConnectKernel32(cancelled=False)
+        self.assertTrue(self.kernel(fake).connect(1, 0.01))
+        self.assertEqual(fake.calls, ["connect", "cancel", "settle", "close-event"])
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires Windows named pipes")
@@ -385,6 +725,10 @@ class Win32IntegrationTests(unittest.TestCase):
         k32.CancelIoEx.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
+        k32.SetNamedPipeHandleState.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+                                                ctypes.POINTER(wintypes.DWORD),
+                                                ctypes.POINTER(wintypes.DWORD)]
+        k32.SetNamedPipeHandleState.restype = wintypes.BOOL
         return ctypes, wintypes, k32
 
     def _overlapped(self):
@@ -414,6 +758,14 @@ class Win32IntegrationTests(unittest.TestCase):
                 handle = k32.CreateFileW(self.NAME, self.GENERIC_READ_WRITE, 0, None,
                                          self.OPEN_EXISTING, self.FILE_FLAG_OVERLAPPED, None)
                 if handle != wintypes.HANDLE(-1).value and handle:
+                    # The driver's side of protocol 2: message mode, HELLO first,
+                    # then HELLO and STATUS come back.
+                    mode = wintypes.DWORD(0x00000002)       # PIPE_READMODE_MESSAGE
+                    if not k32.SetNamedPipeHandleState(handle, ctypes.byref(mode), None, None):
+                        self.fail("client message mode: %s" % ctypes.WinError(ctypes.get_last_error()))
+                    self._client_write(handle, encode_hello())
+                    self.assertEqual(self._client_read(handle), encode_hello())
+                    self.assertEqual(self._client_read(handle)[0], MSG_STATUS)
                     return handle
             if time.monotonic() >= deadline:
                 self.fail("server never published %s (dead=%s): %s"
@@ -450,12 +802,14 @@ class Win32IntegrationTests(unittest.TestCase):
     def test_client_connects_and_data_flows_both_ways(self):
         handle = self._client()
         try:
-            self.assertTrue(wait_for(self.ser.client_present), "driver never seen as present")
+            self.assertTrue(wait_for(self.ser.driver_present), "driver never seen as present")
             # Driver -> terminal
             self.ser.write(b"\r\nCONNECT 9600\r\n")
-            self.assertEqual(self._client_read(handle), b"\r\nCONNECT 9600\r\n")
-            # Terminal -> driver
-            self.assertEqual(self._client_write(handle, b"ATD5551212\r\n"), 12)
+            self.assertEqual(self._client_read(handle), encode_data(b"\r\nCONNECT 9600\r\n"))
+            # Terminal -> driver, with DTR raised first
+            self._client_write(handle, encode_control(CONTROL_DTR | CONTROL_RTS | CONTROL_OPEN))
+            self.assertTrue(wait_for(self.ser.client_present), "DTR never seen")
+            self.assertEqual(self._client_write(handle, encode_data(b"ATD5551212\r\n")), 13)
             self.assertTrue(wait_for(lambda: not self.ser._rx.empty()),
                             "server never received the client's bytes")
             data, dropped = self.ser.service([self.ser._wake_r], [])
@@ -466,16 +820,19 @@ class Win32IntegrationTests(unittest.TestCase):
 
     def test_server_rearms_after_the_client_leaves(self):
         handle = self._client()
+        self.assertTrue(wait_for(self.ser.driver_present))
+        self._client_write(handle, encode_control(CONTROL_DTR))
         self.assertTrue(wait_for(self.ser.client_present))
         self.k32.CloseHandle(handle)
-        self.assertTrue(wait_for(lambda: not self.ser.client_present()),
+        self.assertTrue(wait_for(lambda: not self.ser.driver_present()),
                         "presence never cleared after client exit")
+        self.assertTrue(self.ser.service([self.ser._wake_r], [])[1], "lost driver is not a DTR drop")
         # A second client must be able to attach to the fresh instance.
         second = self._client()
         try:
-            self.assertTrue(wait_for(self.ser.client_present), "server did not re-arm")
+            self.assertTrue(wait_for(self.ser.driver_present), "server did not re-arm")
             self.ser.write(b"OK\r\n")
-            self.assertEqual(self._client_read(second), b"OK\r\n")
+            self.assertEqual(self._client_read(second), encode_data(b"OK\r\n"))
         finally:
             self.k32.CloseHandle(second)
 

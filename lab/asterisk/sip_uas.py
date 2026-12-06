@@ -152,6 +152,7 @@ class SipIncomingCallServer:
         ring_interval: float = 6.0,
         packetization_ms: int = 20,
         supported_audio_codecs: tuple[str, ...] = ("pcmu", "pcma"),
+        busy: Callable[[], bool] | None = None,
     ):
         if packetization_ms not in (10, 20):
             raise ValueError("SIP audio packetization must be 10 or 20 ms")
@@ -168,6 +169,8 @@ class SipIncomingCallServer:
         self.on_incoming = on_incoming
         self.on_ring = on_ring
         self.on_hangup = on_hangup
+        # True while the modem is busied out (ATH1): every new call is answered 486 Busy Here.
+        self.busy = busy
         self.ring_interval = ring_interval
         self._socket: socket.socket | None = None
         self.last_caller: dict = {}              # {'number','name'} of the most recent INVITE's From header
@@ -179,6 +182,8 @@ class SipIncomingCallServer:
 
     def start(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        from udp_reset import no_udp_reset
+        no_udp_reset(sock)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((self.host, self.port))
         sock.settimeout(0.2)
@@ -377,7 +382,7 @@ class SipIncomingCallServer:
                     self._answer_sdp(current.negotiated_codec or "pcmu") if current.answered else "",
                 )
                 return
-            if current is not None:
+            if current is not None or (self.busy is not None and self.busy()):
                 temporary = SipInvite(source, headers, request_uri, body)
                 self._send_response(temporary, "486 Busy Here")
                 return

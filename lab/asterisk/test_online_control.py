@@ -29,7 +29,7 @@ class OnlineCommands(unittest.TestCase):
         self.assertEqual(self.actions,[4]);self.assertEqual(self.resumed,[])
         self.assertEqual(self.dce.feed(b'ATO5\r'),b'\r\nERROR\r\n')
         self.dce.finish_online_control(31200,'/LAPM')
-        self.assertEqual(self.dce.take_notifications(),b'\r\nCONNECT 31200/LAPM\r\n')
+        self.assertEqual(self.dce.take_notifications(),b'\r\nCONNECT 31200/ARQ/LAPM\r\n')
         self.assertEqual(self.resumed,[True]);self.assertIs(self.dce._call,call)
         self.assertEqual((call['chars_sent'],call['chars_received']),(19,23))
 
@@ -80,7 +80,7 @@ class V32OnlineControl(unittest.TestCase):
         result=owner.poll();self.assertEqual(result['status'],'retrained')
         self.assertEqual(result['procedure'],'V32bis-section-7')
         d.finish_online_control(result['tx_rate'],'/LAPM')
-        self.assertEqual(d.take_notifications(),b'\r\nCONNECT 9600/LAPM\r\n')
+        self.assertEqual(d.take_notifications(),b'\r\nCONNECT 9600/ARQ/LAPM\r\n')
         self.assertIs(d._call,call);self.assertEqual((call['chars_sent'],call['chars_received']),(123,456))
         self.assertIsNone(owner.poll())
 
