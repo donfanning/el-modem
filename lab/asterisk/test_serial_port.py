@@ -41,6 +41,30 @@ class TcpSerialTests(unittest.TestCase):
         self.assertEqual(pump(self.ser), (b"", True))
         self.ser.write(b"ignored")                       # no client: must not raise
 
+    @unittest.skipIf(sys.platform == "darwin", "macOS sizes a loopback client's send buffer itself: it reads back "
+                     "about 64 KiB after SO_SNDBUF 8192 and holds ~200 KiB more. macOS uses the PTY by default")
+    def test_holds_little_while_the_modem_is_not_reading(self):
+        """Like a cable, the port must not hide a large buffer: sz writing into a 14400 bit/s call through an
+        autotuned socket finished long before its data reached the line, and its 60 s wait for the far end's
+        answer ran out. With the modem not reading, a writer blocks soon."""
+        c = socket.socket()
+        for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            c.setsockopt(socket.SOL_SOCKET, option, 8192)
+        c.connect(("127.0.0.1", self.port))
+        try:
+            pump(self.ser, 0.1)                          # accepted, then never read again
+            c.setblocking(False)
+            sent, idle_since, chunk = 0, time.time(), b"x" * 4096
+            while time.time() - idle_since < 1.0:
+                try:
+                    sent += c.send(chunk)
+                    idle_since = time.time()
+                except BlockingIOError:
+                    time.sleep(0.05)
+            self.assertLess(sent, 100 * 1024)
+        finally:
+            c.close()
+
     def test_new_client_replaces_old(self):
         a = socket.create_connection(("127.0.0.1", self.port))
         pump(self.ser, 0.1)

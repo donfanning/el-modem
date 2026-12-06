@@ -575,8 +575,19 @@ class V8Negotiator:
         msg_len = len(build_message(self.cf, self.mods, self.protocols,
                                     pcm=self.pcm_availability,
                                     pstn_access_bits=self.pstn_access_bits))
+        # CJ's first start bit must follow a mark. In the ten-ones preamble it does already; inside the synchronisation
+        # word (0000001111) the zeros already sent would run into it, the answerer would frame only two zero octets and
+        # keep sending JM (the desk circuit, 2026-12-03: one call in ten), so the word is finished first: it ends in
+        # ones. Inside an octet, its remaining bits up to the stop bit.
         pos = src.consumed % msg_len
-        src.bits = src.bits[:0 if pos <= 20 else (10 - (pos - 20) % 10) % 10]
+        head = len(PREAMBLE) + len(SYNC_CM_JM)
+        if pos <= len(PREAMBLE):
+            keep = 0
+        elif pos <= head:
+            keep = head - pos
+        else:
+            keep = (10 - (pos - head) % 10) % 10
+        src.bits = src.bits[:keep]
         src.bits += _octet_bits(0) * 3
         self._tx = src
         self._set("cj_pending")

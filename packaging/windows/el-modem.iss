@@ -3,7 +3,10 @@
 ; too old, it is downloaded from Microsoft at install time, checked for a valid Microsoft Authenticode
 ; signature, then run. See lab/WINDOWS_ATTRIBUTION_2026_10_13.md.
 ;
-; iscc /DSourceDir=<extracted candidate archive> /DAppVersion=0.5.0-rc1 /DOutputDir=<dir> el-modem.iss
+; iscc /DSourceDir=<extracted candidate archive> /DAppVersion=0.6.0-rc1 /DOutputDir=<dir> el-modem.iss
+;
+; The virtual COM driver is not in here: it is its own installer, El-Modem Virtual COM Driver
+; (packaging/windows-driver/el-modem-driver.iss).
 #ifndef SourceDir
   #error SourceDir (extracted el-modem-*-windows-x86_64 archive) is required
 #endif
@@ -12,18 +15,6 @@
 #endif
 #ifndef OutputDir
   #define OutputDir "."
-#endif
-; DriverDir is the staged, signed virtual-COM driver payload
-; (build_driver_cert.ps1 + sign_driver.ps1 + the WDK build output). Absent for
-; builds produced without a signed driver, in which case nothing driver-related
-; is installed and no certificate is touched.
-#ifndef DriverDir
-  #define DriverDir ""
-#endif
-#if DriverDir == ""
-  #define DriverIncluded 0
-#else
-  #define DriverIncluded 1
 #endif
 
 [Setup]
@@ -55,23 +46,12 @@ Source: "{#SourceDir}\MANIFEST.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\third-party\*"; DestDir: "{app}\third-party"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\packaging\*"; DestDir: "{app}\packaging"; Flags: ignoreversion recursesubdirs createallsubdirs
-; The signed driver payload and the scripts that install and remove it.
-; The signing key is NOT here: only the public .cer ever ships.
-#if DriverIncluded
-; Exact payload list: never enumerate a drive root or collect signing keys.
-Source: "{#DriverDir}\virtualserial2um.inf"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "{#DriverDir}\VirtualSerial2um.dll"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "{#DriverDir}\wudf.cat"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "{#DriverDir}\ElModemTestSigning.cer"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "install_driver.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
-Source: "uninstall_driver.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
-#endif
 Source: "{#SourceDir}\qualification\*"; DestDir: "{app}\qualification"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
-[Dirs]
-#if DriverIncluded
-Name: "{app}\driver"
-#endif
+[InstallDelete]
+; 0.5.0-rc1 shipped a test-signed driver in {app}\driver. The virtual COM driver is now its own installer
+; (El-Modem Virtual COM Driver); PrepareToInstall removes rc1's driver before these files go.
+Type: filesandordirs; Name: "{app}\driver"
 
 [Icons]
 ; El-Modem is a terminal application: the shortcut opens it in a console window.
@@ -83,16 +63,8 @@ const
   VCRedistUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe';
   VCRegistryKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
   MinimumMinor = 40;   { 14.40 = Visual Studio 2022 17.10; the runtime the frozen build was checked with }
-  { Whether this build carries the signed driver payload. Decided at compile
-    time: InitializeWizard runs before files are extracted, so probing the
-    install directory there always reports false. }
-  DriverIncluded = {#DriverIncluded};
-
-var
-  { Set to '1' when the user declines the test-signed driver. A variable, not a
-    constant: Pascal Script cannot assign to a const, and ISCC reports that as an
-    opaque 'Internal error (20)'. }
-  WizardNoDriver: String;
+  { Written by elmodem-drvinst (El-Modem Virtual COM Driver) while its driver is installed. }
+  DriverRecordKey = 'SOFTWARE\El-Modem\Driver';
 
 function VCRuntimeCurrent: Boolean;
 var
@@ -166,11 +138,40 @@ begin
     Result := 'The Microsoft Visual C++ Redistributable installer failed (exit code ' + IntToStr(Code) + ').';
 end;
 
+(* Upgrading over 0.5.0-rc1: it installed a test-signed driver and trusted its project test-signing
+  certificate, whose private key lived on a build machine. Remove both with rc1's own script, which is still
+  in {app}\driver, unless El-Modem Virtual COM Driver is installed: it has already replaced rc1's driver and
+  retired that certificate (and rc1's script would remove its ports too). *)
+procedure RemoveRc1Driver();
+var
+  Script: String;
+  Code: Integer;
+begin
+  Script := ExpandConstant('{app}\driver\uninstall_driver.ps1');
+  if not FileExists(Script) then Exit;
+  if RegKeyExists(HKLM64, DriverRecordKey) then
+  begin
+    Log('El-Modem Virtual COM Driver is installed; leaving its ports alone and deleting rc1''s driver files.');
+    Exit;
+  end;
+  if not WizardSilent then
+    MsgBox('This computer has the test-signed virtual COM driver from El-Modem 0.5.0-rc1. Setup removes it ' +
+           'now, together with the test certificate it trusted.' + #13#10#13#10 +
+           'For an El-Modem COM port, install El-Modem Virtual COM Driver afterwards.', mbInformation, MB_OK);
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -DriverPackage "' +
+          ExpandConstant('{app}\driver') + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log('rc1 driver and test certificate removal: exit ' + IntToStr(Code))
+  else
+    Log('rc1 driver removal did not start: ' + SysErrorMessage(Code));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Problem, Answer: String;
+  Problem: String;
 begin
   Result := '';
+  RemoveRc1Driver;
   { /ForceVCRedist=1 exercises the download path even when a current runtime is present (used by CI). }
   if (not VCRuntimeCurrent) or (ExpandConstant('{param:ForceVCRedist|0}') = '1') then
   begin
@@ -184,92 +185,4 @@ begin
         Result := Problem;
     end;
   end;
-end;
-
-function DriverPayloadExists: Boolean;
-begin
-  Result := DriverIncluded = 1;
-end;
-
-{ The driver is test-signed, so installing it means trusting a certificate on
-  this machine. Say exactly what that does before doing it, and let a silent
-  install be told not to. }
-procedure InitializeWizard();
-var
-  Response: Integer;
-begin
-  if not DriverPayloadExists then
-  begin
-    Log('This build carries no signed driver payload; the driver and its certificate will be skipped.');
-    Exit;
-  end;
-  if WizardSilent then
-  begin
-    Log('Silent install; installing the driver without prompting.');
-    Exit;
-  end;
-  Response := MsgBox(
-    'The El-Modem virtual COM driver is included with this installer.' + #13#10#13#10 +
-    'It is currently TEST-SIGNED, so installing it adds a certificate to this ' +
-    'computer''s Trusted Root and Trusted Publishers stores. Anything signed with ' +
-    'that certificate would then be trusted here without kernel code integrity review.' + #13#10#13#10 +
-    'The certificate is removed again when El-Modem is uninstalled.' + #13#10#13#10 +
-    'Install the driver now?', mbConfirmation, MB_YESNO);
-  if Response = IDNO then
-  begin
-    WizardNoDriver := '1';
-    Log('User declined driver installation; the driver and its certificate will be skipped.');
-  end;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ResultCode: Integer;
-  CommandLine, Output: String;
-  Installed: Boolean;
-begin
-  if CurStep <> ssPostInstall then Exit;
-  if not DriverPayloadExists then Exit;
-  if WizardNoDriver = '1' then Exit;
-
-  { Run after installation so the rest of El-Modem is already in place if this
-    fails: a missing COM port does not make the program unusable. }
-  CommandLine :=
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-    ExpandConstant('{app}\driver\install_driver.ps1') +
-    '" -DriverPackage "' + ExpandConstant('{app}\driver') + '"';
-  Installed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-                    CommandLine, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-  { Exit 0 = installed, 2 = staged but no COM port (usually no WDK present). }
-  if (not Installed) or (ResultCode = 1) then
-    Log('Driver installation failed (exit ' + IntToStr(ResultCode) + '); El-Modem installed without it.')
-  else if ResultCode = 2 then
-    Log('Driver package staged but no COM port was created (exit 2). ' +
-        'Install the Windows Driver Kit and run: devcon.exe install virtualserial2um.inf UMDF\VirtualSerial2um')
-  else
-    Log('El-Modem virtual COM driver installed.');
-end;
-
-{ Removing the test certificate is the point of uninstalling: while it is
-  trusted, this machine accepts anything signed with it. Runs before Inno
-  deletes the install directory, because the script lives there. }
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
-  Installed: Boolean;
-begin
-  if CurUninstallStep <> usUninstall then Exit;
-  if not FileExists(ExpandConstant('{app}\driver\uninstall_driver.ps1')) then Exit;
-  if WizardNoDriver = '1' then Exit;
-  Installed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-                    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-                    ExpandConstant('{app}\driver\uninstall_driver.ps1') +
-                    '" -DriverPackage "' + ExpandConstant('{app}\driver') + '"',
-                    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  if Installed then
-    Log('Driver and test certificate removal finished (exit ' + IntToStr(ResultCode) + ').')
-  else
-    Log('Driver removal did not complete (exit ' + IntToStr(ResultCode) +
-        '). Run: powershell -File "' + ExpandConstant('{app}\driver\uninstall_driver.ps1') + '"');
 end;

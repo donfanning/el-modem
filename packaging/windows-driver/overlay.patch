@@ -1,3 +1,5 @@
+diff --git a/ComPort/VirtualSerial2um.vcxproj b/ComPort/VirtualSerial2um.vcxproj
+index a0b93e7..6bd9d03 100644
 --- a/ComPort/VirtualSerial2um.vcxproj
 +++ b/ComPort/VirtualSerial2um.vcxproj
 @@ -177,6 +177,7 @@
@@ -8,9 +10,11 @@
      <ClCompile Include="..\device.c" />
      <ClCompile Include="..\driver.c" />
      <ClCompile Include="..\queue.c" />
+diff --git a/ComPort/virtualserial2um.inx b/ComPort/virtualserial2um.inx
+index 906b7ed..1408c85 100644
 --- a/ComPort/virtualserial2um.inx
 +++ b/ComPort/virtualserial2um.inx
-@@ -19,7 +19,7 @@
+@@ -19,7 +19,7 @@ DriverVer=03/25/2005,0.0.0.1
  PnpLockdown=1
  
  [Manufacturer]
@@ -19,7 +23,15 @@
  
  [Microsoft.NT$ARCH$.10.0...17134]
  %VirtualSerialDeviceName%=VirtualSerial_Install,UMDF\VirtualSerial2um
-@@ -98,8 +98,8 @@
+@@ -91,6 +91,7 @@ ServiceBinary=%13%\Virtualserial2um.dll
+ 
+ [SetDeviceType_AddReg]
+ HKR,,DeviceType,0x10001,0x0000001b  ; 0x1b = FILE_DEVICE_SERIAL_PORT
++HKR,,Exclusive,0x10001,1            ; one application at a time, as a COM port
+ 
+ [UMDriverCopy]
+ Virtualserial2um.dll
+@@ -98,8 +99,8 @@ Virtualserial2um.dll
  ; =================== Generic ==================================
  
  [Strings]
@@ -32,9 +44,11 @@
  WudfRdDisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
 -VirtualSerialDeviceName="Microsoft VirtualSerial Sample (UMDF 2)"
 +VirtualSerialDeviceName="El-Modem Virtual COM Port"
+diff --git a/VirtualSerial.sln b/VirtualSerial.sln
+index 49d472a..998bec5 100644
 --- a/VirtualSerial.sln
 +++ b/VirtualSerial.sln
-@@ -1,15 +1,10 @@
+@@ -1,16 +1,11 @@
 -
  Microsoft Visual Studio Solution File, Format Version 12.00
  # Visual Studio 2013
@@ -45,12 +59,13 @@
 -Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "FakeModem", "FakeModem", "{704FA9C6-88FA-4381-8FA5-3407E62FAF20}"
 -EndProject
  Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VirtualSerial2um", "ComPort\VirtualSerial2um.vcxproj", "{65A037CB-9245-442A-A791-5CFC34E97BF7}"
--EndProject
--Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "fakemodem2um", "FakeModem\fakemodem2um.vcxproj", "{CD78D78F-B132-4E6F-A11F-B62185A6152A}"
  EndProject
+-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "fakemodem2um", "FakeModem\fakemodem2um.vcxproj", "{CD78D78F-B132-4E6F-A11F-B62185A6152A}"
+-EndProject
  Global
  	GlobalSection(SolutionConfigurationPlatforms) = preSolution
-@@ -21,26 +16,17 @@
+ 		Debug|ARM64 = Debug|ARM64
+@@ -21,26 +16,17 @@ Global
  	GlobalSection(ProjectConfigurationPlatforms) = postSolution
  		{65A037CB-9245-442A-A791-5CFC34E97BF7}.Debug|ARM64.ActiveCfg = Debug|ARM64
  		{65A037CB-9245-442A-A791-5CFC34E97BF7}.Debug|ARM64.Build.0 = Debug|ARM64
@@ -77,9 +92,12 @@
 -		{CD78D78F-B132-4E6F-A11F-B62185A6152A} = {704FA9C6-88FA-4381-8FA5-3407E62FAF20}
  	EndGlobalSection
  EndGlobal
+diff --git a/broker.c b/broker.c
+new file mode 100644
+index 0000000..b73f151
 --- /dev/null
 +++ b/broker.c
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,619 @@
 +/*++
 +
 +Copyright (c) El-Modem Project
@@ -90,7 +108,8 @@
 +
 +Abstract:
 +
-+    Pumps bytes between the driver's serial ring buffer and a named pipe.
++    The port's link to El-Modem: a named-pipe client speaking protocol
++    version 2 (PROTOCOL.md). Data and every RS-232 line travel as messages.
 +
 +--*/
 +
@@ -101,66 +120,60 @@
 +#include <stdio.h>
 +#include <string.h>
 +#include <wchar.h>
++#include <TraceLoggingProvider.h>
++#include <winmeta.h>
 +
 +//
-+// Minimal diagnostic sink. The WPP Trace() calls in this driver have no
-+// collector attached, so broker failures were invisible. This writes the
-+// Win32 error straight to a world-readable file so a failed connect can be
-+// diagnosed without attaching a debugger to WUDFHost.
++// Diagnostics go to ETW (TraceLogging), provider "ElModem.VirtualCom",
++// {cd605cb3-abe3-51ce-aac9-7b5287b434b3} (the GUID is derived from the name,
++// so tools that take a provider name find it). Nothing is written to disk
++// unless someone starts a trace session; nothing is world-readable.
 +//
-+#define BROKER_LOG_PATH    "C:\\Users\\Public\\elmodem-broker.log"
++//   logman start vcom -p {cd605cb3-abe3-51ce-aac9-7b5287b434b3} -o vcom.etl -ets
++//   logman stop vcom -ets & tracerpt vcom.etl -of CSV
++//
++TRACELOGGING_DEFINE_PROVIDER(
++    g_VcomProvider,
++    "ElModem.VirtualCom",
++    (0xcd605cb3, 0xabe3, 0x51ce, 0xaa, 0xc9, 0x7b, 0x52, 0x87, 0xb4, 0x34, 0xb3));
 +
-+//
-+// Append one already-formatted line to the diagnostic log.
-+//
-+static VOID
-+BrokerLogLine(
-+    _In_ PCSTR Line
++VOID
++VcomTraceRegister(
++    VOID
 +    )
 +{
-+    HANDLE  file;
-+    DWORD   written = 0;
-+
-+    file = CreateFileA(BROKER_LOG_PATH,
-+                       FILE_APPEND_DATA,
-+                       FILE_SHARE_READ | FILE_SHARE_WRITE,
-+                       NULL,
-+                       OPEN_ALWAYS,
-+                       FILE_ATTRIBUTE_NORMAL,
-+                       NULL);
-+
-+    if (file == INVALID_HANDLE_VALUE) {
-+        return;
-+    }
-+
-+    WriteFile(file, Line, (DWORD) strlen(Line), &written, NULL);
-+    CloseHandle(file);
++    TraceLoggingRegister(g_VcomProvider);
 +}
 +
++VOID
++VcomTraceUnregister(
++    VOID
++    )
++{
++    TraceLoggingUnregister(g_VcomProvider);
++}
++
++//
++// A driver-wide event: message and a status or Win32 error code.
++//
 +VOID
 +BrokerLogA(
 +    _In_ PCSTR Message,
 +    _In_ DWORD  Code
 +    )
 +{
-+    CHAR    line[192];
-+    int     n;
-+
-+    n = sprintf_s(line, sizeof(line), "%lu %s error=%lu\r\n",
-+                  (unsigned long) GetTickCount(), Message, (unsigned long) Code);
-+    if (n < 0) {
-+        return;
-+    }
-+
-+    BrokerLogLine(line);
++    TraceLoggingWrite(g_VcomProvider,
++                      "Driver",
++                      TraceLoggingLevel(WINEVENT_LEVEL_INFO),
++                      TraceLoggingString(Message, "Message"),
++                      TraceLoggingHexUInt32(Code, "Code"));
 +}
 +
 +#define BrokerLog(m, c) BrokerLogA((m), (c))
 +
 +//
-+// Record which port and pipe a line is about. This earns its own sink: the log
-+// is one file for every port on the machine, so with more than one installed
-+// "which port is this line about" has to be answerable from the line itself.
++// A per-port event. Every port of every El-Modem instance logs to the same
++// provider, so each event names its port and pipe.
 +//
 +static VOID
 +BrokerLogPort(
@@ -169,30 +182,13 @@
 +    _In_ DWORD           Code
 +    )
 +{
-+    CHAR    pipe[ELMODEM_PIPE_NAME_CCH * 2];
-+    CHAR    port[ELMODEM_PORT_NAME_CCH * 2];
-+    CHAR    line[sizeof(pipe) + sizeof(port) + 96];
-+    int     n;
-+
-+    pipe[0] = '\0';
-+    port[0] = '\0';
-+
-+    WideCharToMultiByte(CP_ACP, 0, Broker->PipeName, -1,
-+                        pipe, sizeof(pipe), NULL, NULL);
-+    WideCharToMultiByte(CP_ACP, 0, Broker->PortName, -1,
-+                        port, sizeof(port), NULL, NULL);
-+
-+    n = sprintf_s(line, sizeof(line), "%lu pipe=%s port=%s %s error=%lu\r\n",
-+                  (unsigned long) GetTickCount(),
-+                  pipe,
-+                  port,
-+                  Message,
-+                  (unsigned long) Code);
-+    if (n < 0) {
-+        return;
-+    }
-+
-+    BrokerLogLine(line);
++    TraceLoggingWrite(g_VcomProvider,
++                      "Port",
++                      TraceLoggingLevel(WINEVENT_LEVEL_INFO),
++                      TraceLoggingWideString(Broker->PortName, "Port"),
++                      TraceLoggingWideString(Broker->PipeName, "Pipe"),
++                      TraceLoggingString(Message, "Message"),
++                      TraceLoggingHexUInt32(Code, "Code"));
 +}
 +
 +//
@@ -240,185 +236,6 @@
 +    WdfObjectDelete(string);
 +    return FALSE;
 +}
-+
-+VOID
-+BrokerPump(
-+    _In_ PBROKER_CONTEXT BrokerContext
-+    );
-+
-+DWORD
-+WINAPI
-+BrokerThreadProc(
-+    _In_ LPVOID Parameter
-+    )
-+{
-+    PBROKER_CONTEXT broker = (PBROKER_CONTEXT) Parameter;
-+    BYTE            buffer[BROKER_BUFFER_SIZE];
-+    int             firstAttempt = 1;
-+
-+    BrokerLog("thread entered", 0);
-+
-+    while (InterlockedCompareExchange(&broker->Stop, 0, 0) == 0) {
-+
-+        if (firstAttempt) {
-+            BrokerLog("first CreateFile attempt", 0);
-+            firstAttempt = 0;
-+        }
-+
-+        if (broker->Pipe == INVALID_HANDLE_VALUE) {
-+
-+            //
-+            // El-Modem may not be running yet, or may have restarted. Retry
-+            // quietly until it appears.
-+            //
-+            broker->Pipe = CreateFileW(broker->PipeName,
-+                                       GENERIC_READ | GENERIC_WRITE,
-+                                       0,
-+                                       NULL,
-+                                       OPEN_EXISTING,
-+                                       0,
-+                                       NULL);
-+
-+            if (broker->Pipe == INVALID_HANDLE_VALUE) {
-+                BrokerLogPort(broker,
-+                              "CreateFile failed",
-+                              (DWORD) GetLastError());
-+                Sleep(100);
-+                continue;
-+            }
-+
-+            BrokerLogPort(broker, "connected", 0);
-+
-+            Trace(TRACE_LEVEL_INFO, "Broker connected to El-Modem pipe");
-+        }
-+
-+        //
-+        // The ring is inbound only. Terminal output is sent straight to the
-+        // pipe by BrokerSend() from EvtIoWrite; pulling from the ring here
-+        // would immediately echo the modem's own data straight back to it,
-+        // and the terminal would never see anything.
-+        //
-+
-+        //
-+        // Deliver anything El-Modem sent to the terminal. PeekNamedPipe keeps
-+        // this non-blocking so the pump never stalls behind a slow reader.
-+        //
-+        {
-+            DWORD  inPipe = 0;
-+            DWORD  got = 0;
-+            NTSTATUS status;
-+
-+            if (!PeekNamedPipe(broker->Pipe,
-+                               NULL, 0, NULL, &inPipe, NULL)) {
-+
-+                //
-+                // El-Modem closed its end. PeekNamedPipe is the first call that
-+                // can observe a disconnect, so its failure must be handled here:
-+                // if it were only guarded by the "any bytes?" test below, the
-+                // pump would spin on a dead handle forever and never reconnect
-+                // after El-Modem restarted.
-+                //
-+                BrokerLogPort(broker,
-+                              "pipe disconnected",
-+                              (DWORD) GetLastError());
-+                CloseHandle(broker->Pipe);
-+                broker->Pipe = INVALID_HANDLE_VALUE;
-+                continue;
-+            }
-+
-+            if (inPipe > 0) {
-+
-+                DWORD toRead = (inPipe > sizeof(buffer)) ?
-+                                (DWORD) sizeof(buffer) : inPipe;
-+
-+                if (!ReadFile(broker->Pipe, buffer, toRead, &got, NULL)) {
-+                    BrokerLog("pipe ReadFile failed", (DWORD) GetLastError());
-+                    CloseHandle(broker->Pipe);
-+                    broker->Pipe = INVALID_HANDLE_VALUE;
-+                    continue;
-+                }
-+
-+                BrokerLog("pipe->ring bytes", (DWORD) got);
-+
-+                if (got > 0) {
-+                    status = RingBufferWrite(&broker->QueueContext->RingBuffer,
-+                                             buffer,
-+                                             got);
-+                    if (!NT_SUCCESS(status)) {
-+                        Trace(TRACE_LEVEL_ERROR,
-+                            "Broker: RingBufferWrite failed 0x%x",
-+                            status);
-+                    }
-+
-+                    //
-+                    // Data just arrived. Hand any parked read request
-+                    // whatever is now buffered, otherwise the terminal stays
-+                    // blocked until its read timeout expires.
-+                    //
-+                    QueueServicePendingReads(broker->QueueContext);
-+                }
-+            }
-+        }
-+
-+        Sleep(BROKER_POLL_MS);
-+    }
-+
-+    //
-+    // Leaving the thread.
-+    //
-+    if (broker->Pipe != INVALID_HANDLE_VALUE) {
-+        FlushFileBuffers(broker->Pipe);
-+        CloseHandle(broker->Pipe);
-+        broker->Pipe = INVALID_HANDLE_VALUE;
-+    }
-+
-+    Trace(TRACE_LEVEL_INFO, "Broker thread exiting");
-+    return 0;
-+}
-+
-+
-+NTSTATUS
-+BrokerSend(
-+    _In_ PQUEUE_CONTEXT QueueContext,
-+    _In_reads_bytes_(Length) PVOID  Data,
-+    _In_ size_t            Length
-+    )
-+{
-+    PBROKER_CONTEXT broker = (PBROKER_CONTEXT) QueueContext->Broker;
-+    DWORD           written = 0;
-+    size_t          offset = 0;
-+
-+    if ((broker == NULL) || (broker->Pipe == INVALID_HANDLE_VALUE)) {
-+        //
-+        // No peer. Report success and let the caller fall back to the
-+        // built-in AT responder.
-+        //
-+        return STATUS_SUCCESS;
-+    }
-+
-+    while (offset < Length) {
-+        if (!WriteFile(broker->Pipe,
-+                       ((BYTE*) Data) + offset,
-+                       (DWORD) (Length - offset),
-+                       &written,
-+                       NULL)) {
-+            BrokerLogPort(broker,
-+                          "BrokerSend failed",
-+                          (DWORD) GetLastError());
-+            CloseHandle(broker->Pipe);
-+            broker->Pipe = INVALID_HANDLE_VALUE;
-+            break;
-+        }
-+
-+        if (written == 0) {
-+            break;
-+        }
-+        offset += written;
-+    }
-+
-+    return STATUS_SUCCESS;
-+}
-+
 +
 +//
 +// Decide which pipe this port talks to.
@@ -524,10 +341,310 @@
 +    wcsncpy_s(Name, NameCch, ELMODEM_PIPE_DEFAULT, _TRUNCATE);
 +}
 +
++// ------------------------------------------------------------------ pipe I/O
++
++typedef enum _BROKER_IO {
++    BrokerIoDone,
++    BrokerIoTimeout,
++    BrokerIoStopped,
++    BrokerIoFailed
++} BROKER_IO;
++
++//
++// Wait for an overlapped operation, bounded by TimeoutMs and the stop event.
++// On timeout or stop the operation is cancelled and reaped before returning,
++// so the OVERLAPPED and buffer can be reused or freed.
++//
++static BROKER_IO
++BrokerAwait(
++    _In_ PBROKER_CONTEXT Broker,
++    _In_ OVERLAPPED *Overlapped,
++    _In_ DWORD TimeoutMs,
++    _Out_ DWORD *Bytes
++    )
++{
++    HANDLE   waits[2] = { Broker->StopEvent, Overlapped->hEvent };
++    DWORD    which;
++
++    *Bytes = 0;
++    which = WaitForMultipleObjects(2, waits, FALSE, TimeoutMs);
++    if (which == WAIT_OBJECT_0 + 1) {
++        if (GetOverlappedResult(Broker->Pipe, Overlapped, Bytes, FALSE)) {
++            return BrokerIoDone;
++        }
++        return BrokerIoFailed;
++    }
++    CancelIoEx(Broker->Pipe, Overlapped);
++    GetOverlappedResult(Broker->Pipe, Overlapped, Bytes, TRUE);
++    return (which == WAIT_OBJECT_0) ? BrokerIoStopped : BrokerIoTimeout;
++}
++
++//
++// Write one whole message. Message mode writes are atomic, so anything short
++// of the full message is a broken link.
++//
++static BOOLEAN
++BrokerWrite(
++    _In_ PBROKER_CONTEXT Broker,
++    _In_reads_bytes_(Length) const BYTE *Message,
++    _In_ DWORD Length
++    )
++{
++    OVERLAPPED  ov;
++    DWORD       written = 0;
++    BOOLEAN     ok = FALSE;
++
++    ZeroMemory(&ov, sizeof(ov));
++    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    if (ov.hEvent == NULL) {
++        return FALSE;
++    }
++    if (WriteFile(Broker->Pipe, Message, Length, NULL, &ov) || (GetLastError() == ERROR_IO_PENDING)) {
++        ok = (BrokerAwait(Broker, &ov, BROKER_WRITE_TIMEOUT_MS, &written) == BrokerIoDone) &&
++             (written == Length);
++    }
++    CloseHandle(ov.hEvent);
++    if (!ok) {
++        BrokerLogPort(Broker, "pipe write failed", GetLastError());
++    }
++    return ok;
++}
++
++static VOID
++BrokerClose(
++    _In_ PBROKER_CONTEXT Broker
++    )
++{
++    if (Broker->Pipe != INVALID_HANDLE_VALUE) {
++        CancelIoEx(Broker->Pipe, NULL);
++        CloseHandle(Broker->Pipe);
++        Broker->Pipe = INVALID_HANDLE_VALUE;
++    }
++}
++
++//
++// Open the pipe and complete HELLO. Returns TRUE with the link up.
++//
++static BOOLEAN
++BrokerConnect(
++    _In_ PBROKER_CONTEXT Broker
++    )
++{
++    static const BYTE hello[9] = { ELVC_MSG_HELLO, 'E', 'L', 'V', 'C', ELVC_VERSION, 0, 0, 0 };
++    BYTE        reply[16];
++    OVERLAPPED  ov;
++    DWORD       mode = PIPE_READMODE_MESSAGE;
++    DWORD       got = 0;
++    BROKER_IO   io;
++    BOOLEAN     ok = FALSE;
++
++    Broker->Pipe = CreateFileW(Broker->PipeName, GENERIC_READ | GENERIC_WRITE, 0, NULL,
++                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
++    if (Broker->Pipe == INVALID_HANDLE_VALUE) {
++        return FALSE;                   // no El-Modem (yet): the caller retries quietly
++    }
++    if (!SetNamedPipeHandleState(Broker->Pipe, &mode, NULL, NULL)) {
++        BrokerLogPort(Broker, "cannot set message mode", GetLastError());
++        BrokerClose(Broker);
++        return FALSE;
++    }
++    if (!BrokerWrite(Broker, hello, sizeof(hello))) {
++        BrokerClose(Broker);
++        return FALSE;
++    }
++
++    ZeroMemory(&ov, sizeof(ov));
++    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    if (ov.hEvent == NULL) {
++        BrokerClose(Broker);
++        return FALSE;
++    }
++    if (ReadFile(Broker->Pipe, reply, sizeof(reply), NULL, &ov) || (GetLastError() == ERROR_IO_PENDING)) {
++        io = BrokerAwait(Broker, &ov, BROKER_HELLO_TIMEOUT_MS, &got);
++        if ((io == BrokerIoDone) && (got == sizeof(hello)) && (reply[0] == ELVC_MSG_HELLO) &&
++            (memcmp(reply + 1, "ELVC", 4) == 0)) {
++            if ((reply[5] | (reply[6] << 8)) == ELVC_VERSION) {
++                ok = TRUE;
++            } else {
++                BrokerLogPort(Broker, "El-Modem speaks another protocol version", reply[5] | (reply[6] << 8));
++            }
++        } else if (io != BrokerIoStopped) {
++            BrokerLogPort(Broker, "no HELLO from El-Modem", got);
++        }
++    }
++    CloseHandle(ov.hEvent);
++    if (!ok) {
++        BrokerClose(Broker);
++        return FALSE;
++    }
++    BrokerLogPort(Broker, "connected (protocol 2)", 0);
++    return TRUE;
++}
++
++//
++// Act on one message from El-Modem. FALSE = protocol violation.
++//
++static BOOLEAN
++BrokerDispatch(
++    _In_ PBROKER_CONTEXT Broker,
++    _In_reads_bytes_(Length) const BYTE *Message,
++    _In_ DWORD Length
++    )
++{
++    if (Length == 0) {
++        return FALSE;
++    }
++    switch (Message[0]) {
++    case ELVC_MSG_DATA:
++        if (Length < 2) {
++            return FALSE;
++        }
++        PortOnModemData(Broker->Port, Message + 1, Length - 1);
++        return TRUE;
++    case ELVC_MSG_STATUS:
++        if (Length != 2) {
++            return FALSE;
++        }
++        PortOnModemStatus(Broker->Port, Message[1]);
++        return TRUE;
++    case ELVC_MSG_BREAK_OUT:
++        if (Length != 3) {
++            return FALSE;
++        }
++        PortOnModemBreak(Broker->Port, Message[1] | (Message[2] << 8));
++        return TRUE;
++    case ELVC_MSG_HELLO:
++        return FALSE;                   // only once, at connect
++    default:
++        return TRUE;                    // unknown types are ignored (PROTOCOL.md)
++    }
++}
++
++//
++// One connected session: read El-Modem's messages, send ours. Returns when the
++// link breaks or the thread is stopping.
++//
++static VOID
++BrokerSession(
++    _In_ PBROKER_CONTEXT Broker
++    )
++{
++    BYTE        inbound[ELVC_MAX_MESSAGE + 64];       // per thread: never shared between ports
++    BYTE        outbound[ELVC_MAX_MESSAGE];
++    OVERLAPPED  ov;
++    BOOLEAN     reading = FALSE;
++    BOOLEAN     alive = TRUE;
++
++    ZeroMemory(&ov, sizeof(ov));
++    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    if (ov.hEvent == NULL) {
++        return;
++    }
++
++    PortLinkUp(Broker->Port);
++
++    while (alive && (WaitForSingleObject(Broker->StopEvent, 0) != WAIT_OBJECT_0)) {
++        HANDLE  waits[3];
++        DWORD   count = 0;
++        DWORD   which;
++        ULONG   sent = 0;
++
++        //
++        // Receive only when a whole message fits: El-Modem's writes then stall
++        // in the pipe instead of anything being dropped.
++        //
++        if (!reading && (PortRxSpace(Broker->Port) >= ELVC_MAX_MESSAGE - 1)) {
++            ResetEvent(ov.hEvent);
++            if (ReadFile(Broker->Pipe, inbound, sizeof(inbound), NULL, &ov) ||
++                (GetLastError() == ERROR_IO_PENDING)) {
++                reading = TRUE;
++            } else {
++                BrokerLogPort(Broker, "pipe read failed", GetLastError());
++                break;
++            }
++        }
++
++        //
++        // Send what the port has for El-Modem: control first, then data.
++        //
++        for (;;) {
++            ULONG       seq;
++            ULONG       bytes;
++            ULONG       length = PortTakeOutbound(Broker->Port, outbound, sizeof(outbound), &seq, &bytes);
++
++            if (length == 0) {
++                break;
++            }
++            if (!BrokerWrite(Broker, outbound, length)) {
++                alive = FALSE;
++                break;
++            }
++            if (seq != 0) {
++                PortDataSent(Broker->Port, seq, bytes);
++            }
++            if (++sent >= 32) {
++                SetEvent(Broker->WakeEvent);    // let reads in; come straight back
++                break;
++            }
++        }
++        if (!alive) {
++            break;
++        }
++
++        waits[count++] = Broker->StopEvent;
++        waits[count++] = Broker->WakeEvent;
++        if (reading) {
++            waits[count++] = ov.hEvent;
++        }
++        which = WaitForMultipleObjects(count, waits, FALSE, reading ? 100 : 10);
++
++        if (reading && (which == WAIT_OBJECT_0 + 2)) {
++            DWORD got = 0;
++            reading = FALSE;
++            if (!GetOverlappedResult(Broker->Pipe, &ov, &got, FALSE)) {
++                DWORD error = GetLastError();
++                BrokerLogPort(Broker, (error == ERROR_MORE_DATA) ? "oversized message from El-Modem"
++                                                                 : "pipe disconnected", error);
++                break;
++            }
++            if (!BrokerDispatch(Broker, inbound, got)) {
++                BrokerLogPort(Broker, "protocol violation from El-Modem", got ? inbound[0] : 0);
++                break;
++            }
++        }
++    }
++
++    if (reading) {
++        DWORD got;
++        CancelIoEx(Broker->Pipe, &ov);
++        GetOverlappedResult(Broker->Pipe, &ov, &got, TRUE);
++    }
++    CloseHandle(ov.hEvent);
++    BrokerClose(Broker);
++    PortLinkDown(Broker->Port);
++    BrokerLogPort(Broker, "disconnected", 0);
++}
++
++static DWORD
++WINAPI
++BrokerThreadProc(
++    _In_ LPVOID Parameter
++    )
++{
++    PBROKER_CONTEXT broker = (PBROKER_CONTEXT) Parameter;
++
++    while (WaitForSingleObject(broker->StopEvent, 0) != WAIT_OBJECT_0) {
++        if (BrokerConnect(broker)) {
++            BrokerSession(broker);
++        }
++        WaitForSingleObject(broker->StopEvent, BROKER_RETRY_MS);
++    }
++    return 0;
++}
 +
 +PBROKER_CONTEXT
 +BrokerStart(
-+    _In_ PQUEUE_CONTEXT QueueContext
++    _In_ PQUEUE_CONTEXT Port
 +    )
 +{
 +    PBROKER_CONTEXT broker;
@@ -536,90 +653,76 @@
 +    if (broker == NULL) {
 +        return NULL;
 +    }
-+
-+    broker->QueueContext = QueueContext;
-+    broker->Stop = 0;
++    broker->Port = Port;
 +    broker->Pipe = INVALID_HANDLE_VALUE;
++    broker->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    broker->WakeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if ((broker->StopEvent == NULL) || (broker->WakeEvent == NULL)) {
++        goto fail;
++    }
 +
-+    //
-+    // Settle the pipe and port names before the pump starts using them.
-+    //
-+    BrokerResolveIdentity(QueueContext->DeviceContext->Device,
-+                          broker->PipeName,
-+                          ELMODEM_PIPE_NAME_CCH,
-+                          broker->PortName,
-+                          ELMODEM_PORT_NAME_CCH);
++    BrokerResolveIdentity(Port->DeviceContext->Device,
++                          broker->PipeName, ELMODEM_PIPE_NAME_CCH,
++                          broker->PortName, ELMODEM_PORT_NAME_CCH);
 +    BrokerLogPort(broker, "identity", 0);
 +
 +    //
-+    // NOTE: the 5th parameter of CreateThread is dwCreationFlags, NOT a
-+    // priority. An earlier revision passed THREAD_PRIORITY_BELOW_NORMAL here;
-+    // that constant is -1, so it became a bogus 0xFFFFFFFF creation flag and
-+    // CreateThread returned a handle whose thread never actually ran. Priority
-+    // must be set separately with SetThreadPriority.
++    // NOTE: the 5th parameter of CreateThread is dwCreationFlags, not a
++    // priority (an earlier revision passed THREAD_PRIORITY_BELOW_NORMAL there).
 +    //
-+    broker->Thread = CreateThread(NULL,
-+                                  0,
-+                                  BrokerThreadProc,
-+                                  broker,
-+                                  0,
-+                                  NULL);
-+
++    broker->Thread = CreateThread(NULL, 0, BrokerThreadProc, broker, 0, NULL);
 +    if (broker->Thread == NULL) {
-+        Trace(TRACE_LEVEL_ERROR,
-+            "Broker: CreateThread failed %d", GetLastError());
-+        free(broker);
-+        return NULL;
++        goto fail;
 +    }
-+
-+    //
-+    // Keep the pump out of the terminal's way: its read latency matters far
-+    // more than the broker's, and the pump must never starve serial callbacks.
-+    //
-+    SetThreadPriority(broker->Thread, THREAD_PRIORITY_BELOW_NORMAL);
-+
-+    QueueContext->Broker = broker;
-+
-+    BrokerLog("pump started", 0);
-+    Trace(TRACE_LEVEL_INFO, "Broker pump started");
 +    return broker;
-+}
 +
++fail:
++    if (broker->StopEvent != NULL) { CloseHandle(broker->StopEvent); }
++    if (broker->WakeEvent != NULL) { CloseHandle(broker->WakeEvent); }
++    free(broker);
++    return NULL;
++}
 +
 +VOID
 +BrokerStop(
-+    _In_opt_ PBROKER_CONTEXT BrokerContext
++    _In_opt_ PBROKER_CONTEXT Broker
 +    )
 +{
-+    if (BrokerContext == NULL) {
++    if (Broker == NULL) {
 +        return;
 +    }
-+
-+    InterlockedExchange(&BrokerContext->Stop, 1);
-+
-+    if (BrokerContext->Thread != NULL) {
-+        WaitForSingleObject(BrokerContext->Thread, 2000);
-+        CloseHandle(BrokerContext->Thread);
-+        BrokerContext->Thread = NULL;
++    SetEvent(Broker->StopEvent);
++    if (Broker->Thread != NULL) {
++        //
++        // Every wait in the thread includes StopEvent and every pipe operation
++        // is cancelled on stop, so it exits within a write timeout at worst.
++        //
++        if (WaitForSingleObject(Broker->Thread, BROKER_WRITE_TIMEOUT_MS * 2) != WAIT_OBJECT_0) {
++            BrokerLogPort(Broker, "link thread did not stop", 0);
++            return;                     // leak rather than free under a running thread
++        }
++        CloseHandle(Broker->Thread);
 +    }
-+
-+    free(BrokerContext);
++    CloseHandle(Broker->StopEvent);
++    CloseHandle(Broker->WakeEvent);
++    free(Broker);
 +}
 +
-+
-+BOOLEAN
-+BrokerIsConnected(
-+    _In_opt_ PBROKER_CONTEXT BrokerContext
++VOID
++BrokerKick(
++    _In_opt_ PBROKER_CONTEXT Broker
 +    )
 +{
-+    if ((BrokerContext == NULL) || (BrokerContext->Pipe == INVALID_HANDLE_VALUE)) {
-+        return FALSE;
++    if (Broker != NULL) {
++        SetEvent(Broker->WakeEvent);
 +    }
-+    return TRUE;
 +}
+diff --git a/broker.h b/broker.h
+new file mode 100644
+index 0000000..3b06722
 --- /dev/null
 +++ b/broker.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,119 @@
 +/*++
 +
 +Copyright (c) El-Modem Project
@@ -630,19 +733,15 @@
 +
 +Abstract:
 +
-+    Named-pipe transport for the virtual COM port.
-+
-+    The stock VirtualSerial sample answers AT commands internally and has no
-+    way to reach a real modem. This broker gives the port a far end: bytes the
-+    terminal writes are forwarded to a named pipe, and bytes arriving on that
-+    pipe are handed back to the terminal.
-+
-+    It is strictly opt-in. Until El-Modem connects, the driver behaves exactly
-+    as the sample did, so an unconnected port still answers AT locally.
++    The port's link to El-Modem: a named-pipe client speaking protocol
++    version 2 (packaging/windows-driver/PROTOCOL.md).
 +
 +    One port owns one pipe. A port can be given a name of its own through its
 +    device key, which is what lets several ports serve several El-Modem
 +    instances at once.
++
++    With no El-Modem on the pipe the port is a COM port with nothing on its
++    cable: DCD, DSR, CTS and RI read low and the driver answers nothing itself.
 +
 +--*/
 +
@@ -654,103 +753,136 @@
 +#define ELMODEM_PIPE_DEFAULT  L"\\\\.\\pipe\\ElModemSerial"
 +
 +//
-+// Per-port override, read from the port's own "Device Parameters" key. A REG_SZ
-+// holding either a bare name ("ElModemSerial2") or a full pipe path. That key
-+// belongs to a single device node, so two ports can name two pipes. El-Modem
-+// must then be started with the matching --serial-device.
-+//
-+// Nothing sets this today; its absence is the normal single-port case.
++// Per-port override, read from the port's own "Device Parameters" key: a
++// REG_SZ holding either a bare name ("ElModemSerial2") or a full pipe path.
++// elmodem-drvinst writes it before the port first starts.
 +//
 +#define ELMODEM_PIPE_VALUE    L"ElModemPipeName"
 +
-+//
-+// Room for a resolved pipe name, terminator included.
-+//
 +#define ELMODEM_PIPE_NAME_CCH 128
-+
-+//
-+// Room for the port's own name ("COM24"). The log is shared between ports, so
-+// every line that matters says which port it came from.
-+//
 +#define ELMODEM_PORT_NAME_CCH 32
 +
 +//
-+// Size of the staging buffer used in each direction. Kept small so the pump
-+// stays responsive and back-pressure is visible to the caller.
++// Protocol version 2 (PROTOCOL.md).
 +//
-+#define BROKER_BUFFER_SIZE   512
++#define ELVC_VERSION            2
++#define ELVC_MSG_HELLO          0x01
++#define ELVC_MSG_DATA           0x02
++#define ELVC_MSG_CONTROL        0x10
++#define ELVC_MSG_LINE           0x11
++#define ELVC_MSG_BREAK_IN       0x12
++#define ELVC_MSG_STATUS         0x20
++#define ELVC_MSG_BREAK_OUT      0x21
++#define ELVC_CONTROL_DTR        0x01
++#define ELVC_CONTROL_RTS        0x02
++#define ELVC_CONTROL_OPEN       0x04
++#define ELVC_MAX_MESSAGE        (1 + 4096)
 +
 +//
-+// Pump interval. The thread uses PeekNamedPipe so it never blocks; this only
-+// bounds how long a byte can sit waiting.
++// How long El-Modem has to answer HELLO, and to accept one message.
 +//
-+#define BROKER_POLL_MS       5
++#define BROKER_HELLO_TIMEOUT_MS 2000
++#define BROKER_WRITE_TIMEOUT_MS 2000
++#define BROKER_RETRY_MS         100
 +
-+//
-+// QUEUE_CONTEXT is declared in queue.h, which internal.h includes first.
-+//
 +typedef struct _BROKER_CONTEXT {
-+    PQUEUE_CONTEXT         QueueContext;
-+    volatile LONG          Stop;
++    PQUEUE_CONTEXT         Port;
 +    HANDLE                 Thread;
++    HANDLE                 StopEvent;          // manual reset: the thread must exit
++    HANDLE                 WakeEvent;          // auto reset: something to send
 +    HANDLE                 Pipe;
 +    WCHAR                  PipeName[ELMODEM_PIPE_NAME_CCH];
 +    WCHAR                  PortName[ELMODEM_PORT_NAME_CCH];
 +} BROKER_CONTEXT, *PBROKER_CONTEXT;
 +
 +//
-+// Start the pump and record it in QueueContext->Broker.
-+// Returns NULL if the thread could not be created; the port then simply keeps
-+// the sample's built-in AT behaviour.
++// ETW provider "ElModem.VirtualCom": registered in DriverEntry, unregistered
++// on driver unload (no callback may outlive the DLL).
++//
++VOID
++VcomTraceRegister(
++    VOID
++    );
++
++VOID
++VcomTraceUnregister(
++    VOID
++    );
++
++//
++// One diagnostic event (message and a status or Win32 error code).
++//
++VOID
++BrokerLogA(
++    _In_ PCSTR Message,
++    _In_ DWORD Code
++    );
++
++//
++// Start the link thread. Returns NULL on failure.
 +//
 +PBROKER_CONTEXT
 +BrokerStart(
-+    _In_ PQUEUE_CONTEXT QueueContext
++    _In_ PQUEUE_CONTEXT Port
 +    );
 +
 +//
-+// Request the pump to stop and wait for the thread to exit. Safe to call with a
-+// NULL context.
++// Stop the link thread and free the context. Every wait in the thread
++// includes the stop event, so this returns promptly. Safe with NULL.
 +//
 +VOID
 +BrokerStop(
-+    _In_opt_ PBROKER_CONTEXT BrokerContext
++    _In_opt_ PBROKER_CONTEXT Broker
 +    );
 +
 +//
-+// TRUE once El-Modem is connected. While this is true the driver must not
-+// synthesise AT responses itself - El-Modem owns the conversation.
++// The port has something for El-Modem (lines, settings, data). Safe with NULL.
 +//
-+BOOLEAN
-+BrokerIsConnected(
-+    _In_opt_ PBROKER_CONTEXT BrokerContext
++VOID
++BrokerKick(
++    _In_opt_ PBROKER_CONTEXT Broker
 +    );
-+
-+//
-+// Hands terminal output straight to El-Modem.
-+//
-+// The ring buffer is INBOUND ONLY: the pump refills it from the pipe and the
-+// serial read path drains it. Terminal writes must therefore go direct to the
-+// pipe rather than through the ring, otherwise the pump's next iteration would
-+// pull them straight back out and echo them to the modem instead of the
-+// terminal.
-+//
-+// Returns STATUS_SUCCESS even when no peer is attached; the caller decides
-+// whether to fall back to the built-in AT responder.
-+//
-+NTSTATUS
-+BrokerSend(
-+    _In_ PQUEUE_CONTEXT QueueContext,
-+    _In_reads_bytes_(Length) PVOID  Data,
-+    _In_ size_t            Length
-+    );
+diff --git a/device.c b/device.c
+index 82f9f9a..d716734 100644
 --- a/device.c
 +++ b/device.c
-@@ -72,6 +72,20 @@
+@@ -61,18 +61,53 @@ DeviceCreate(
+     deviceAttributes.SynchronizationScope = WdfSynchronizationScopeDevice;
+     deviceAttributes.EvtCleanupCallback   = EvtDeviceCleanup;
+ 
++    //
++    // Open and close are where DTR/RTS rise and drop, so the port engine sees
++    // them. (A COM port is opened by one application at a time; UMDF takes
++    // that from the INF's Exclusive value, not from the driver.)
++    //
++    {
++        WDF_FILEOBJECT_CONFIG   fileConfig;
++        WDF_OBJECT_ATTRIBUTES   requestAttributes;
++
++        WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, EvtDeviceFileCreate, EvtFileClose, EvtFileCleanup);
++        //
++        // UMDF supports only this class; it matches UmdfFsContextUsePolicy in the INF.
++        //
++        fileConfig.FileObjectClass = WdfFileObjectWdfCannotUseFsContexts;
++        WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, WDF_NO_OBJECT_ATTRIBUTES);
++
++        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&requestAttributes, REQUEST_CONTEXT);
++        WdfDeviceInitSetRequestAttributes(DeviceInit, &requestAttributes);
++    }
++
+     status = WdfDeviceCreate(&DeviceInit,
+                             &deviceAttributes,
+                             &device);
+     if (!NT_SUCCESS(status)) {
+         Trace(TRACE_LEVEL_ERROR,
+             "Error: WdfDeviceCreate failed 0x%x", status);
++        BrokerLogA("WdfDeviceCreate failed", (DWORD) status);
+         return status;
+     }
  
      deviceContext = GetDeviceContext(device);
      deviceContext->Device = device;
-+
+ 
 +    //
 +    // Start from a sane 115200 8N1 line with DTR and RTS asserted. Without
 +    // this the registers stay zeroed, and GetCommState() reports a baud rate
@@ -764,25 +896,35 @@
 +    deviceContext->FifoControlRegister = 0;
 +    deviceContext->DtrSet = TRUE;
 +    deviceContext->RtsSet = TRUE;
- 
++
      *DeviceContext = deviceContext;
  
-@@ -337,6 +351,14 @@
+     return status;
+@@ -237,6 +272,9 @@ DeviceConfigure(
+     }
+ 
+ Exit:
++    if (!NT_SUCCESS(status)) {
++        BrokerLogA("device configure failed", (DWORD) status);
++    }
+     return status;
+ }
+ 
+@@ -337,6 +375,13 @@ EvtDeviceCleanup(
      
      DECLARE_CONST_UNICODE_STRING(deviceSubkey, SERIAL_DEVICE_MAP);
  
 +    //
 +    // Stop the broker pump before the queues it touches are torn down.
 +    //
-+    if (deviceContext->Broker != NULL) {
-+        BrokerStop((PBROKER_CONTEXT) deviceContext->Broker);
-+        deviceContext->Broker = NULL;
-+    }
++    //
++    // The port engine stops its own link in the queue's cleanup callback.
++    //
 +
      if (deviceContext->CreatedLegacyHardwareKey == TRUE) {
      
          RtlInitUnicodeString(&pdoString, deviceContext->PdoName);
-@@ -447,3 +469,37 @@
+@@ -447,3 +492,37 @@ GetTimeouts(
  {
      *Timeouts = DeviceContext->Timeouts;
  }
@@ -820,9 +962,11 @@
 +{
 +    return DeviceContext->RtsSet;
 +}
+diff --git a/device.h b/device.h
+index 8ede0c1..735c82d 100644
 --- a/device.h
 +++ b/device.h
-@@ -42,7 +42,24 @@
+@@ -42,8 +42,26 @@ typedef struct _DEVICE_CONTEXT
  
      SERIAL_TIMEOUTS Timeouts;
  
@@ -838,16 +982,18 @@
 +    BOOLEAN         RtsSet;
 +
      BOOLEAN         CreatedLegacyHardwareKey;
-+
+ 
 +    //
 +    // Broker pump owned by the default queue (see broker.h). Held here too so
 +    // the device cleanup path can stop it without reaching into the queue.
 +    //
-+    PVOID           Broker;
- 
++    PVOID           Broker;         // unused; the port engine owns its link
++    PVOID           Port;           // PQUEUE_CONTEXT of this device's serial engine
++
      PWSTR           PdoName;
  
-@@ -120,3 +137,25 @@
+ } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+@@ -120,3 +138,25 @@ GetTimeouts(
      _In_  PDEVICE_CONTEXT   DeviceContext,
      _Out_ SERIAL_TIMEOUTS   *Timeouts
      );
@@ -873,9 +1019,55 @@
 +GetRts(
 +    _In_  PDEVICE_CONTEXT   DeviceContext
 +    );
+diff --git a/driver.c b/driver.c
+index bb7f4c7..f6385da 100644
+--- a/driver.c
++++ b/driver.c
+@@ -31,6 +31,9 @@ DriverEntry(
+ 
+     WDF_DRIVER_CONFIG_INIT(&driverConfig,
+                             EvtDeviceAdd);
++    driverConfig.EvtDriverUnload = EvtDriverUnload;
++
++    VcomTraceRegister();
+ 
+     status = WdfDriverCreate(DriverObject,
+                             RegistryPath,
+@@ -40,6 +43,7 @@ DriverEntry(
+     if (!NT_SUCCESS(status)) {
+         Trace(TRACE_LEVEL_ERROR,
+             "Error: WdfDriverCreate failed 0x%x", status);
++        VcomTraceUnregister();
+         return status;
+     }
+ 
+@@ -70,3 +74,12 @@ EvtDeviceAdd(
+     return status;
+ }
+ 
++
++VOID
++EvtDriverUnload(
++    _In_  WDFDRIVER         Driver
++    )
++{
++    UNREFERENCED_PARAMETER(Driver);
++    VcomTraceUnregister();
++}
+diff --git a/driver.h b/driver.h
+index 787cef0..cba1636 100644
+--- a/driver.h
++++ b/driver.h
+@@ -28,3 +28,4 @@ Environment:
+ DRIVER_INITIALIZE           DriverEntry;
+ 
+ EVT_WDF_DRIVER_DEVICE_ADD   EvtDeviceAdd;
++EVT_WDF_DRIVER_UNLOAD       EvtDriverUnload;
+diff --git a/internal.h b/internal.h
+index a44e4ff..59d8883 100644
 --- a/internal.h
 +++ b/internal.h
-@@ -37,6 +37,7 @@
+@@ -37,6 +37,7 @@ Environment:
  #include "device.h"
  #include "ringbuffer.h"
  #include "queue.h"
@@ -883,408 +1075,1342 @@
  
  //
  // Tracing and Assert
+diff --git a/queue.c b/queue.c
+index 371ef69..b447576 100644
 --- a/queue.c
 +++ b/queue.c
-@@ -19,6 +19,13 @@
+@@ -1,962 +1,1613 @@
+ /*++
  
+-Copyright (c) Microsoft Corporation, All Rights Reserved
++Copyright (C) Microsoft Corporation, All Rights Reserved
++Copyright (c) El-Modem Project
  
+ Module Name:
+ 
+-    Queue.c
++    queue.c
+ 
+ Abstract:
+ 
+-    This file implements the I/O queue interface and performs
+-    the read/write/ioctl operations.
++    The serial port engine (see queue.h). Replaces the sample's I/O path,
++    which shared one global queue context between ports, answered AT commands
++    itself, reported fixed modem lines and ignored handflow, timeouts, breaks
++    and wait masks.
+ 
+ Environment:
+ 
+-    Windows Driver Framework
++    Windows Driver Framework (UMDF 2)
+ 
+ --*/
+ 
+-
  #include "internal.h"
+ 
+-NTSTATUS
+-QueueCreate(
+-    _In_  PDEVICE_CONTEXT   DeviceContext
++#include <string.h>
 +
-+//
-+// Set once by QueueCreate. UMDF timers carry no typed context, so the read
-+// timer callback resolves its queue through this. Safe for this driver, which
-+// creates exactly one default queue.
-+//
-+static PQUEUE_CONTEXT g_queueContext = NULL;
- 
- NTSTATUS
- QueueCreate(
-@@ -31,6 +38,7 @@
-     WDF_OBJECT_ATTRIBUTES   queueAttributes;
-     WDFQUEUE                queue;
-     PQUEUE_CONTEXT          queueContext;
-+    WDF_TIMER_CONFIG        timerConfig;
- 
-     //
-     // Create the default queue
-@@ -110,11 +118,135 @@
- 
-     queueContext->WaitMaskQueue = queue;
- 
-+    //
-+    // Deferred reads must complete when their timeout expires. The sample
-+    // stored SERIAL_TIMEOUTS but never enforced them, so a read with nothing
-+    // to return simply never completed.
-+    //
-+    // UMDF's WdfTimerCreate takes no parent argument - the parent comes from
-+    // the config - and UMDF timers have no typed context of their own, so the
-+    // single queue context is tracked here. That is adequate because this
-+    // driver creates exactly one default queue per device.
-+    //
-+    g_queueContext = queueContext;
++// ------------------------------------------------------------------ helpers
 +
-+    WDF_TIMER_CONFIG_INIT(&timerConfig, QueueEvtTimer);
-+    WdfTimerCreate(&timerConfig, WDF_NO_OBJECT_ATTRIBUTES, &queueContext->ReadTimer);
-+
-     RingBufferInitialize(&queueContext->RingBuffer,
-                             queueContext->Buffer,
-                             sizeof(queueContext->Buffer));
- 
-+    //
-+    // Attach the named-pipe transport to El-Modem. Non-fatal: with no peer
-+    // connected the port keeps the sample's built-in AT behaviour, which is
-+    // exactly what we want for standalone terminal testing.
-+    //
-+    {
-+        PBROKER_CONTEXT broker = BrokerStart(queueContext);
-+        if (broker != NULL) {
-+            DeviceContext->Broker = broker;
-+        }
-+    }
-+
-     return status;
++static VOID
++PortLock(
++    _In_ PQUEUE_CONTEXT Port
+     )
+ {
+-    NTSTATUS                status;
+-    WDFDEVICE               device = DeviceContext->Device;
+-    WDF_IO_QUEUE_CONFIG     queueConfig;
+-    WDF_OBJECT_ATTRIBUTES   queueAttributes;
+-    WDFQUEUE                queue;
+-    PQUEUE_CONTEXT          queueContext;
+-
+-    //
+-    // Create the default queue
+-    //
++    EnterCriticalSection(&Port->Lock);
 +}
-+
-+
-+ULONG
-+QueueGetReadTimeoutMs(
-+    _In_ PQUEUE_CONTEXT QueueContext
+ 
+-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+-                            &queueConfig,
+-                            WdfIoQueueDispatchParallel);
++static VOID
++PortUnlock(
++    _In_ PQUEUE_CONTEXT Port
 +    )
 +{
-+    SERIAL_TIMEOUTS timeouts;
-+    ULONGLONG       total;
-+
-+    GetTimeouts(QueueContext->DeviceContext, &timeouts);
-+
-+    //
-+    // All fields MAXULONG is the documented way of saying "wait forever".
-+    //
-+    if ((timeouts.ReadIntervalTimeout        == MAXULONG) &&
-+        (timeouts.ReadTotalTimeoutMultiplier == MAXULONG) &&
-+        (timeouts.ReadTotalTimeoutConstant   == MAXULONG)) {
-+        return INFINITE;
-+    }
-+
-+    //
-+    // For a read that has not yet returned any bytes the governing limit is
-+    // the total; ReadIntervalTimeout only applies between bytes once a partial
-+    // read is already under way, which this driver does not implement.
-+    //
-+    total = (ULONGLONG) timeouts.ReadTotalTimeoutMultiplier *
-+            (ULONGLONG) timeouts.ReadTotalTimeoutConstant;
-+
-+    if (total > MAXULONG) {
-+        return MAXULONG;
-+    }
-+
-+    return (ULONG) total;
++    LeaveCriticalSection(&Port->Lock);
 +}
+ 
+-    queueConfig.EvtIoRead           = EvtIoRead;
+-    queueConfig.EvtIoWrite          = EvtIoWrite;
+-    queueConfig.EvtIoDeviceControl  = EvtIoDeviceControl;
++static PQUEUE_CONTEXT
++PortFromDevice(
++    _In_ WDFDEVICE Device
++    )
++{
++    return (PQUEUE_CONTEXT) GetDeviceContext(Device)->Port;
++}
+ 
+-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
+-                            &queueAttributes,
+-                            QUEUE_CONTEXT);
++static VOID
++PortKick(
++    _In_ PQUEUE_CONTEXT Port
++    )
++{
++    BrokerKick((PBROKER_CONTEXT) Port->Broker);
++}
+ 
+-    status = WdfIoQueueCreate(
+-                            device,
+-                            &queueConfig,
+-                            &queueAttributes,
+-                            &queue);
++//
++// Room for this many more completions. Every path checks this BEFORE it takes
++// a request out of cancelable state: a request unmarked but never completed
++// would hang its caller forever.
++//
++static BOOLEAN
++CompletionsRoom(
++    _In_ PPORT_COMPLETIONS List,
++    _In_ ULONG Needed
++    )
++{
++    return (List->Count + Needed) <= PORT_MAX_COMPLETIONS;
++}
+ 
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfIoQueueCreate failed 0x%x", status);
+-        return status;
++static VOID
++CompletionsAdd(
++    _Inout_ PPORT_COMPLETIONS List,
++    _In_ WDFREQUEST Request,
++    _In_ NTSTATUS Status,
++    _In_ ULONG_PTR Information
++    )
++{
++    ASSERT(List->Count < PORT_MAX_COMPLETIONS);
++    if (List->Count < PORT_MAX_COMPLETIONS) {
++        PORT_COMPLETION *item = &List->Items[List->Count++];
++        item->Request = Request;
++        item->Status = Status;
++        item->Information = Information;
++        item->IsWait = FALSE;
++        item->WaitEvents = 0;
+     }
++}
+ 
+-    queueContext = GetQueueContext(queue);
+-    queueContext->Queue = queue;
+-    queueContext->DeviceContext = DeviceContext;
+-
+-    //
+-    // Create a manual queue to hold pending read requests. By keeping
+-    // them in the queue, framework takes care of cancelling them if the app
+-    // exits
+-    //
+-
+-    WDF_IO_QUEUE_CONFIG_INIT(
+-                            &queueConfig,
+-                            WdfIoQueueDispatchManual);
++//
++// Complete everything collected under the lock. Never called with the lock held.
++//
++static VOID
++CompletionsRun(
++    _In_ PPORT_COMPLETIONS List
++    )
++{
++    ULONG i;
+ 
+-    status = WdfIoQueueCreate(
+-                            device,
+-                            &queueConfig,
+-                            WDF_NO_OBJECT_ATTRIBUTES,
+-                            &queue);
++    for (i = 0; i < List->Count; i++) {
++        PORT_COMPLETION *item = &List->Items[i];
+ 
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfIoQueueCreate manual queue failed 0x%x", status);
+-        return status;
++        if (item->IsWait) {
++            ULONG *events = NULL;
++            if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(item->Request, sizeof(ULONG),
++                                                          (PVOID *) &events, NULL))) {
++                *events = item->WaitEvents;
++                item->Information = sizeof(ULONG);
++            }
++        }
++        WdfRequestCompleteWithInformation(item->Request, item->Status, item->Information);
+     }
++    List->Count = 0;
++}
+ 
+-    queueContext->ReadQueue = queue;
+-
+-    //
+-    // Create another manual queue to hold pending IOCTL_SERIAL_WAIT_ON_MASK
+-    //
++//
++// Take a cancelable request out of our hands for completion. Returns FALSE
++// when its cancel routine already owns it (the routine completes it).
++//
++static BOOLEAN
++PortRelease(
++    _In_ WDFREQUEST Request
++    )
++{
++    return WdfRequestUnmarkCancelable(Request) != STATUS_CANCELLED;
++}
+ 
+-    WDF_IO_QUEUE_CONFIG_INIT(
+-                            &queueConfig,
+-                            WdfIoQueueDispatchManual);
++//
++// Bytes leave the transmit accounting exactly once; never wrap below zero.
++//
++static VOID
++PortTxDebitLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ size_t Bytes
++    )
++{
++    Port->TxQueuedBytes = (Bytes >= Port->TxQueuedBytes) ? 0 : Port->TxQueuedBytes - (ULONG) Bytes;
++}
+ 
+-    status = WdfIoQueueCreate(
+-                            device,
+-                            &queueConfig,
+-                            WDF_NO_OBJECT_ATTRIBUTES,
+-                            &queue);
++static BOOLEAN
++PortTxHeldLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _Out_opt_ ULONG *Reasons
++    )
++{
++    ULONG reasons = 0;
++    ULONG shake = Port->Handflow.ControlHandShake;
+ 
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfIoQueueCreate manual queue failed 0x%x", status);
+-        return status;
++    if ((shake & SERIAL_CTS_HANDSHAKE) && !(Port->ModemStatus & MS_CTS_ON)) {
++        reasons |= SERIAL_TX_WAITING_FOR_CTS;
+     }
+-
+-    queueContext->WaitMaskQueue = queue;
+-
+-    RingBufferInitialize(&queueContext->RingBuffer,
+-                            queueContext->Buffer,
+-                            sizeof(queueContext->Buffer));
+-
+-    return status;
++    if ((shake & SERIAL_DSR_HANDSHAKE) && !(Port->ModemStatus & MS_DSR_ON)) {
++        reasons |= SERIAL_TX_WAITING_FOR_DSR;
++    }
++    if ((shake & SERIAL_DCD_HANDSHAKE) && !(Port->ModemStatus & MS_RLSD_ON)) {
++        reasons |= SERIAL_TX_WAITING_FOR_DCD;
++    }
++    if ((Port->Handflow.FlowReplace & SERIAL_AUTO_TRANSMIT) && Port->TxXoff) {
++        reasons |= SERIAL_TX_WAITING_FOR_XON;
++    }
++    if (Port->BreakOn) {
++        reasons |= SERIAL_TX_WAITING_ON_BREAK;
++    }
++    if (Reasons != NULL) {
++        *Reasons = reasons | (Port->RxXoffSent ? SERIAL_TX_WAITING_XOFF_SENT : 0) |
++                   (Port->RxHeld && (shake & SERIAL_DSR_SENSITIVITY) ? SERIAL_RX_WAITING_FOR_DSR : 0);
++    }
++    return reasons != 0;
+ }
+ 
++static VOID
++PortRaiseLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ ULONG Events,
++    _Inout_ PPORT_COMPLETIONS Done
++    )
++{
++    Port->History |= Events & Port->WaitMask;
 +
++    if ((Port->CurrentWait != NULL) && (Port->History != 0) && CompletionsRoom(Done, 1)) {
++        WDFREQUEST wait = Port->CurrentWait;
++        if (PortRelease(wait)) {
++            Port->CurrentWait = NULL;
++            CompletionsAdd(Done, wait, STATUS_SUCCESS, sizeof(ULONG));
++            Done->Items[Done->Count - 1].IsWait = TRUE;
++            Done->Items[Done->Count - 1].WaitEvents = Port->History;
++            Port->History = 0;
++        }
++    }
++}
+ 
+-NTSTATUS
+-RequestCopyFromBuffer(
+-    _In_  WDFREQUEST        Request,
+-    _In_  PVOID             SourceBuffer,
+-    _In_  size_t            NumBytesToCopyFrom
++//
++// Recompute DTR and RTS from the handflow modes, the manual settings and the
++// receive flow state. Marks the link dirty when anything changed.
++//
++static VOID
++PortOutputsLocked(
++    _In_ PQUEUE_CONTEXT Port
+     )
+ {
+-    NTSTATUS                status;
+-    WDFMEMORY               memory;
++    BOOLEAN dtr = FALSE;
++    BOOLEAN rts = FALSE;
+ 
+-    status = WdfRequestRetrieveOutputMemory(Request, &memory);
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfRequestRetrieveOutputMemory failed 0x%x", status);
+-        return status;
++    if (Port->Open) {
++        switch (Port->Handflow.ControlHandShake & SERIAL_DTR_MASK) {
++        case SERIAL_DTR_HANDSHAKE:  dtr = !Port->RxHeld; break;
++        default:                    dtr = Port->DtrSet; break;
++        }
++        switch (Port->Handflow.FlowReplace & SERIAL_RTS_MASK) {
++        case SERIAL_RTS_HANDSHAKE:  rts = !Port->RxHeld; break;
++        case SERIAL_TRANSMIT_TOGGLE: rts = (Port->TxQueuedBytes != 0); break;
++        default:                    rts = Port->RtsSet; break;
++        }
+     }
+-
+-    status = WdfMemoryCopyFromBuffer(memory, 0,
+-                            SourceBuffer, NumBytesToCopyFrom);
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfMemoryCopyFromBuffer failed 0x%x", status);
+-        return status;
++    if ((dtr != Port->DtrOut) || (rts != Port->RtsOut)) {
++        Port->DtrOut = dtr;
++        Port->RtsOut = rts;
++        Port->ControlDirty = TRUE;
+     }
+-
+-    WdfRequestSetInformation(Request, NumBytesToCopyFrom);
+-    return status;
+ }
+ 
+-
+-NTSTATUS
+-RequestCopyToBuffer(
+-    _In_  WDFREQUEST        Request,
+-    _In_  PVOID             DestinationBuffer,
+-    _In_  size_t            NumBytesToCopyTo
++//
++// Receive flow control after the buffer level changed.
++//
++static VOID
++PortRxFlowLocked(
++    _In_ PQUEUE_CONTEXT Port
+     )
+ {
+-    NTSTATUS                status;
+-    WDFMEMORY               memory;
+-
+-    status = WdfRequestRetrieveInputMemory(Request, &memory);
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfRequestRetrieveInputMemory failed 0x%x", status);
+-        return status;
++    ULONG free = PORT_RX_SIZE - Port->RxCount;
++    LONG  xoff = Port->Handflow.XoffLimit;
++    LONG  xon = Port->Handflow.XonLimit;
++    BOOLEAN handshake = ((Port->Handflow.ControlHandShake & SERIAL_DTR_MASK) == SERIAL_DTR_HANDSHAKE) ||
++                        ((Port->Handflow.FlowReplace & SERIAL_RTS_MASK) == SERIAL_RTS_HANDSHAKE);
++    BOOLEAN autoReceive = (Port->Handflow.FlowReplace & SERIAL_AUTO_RECEIVE) != 0;
 +
-+VOID
-+QueueServicePendingReads(
-+    _In_ PQUEUE_CONTEXT QueueContext
++    if (!handshake && !autoReceive) {
++        Port->RxHeld = FALSE;
++        Port->RxXoffSent = FALSE;
++        return;
+     }
+-
+-    status = WdfMemoryCopyToBuffer(memory, 0,
+-                            DestinationBuffer, NumBytesToCopyTo);
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfMemoryCopyToBuffer failed 0x%x", status);
+-        return status;
++    //
++    // The pipe is read only while a whole message fits, so "XoffLimit bytes
++    // free" is measured above that reserve: the line drops before the pipe
++    // stops being read, as it would before a UART's FIFO overran.
++    //
++    if (!Port->RxHeld && (xoff >= 0) && (free <= (ULONG) xoff + PORT_MAX_DATA)) {
++        Port->RxHeld = TRUE;
++        if (autoReceive && !Port->RxXoffSent) {
++            Port->RxXoffSent = TRUE;
++            Port->Xchar = Port->Chars.XoffChar;
++            Port->XcharPending = TRUE;
++        }
++    } else if (Port->RxHeld && (xon >= 0) && (Port->RxCount <= (ULONG) xon)) {
++        Port->RxHeld = FALSE;
++        if (Port->RxXoffSent) {
++            Port->RxXoffSent = FALSE;
++            Port->Xchar = Port->Chars.XonChar;
++            Port->XcharPending = TRUE;
++        }
+     }
+-
+-    return status;
++    PortOutputsLocked(Port);
+ }
+ 
++// ------------------------------------------------------------------ reads
+ 
+-VOID
+-EvtIoDeviceControl(
+-    _In_  WDFQUEUE          Queue,
+-    _In_  WDFREQUEST        Request,
+-    _In_  size_t            OutputBufferLength,
+-    _In_  size_t            InputBufferLength,
+-    _In_  ULONG             IoControlCode
++static VOID
++PortStartReadLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ WDFREQUEST Request
+     )
+ {
+-    NTSTATUS                status;
+-    PQUEUE_CONTEXT          queueContext = GetQueueContext(Queue);
+-    PDEVICE_CONTEXT         deviceContext = queueContext->DeviceContext;
+-    UNREFERENCED_PARAMETER  (OutputBufferLength);
+-    UNREFERENCED_PARAMETER  (InputBufferLength);
+-
+-    Trace(TRACE_LEVEL_INFO,
+-        "EvtIoDeviceControl 0x%x", IoControlCode);
++    PREQUEST_CONTEXT ctx = GetRequestContext(Request);
++    SERIAL_TIMEOUTS *t = &Port->Timeouts;
++    ULONGLONG now = GetTickCount64();
++    ULONGLONG total = 0;
++
++    ctx->Done = 0;
++    ctx->LastByte = now;
++    ctx->IntervalMs = 0;
++    ctx->TotalDeadline = 0;
++
++    if ((t->ReadIntervalTimeout == MAXULONG) && (t->ReadTotalTimeoutMultiplier == 0) &&
++        (t->ReadTotalTimeoutConstant == 0)) {
++        ctx->Mode = READ_MODE_IMMEDIATE;
++    } else if ((t->ReadIntervalTimeout == MAXULONG) && (t->ReadTotalTimeoutMultiplier == MAXULONG) &&
++               (t->ReadTotalTimeoutConstant > 0) && (t->ReadTotalTimeoutConstant < MAXULONG)) {
++        ctx->Mode = READ_MODE_ANY;
++        ctx->TotalDeadline = now + t->ReadTotalTimeoutConstant;
++    } else {
++        ctx->Mode = READ_MODE_STANDARD;
++        if ((t->ReadTotalTimeoutMultiplier != 0) || (t->ReadTotalTimeoutConstant != 0)) {
++            total = (ULONGLONG) t->ReadTotalTimeoutMultiplier * ctx->Length + t->ReadTotalTimeoutConstant;
++            ctx->TotalDeadline = now + total;
++        }
++        if ((t->ReadIntervalTimeout != 0) && (t->ReadIntervalTimeout != MAXULONG)) {
++            ctx->IntervalMs = t->ReadIntervalTimeout;
++        }
++    }
++    Port->CurrentRead = Request;
++}
+ 
+-    switch (IoControlCode)
+-    {
++//
++// Move received bytes into the current read and complete it when its
++// SERIAL_TIMEOUTS rule says so; then start the next queued read.
++//
++static VOID
++PortServiceReadsLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _Inout_ PPORT_COMPLETIONS Done
 +    )
 +{
 +    for (;;) {
-+        WDFREQUEST request = NULL;
-+        NTSTATUS   status;
-+        size_t     available = 0;
-+        size_t     copied = 0;
++        WDFREQUEST request = Port->CurrentRead;
++        PREQUEST_CONTEXT ctx;
++        ULONGLONG now = GetTickCount64();
++        NTSTATUS status = STATUS_PENDING;
 +
-+        status = WdfIoQueueRetrieveNextRequest(QueueContext->ReadQueue, &request);
-+        if (!NT_SUCCESS(status)) {
-+            break;
++        if (!CompletionsRoom(Done, 1)) {
++            return;                     // the next service pass continues
 +        }
++        if (request == NULL) {
++            WDFREQUEST next;
++            if (!Port->Open || !NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Port->ReadQueue, &next))) {
++                return;
++            }
++            GetRequestContext(next)->Length = 0;
++            {
++                size_t length = 0;
++                PVOID buffer;
++                if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(next, 1, &buffer, &length))) {
++                    GetRequestContext(next)->Length = length;
++                }
++            }
++            if (!NT_SUCCESS(WdfRequestMarkCancelableEx(next, EvtRequestCancel))) {
++                CompletionsAdd(Done, next, STATUS_CANCELLED, 0);
++                continue;
++            }
++            PortStartReadLocked(Port, next);
++            request = next;
++        }
+ 
+-    case IOCTL_SERIAL_SET_BAUD_RATE:
+-    {
+-        //
+-        // This is a driver for a virtual serial port. Since there is no
+-        // actual hardware, we just store the baud rate and don't do
+-        // anything with it.
+-        //
+-        SERIAL_BAUD_RATE baudRateBuffer = {0};
++        ctx = GetRequestContext(request);
 +
-+        RingBufferGetAvailableData(&QueueContext->RingBuffer, &available);
++        if ((Port->RxCount > 0) && (ctx->Done < ctx->Length)) {
++            BYTE *buffer = NULL;
++            size_t length = 0;
++            ULONG take;
++            ULONG first;
 +
-+        if (available > 0) {
-+            PVOID   buffer = NULL;
-+            size_t  length = 0;
-+
-+            //
-+            // WdfRequestRetrieveOutputBuffer returns both the buffer the
-+            // request will receive into and how large it is, which is what
-+            // bounds the copy.
-+            //
-+            if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(request,
-+                                                           0,
-+                                                           &buffer,
-+                                                           &length)) &&
-+                (buffer != NULL) && (length > 0)) {
-+
-+                RingBufferRead(&QueueContext->RingBuffer,
-+                               (BYTE*) buffer,
-+                               (available > length) ? length : available,
-+                               &copied);
++            if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(request, 1, (PVOID *) &buffer, &length))) {
++                take = (ULONG) min((size_t) Port->RxCount, ctx->Length - ctx->Done);
++                first = min(take, PORT_RX_SIZE - Port->RxHead);
++                memcpy(buffer + ctx->Done, Port->Rx + Port->RxHead, first);
++                memcpy(buffer + ctx->Done + first, Port->Rx, take - first);
++                Port->RxHead = (Port->RxHead + take) % PORT_RX_SIZE;
++                Port->RxCount -= take;
++                ctx->Done += take;
++                ctx->LastByte = now;
++                PortRxFlowLocked(Port);
 +            }
 +        }
-+
-+        //
-+        // copied == 0 is a legitimate outcome: it is how a read reports that
-+        // its timeout expired with nothing to deliver.
-+        //
-+        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, (ULONG) copied);
-+    }
+ 
+-        status = RequestCopyToBuffer(Request,
+-                            &baudRateBuffer,
+-                            sizeof(baudRateBuffer));
++        switch (ctx->Mode) {
++        case READ_MODE_IMMEDIATE:
++            status = STATUS_SUCCESS;
++            break;
++        case READ_MODE_ANY:
++            if ((ctx->Done > 0) || (ctx->Length == 0)) {
++                status = STATUS_SUCCESS;
++            } else if (now >= ctx->TotalDeadline) {
++                status = STATUS_TIMEOUT;
++            }
++            break;
++        default:
++            if (ctx->Done == ctx->Length) {
++                status = STATUS_SUCCESS;
++            } else if ((ctx->TotalDeadline != 0) && (now >= ctx->TotalDeadline)) {
++                status = STATUS_TIMEOUT;
++            } else if ((ctx->IntervalMs != 0) && (ctx->Done > 0) && (now - ctx->LastByte >= ctx->IntervalMs)) {
++                status = STATUS_TIMEOUT;
++            }
++            break;
++        }
+ 
+-        if( NT_SUCCESS(status) ) {
+-            SetBaudRate(deviceContext, baudRateBuffer.BaudRate);
+-        };
+-        break;
++        if (status == STATUS_PENDING) {
++            return;
++        }
++        if (!PortRelease(request)) {
++            return;                     // being cancelled; the cancel routine finishes it
++        }
++        Port->CurrentRead = NULL;
++        CompletionsAdd(Done, request, status, ctx->Done);
+     }
 +}
-+
-+
-+VOID
-+QueueEvtTimer(
-+    _In_ WDFTIMER        Timer
+ 
+-    case IOCTL_SERIAL_GET_BAUD_RATE:
+-    {
+-        SERIAL_BAUD_RATE baudRateBuffer = {0};
+-
+-        baudRateBuffer.BaudRate = GetBaudRate(deviceContext);
++// ------------------------------------------------------------------ writes
+ 
+-        status = RequestCopyFromBuffer(Request,
+-                            &baudRateBuffer,
+-                            sizeof(baudRateBuffer));
+-        break;
++static VOID
++PortStartWriteLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ WDFREQUEST Request
 +    )
 +{
-+    UNREFERENCED_PARAMETER(Timer);
++    PREQUEST_CONTEXT ctx = GetRequestContext(Request);
++    SERIAL_TIMEOUTS *t = &Port->Timeouts;
 +
-+    if (g_queueContext != NULL) {
-+        QueueServicePendingReads(g_queueContext);
-+    }
- }
++    ctx->Done = 0;
++    ctx->TotalDeadline = 0;
++    ctx->Seq = ++Port->WriteSeq;
++    if (ctx->Seq == 0) {
++        ctx->Seq = ++Port->WriteSeq;            // 0 means "no data chunk"
+     }
+-
+-    case IOCTL_SERIAL_SET_MODEM_CONTROL:
+-    {
+-        //
+-        // This is a driver for a virtual serial port. Since there is no
+-        // actual hardware, we just store the modem control register
+-        // configuration and don't do anything with it.
+-        //
+-        ULONG *modemControlRegister = GetModemControlRegisterPtr(deviceContext);
+-
+-        ASSERT(modemControlRegister);
+-
+-        status = RequestCopyToBuffer(Request,
+-                            modemControlRegister,
+-                            sizeof(ULONG));
+-        break;
++    if ((t->WriteTotalTimeoutMultiplier != 0) || (t->WriteTotalTimeoutConstant != 0)) {
++        ctx->TotalDeadline = GetTickCount64() +
++                             (ULONGLONG) t->WriteTotalTimeoutMultiplier * ctx->Length +
++                             t->WriteTotalTimeoutConstant;
+     }
++    Port->CurrentWrite = Request;
++}
  
+-    case IOCTL_SERIAL_GET_MODEM_CONTROL:
+-    {
+-        ULONG *modemControlRegister = GetModemControlRegisterPtr(deviceContext);
+-
+-        ASSERT(modemControlRegister);
++static VOID
++PortFinishWriteLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ NTSTATUS Status,
++    _Inout_ PPORT_COMPLETIONS Done
++    )
++{
++    WDFREQUEST request = Port->CurrentWrite;
++    PREQUEST_CONTEXT ctx = GetRequestContext(request);
  
-@@ -400,10 +532,27 @@
+-        status = RequestCopyFromBuffer(Request,
+-                            modemControlRegister,
+-                            sizeof(ULONG));
+-        break;
++    if (!PortRelease(request)) {
++        return;
+     }
++    Port->CurrentWrite = NULL;
++    PortTxDebitLocked(Port, ctx->Length - ctx->Done);
++    CompletionsAdd(Done, request, Status, ctx->Done);
++}
+ 
+-    case IOCTL_SERIAL_SET_FIFO_CONTROL:
+-    {
+-        //
+-        // This is a driver for a virtual serial port. Since there is no
+-        // actual hardware, we just store the FIFO control register
+-        // configuration and don't do anything with it.
+-        //
+-        ULONG *fifoControlRegister = GetFifoControlRegisterPtr(deviceContext);
++//
++// Start queued writes, apply write timeouts, and - with no modem attached and
++// no flow control holding the line - let bytes go nowhere, as on a cable with
++// nothing at the far end.
++//
++static VOID
++PortServiceWritesLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _Inout_ PPORT_COMPLETIONS Done
++    )
++{
++    for (;;) {
++        WDFREQUEST request = Port->CurrentWrite;
++        PREQUEST_CONTEXT ctx;
+ 
+-        ASSERT(fifoControlRegister);
++        if (!CompletionsRoom(Done, 2)) {
++            break;                      // the next service pass continues
++        }
++        if (request == NULL) {
++            WDFREQUEST next;
++            if (!Port->Open || !NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Port->WriteQueue, &next))) {
++                break;
++            }
++            if (!NT_SUCCESS(WdfRequestMarkCancelableEx(next, EvtRequestCancel))) {
++                PortTxDebitLocked(Port, GetRequestContext(next)->Length);
++                CompletionsAdd(Done, next, STATUS_CANCELLED, 0);
++                continue;
++            }
++            PortStartWriteLocked(Port, next);
++            request = next;
++        }
++        ctx = GetRequestContext(request);
+ 
+-        status = RequestCopyToBuffer(Request,
+-                            fifoControlRegister,
+-                            sizeof(ULONG));
++        if (!Port->Connected && !PortTxHeldLocked(Port, NULL) && (ctx->Done < ctx->Length)) {
++            ULONG gone = (ULONG) (ctx->Length - ctx->Done);
++            ctx->Done = ctx->Length;
++            PortTxDebitLocked(Port, gone);
++            Port->Stats.TransmittedCount += gone;
++        }
++        if (ctx->Done == ctx->Length) {
++            if (!PortRelease(request)) {
++                break;
++            }
++            Port->CurrentWrite = NULL;
++            CompletionsAdd(Done, request, STATUS_SUCCESS, ctx->Done);
++            if (Port->TxQueuedBytes == 0) {
++                PortRaiseLocked(Port, SERIAL_EV_TXEMPTY, Done);
++            }
++            continue;
++        }
++        if ((ctx->TotalDeadline != 0) && (GetTickCount64() >= ctx->TotalDeadline)) {
++            PortFinishWriteLocked(Port, STATUS_TIMEOUT, Done);
++            continue;
++        }
          break;
      }
++    PortOutputsLocked(Port);          // TRANSMIT_TOGGLE follows the queue
++}
  
-+    case IOCTL_SERIAL_SET_DTR:
-+        SetDtr(deviceContext, TRUE);
-+        status = STATUS_SUCCESS;
-+        break;
+-    case IOCTL_SERIAL_GET_LINE_CONTROL:
+-    {
+-        status = QueueProcessGetLineControl(
+-                            queueContext,
+-                            Request);
+-        break;
+-    }
++static VOID
++PortServiceLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _Inout_ PPORT_COMPLETIONS Done
++    )
++{
++    PortServiceReadsLocked(Port, Done);
++    PortServiceWritesLocked(Port, Done);
++    PortRaiseLocked(Port, 0, Done);     // a wait whose events arrived while the list was full
++}
+ 
++//
++// Service the port and complete whatever finished. Takes the lock itself.
++//
++static VOID
++PortService(
++    _In_ PQUEUE_CONTEXT Port
++    )
++{
++    PORT_COMPLETIONS done;
 +
-+    case IOCTL_SERIAL_CLR_DTR:
-+        SetDtr(deviceContext, FALSE);
-+        status = STATUS_SUCCESS;
-+        break;
++    done.Count = 0;
++    PortLock(Port);
++    PortServiceLocked(Port, &done);
++    PortUnlock(Port);
++    CompletionsRun(&done);
++    PortKick(Port);
++}
+ 
+-    case IOCTL_SERIAL_SET_LINE_CONTROL:
+-    {
+-        status = QueueProcessSetLineControl(
+-                            queueContext,
+-                            Request);
+-        break;
+-    }
++// ------------------------------------------------------------------ pipe side (called by broker.c)
+ 
+-    case IOCTL_SERIAL_GET_TIMEOUTS:
+-    {
+-        SERIAL_TIMEOUTS timeoutValues = {0};
++VOID
++PortLinkUp(
++    _In_ PQUEUE_CONTEXT Port
++    )
++{
++    PortLock(Port);
++    Port->Connected = TRUE;
++    Port->ControlDirty = TRUE;
++    Port->LineDirty = TRUE;
++    Port->BreakDirty = Port->BreakOn;
++    Port->TxXoff = FALSE;
++    PortUnlock(Port);
++}
+ 
+-        status = RequestCopyFromBuffer(Request,
+-                            (void*) &timeoutValues,
+-                            sizeof(timeoutValues));
+-        break;
+-    }
++VOID
++PortLinkDown(
++    _In_ PQUEUE_CONTEXT Port
++    )
++{
++    PORT_COMPLETIONS done;
++    ULONG changed;
 +
-+    case IOCTL_SERIAL_SET_RTS:
-+        SetRts(deviceContext, TRUE);
-+        status = STATUS_SUCCESS;
-+        break;
++    done.Count = 0;
++    PortLock(Port);
++    Port->Connected = FALSE;
++    changed = Port->ModemStatus;
++    Port->ModemStatus = 0;
++    Port->TxXoff = FALSE;
++    PortRaiseLocked(Port,
++                    ((changed & MS_CTS_ON) ? SERIAL_EV_CTS : 0) |
++                    ((changed & MS_DSR_ON) ? SERIAL_EV_DSR : 0) |
++                    ((changed & MS_RLSD_ON) ? SERIAL_EV_RLSD : 0),
++                    &done);
++    PortServiceLocked(Port, &done);
++    PortUnlock(Port);
++    CompletionsRun(&done);
++}
+ 
+-    case IOCTL_SERIAL_SET_TIMEOUTS:
+-    {
+-        SERIAL_TIMEOUTS timeoutValues = {0};
++ULONG
++PortRxSpace(
++    _In_ PQUEUE_CONTEXT Port
++    )
++{
++    ULONG space;
+ 
+-        status = RequestCopyToBuffer(Request,
+-                            (void*) &timeoutValues,
+-                            sizeof(timeoutValues));
++    PortLock(Port);
++    space = PORT_RX_SIZE - Port->RxCount;
++    PortUnlock(Port);
++    return space;
++}
+ 
+-        if( NT_SUCCESS(status) )
+-        {
+-            if ((timeoutValues.ReadIntervalTimeout        == MAXULONG) &&
+-                (timeoutValues.ReadTotalTimeoutMultiplier == MAXULONG) &&
+-                (timeoutValues.ReadTotalTimeoutConstant   == MAXULONG))
+-            {
+-                status = STATUS_INVALID_PARAMETER;
+-            }
++VOID
++PortOnModemData(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_reads_bytes_(Length) const BYTE *Data,
++    _In_ ULONG Length
++    )
++{
++    PORT_COMPLETIONS done;
++    ULONG events = 0;
++    ULONG i;
 +
-+    case IOCTL_SERIAL_CLR_RTS:
-+        SetRts(deviceContext, FALSE);
-+        status = STATUS_SUCCESS;
-+        break;
++    done.Count = 0;
++    PortLock(Port);
++    for (i = 0; i < Length; i++) {
++        BYTE c = Data[i];
 +
-     case IOCTL_SERIAL_SET_QUEUE_SIZE:
++        if (Port->Handflow.FlowReplace & SERIAL_AUTO_TRANSMIT) {
++            if (c == Port->Chars.XoffChar) { Port->TxXoff = TRUE; continue; }
++            if (c == Port->Chars.XonChar)  { Port->TxXoff = FALSE; continue; }
+         }
+-
+-        if( NT_SUCCESS(status) ) {
+-            SetTimeouts(deviceContext, timeoutValues);
++        if ((Port->Handflow.ControlHandShake & SERIAL_DSR_SENSITIVITY) && !(Port->ModemStatus & MS_DSR_ON)) {
++            continue;
++        }
++        if ((Port->Handflow.FlowReplace & SERIAL_NULL_STRIPPING) && (c == 0)) {
++            continue;
++        }
++        if (!Port->Open) {
++            continue;                   // nobody has the port open: the bytes fall on the floor
++        }
++        if (Port->RxCount == PORT_RX_SIZE) {
++            Port->Errors |= SERIAL_ERROR_QUEUEOVERRUN;
++            Port->Stats.BufferOverrunErrorCount++;
++            events |= SERIAL_EV_ERR;
++            continue;
++        }
++        Port->Rx[(Port->RxHead + Port->RxCount) % PORT_RX_SIZE] = c;
++        Port->RxCount++;
++        Port->Stats.ReceivedCount++;
++        events |= SERIAL_EV_RXCHAR;
++        if (c == Port->Chars.EventChar) {
++            events |= SERIAL_EV_RXFLAG;
+         }
+-
+-        break;
+     }
++    PortRxFlowLocked(Port);
++    PortRaiseLocked(Port, events, &done);
++    PortServiceLocked(Port, &done);
++    PortUnlock(Port);
++    CompletionsRun(&done);
++}
+ 
+-    case IOCTL_SERIAL_WAIT_ON_MASK:
+-    {
+-        //
+-        // NOTE: A wait-on-mask request should not be completed until either:
+-        //  1) A wait event occurs; or
+-        //  2) A set-wait-mask request is received
+-        //
+-        // This is a driver for a virtual serial port. Since there is no
+-        // actual hardware, we complete the request with some failure code.
+-        //
+-        WDFREQUEST savedRequest;
+-
+-        status = WdfIoQueueRetrieveNextRequest(
+-                            queueContext->WaitMaskQueue,
+-                            &savedRequest);
+-
+-        if (NT_SUCCESS(status)) {
+-            WdfRequestComplete(savedRequest,
+-                            STATUS_UNSUCCESSFUL);
+-        }
++VOID
++PortOnModemStatus(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ ULONG Status
++    )
++{
++    PORT_COMPLETIONS done;
++    ULONG changed;
++    ULONG events = 0;
++
++    done.Count = 0;
++    PortLock(Port);
++    Status &= (MS_CTS_ON | MS_DSR_ON | MS_RING_ON | MS_RLSD_ON);
++    changed = Status ^ Port->ModemStatus;
++    Port->ModemStatus = Status;
++    if (changed & MS_CTS_ON)  { events |= SERIAL_EV_CTS; }
++    if (changed & MS_DSR_ON)  { events |= SERIAL_EV_DSR; }
++    if (changed & MS_RLSD_ON) { events |= SERIAL_EV_RLSD; }
++    if ((changed & MS_RING_ON) && (Status & MS_RING_ON)) { events |= SERIAL_EV_RING; }
++    PortRaiseLocked(Port, events, &done);
++    PortServiceLocked(Port, &done);     // a released CTS/DSR/DCD may let writes go
++    PortUnlock(Port);
++    CompletionsRun(&done);
++}
+ 
+-        //
+-        // Keep the request in a manual queue and the framework will take
+-        // care of cancelling them when the app exits
+-        //
+-        status = WdfRequestForwardToIoQueue(
+-                            Request,
+-                            queueContext->WaitMaskQueue);
++VOID
++PortOnModemBreak(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ ULONG DurationMs
++    )
++{
++    PORT_COMPLETIONS done;
++
++    UNREFERENCED_PARAMETER(DurationMs);
++    done.Count = 0;
++    PortLock(Port);
++    if (Port->Open) {
++        Port->Errors |= SERIAL_ERROR_BREAK;
++        PortRaiseLocked(Port, SERIAL_EV_BREAK | SERIAL_EV_ERR, &done);
++    }
++    PortUnlock(Port);
++    CompletionsRun(&done);
++}
+ 
+-        if( !NT_SUCCESS(status) ) {
+-            Trace(TRACE_LEVEL_ERROR,
+-                "Error: WdfRequestForwardToIoQueue failed 0x%x", status);
+-            WdfRequestComplete(Request, status);
++ULONG
++PortTakeOutbound(
++    _In_ PQUEUE_CONTEXT Port,
++    _Out_writes_bytes_(Capacity) BYTE *Message,
++    _In_ ULONG Capacity,
++    _Out_ ULONG *DataSeq,
++    _Out_ ULONG *DataBytes
++    )
++{
++    ULONG length = 0;
++
++    *DataSeq = 0;
++    *DataBytes = 0;
++
++    PortLock(Port);
++    if (!Port->Connected) {
++        // nothing to say
++    } else if (Port->ControlDirty) {
++        Message[0] = ELVC_MSG_CONTROL;
++        Message[1] = (Port->DtrOut ? ELVC_CONTROL_DTR : 0) |
++                     (Port->RtsOut ? ELVC_CONTROL_RTS : 0) |
++                     (Port->Open ? ELVC_CONTROL_OPEN : 0);
++        length = 2;
++        Port->ControlDirty = FALSE;
++    } else if (Port->LineDirty) {
++        Message[0] = ELVC_MSG_LINE;
++        memcpy(Message + 1, &Port->BaudRate, 4);
++        Message[5] = Port->Line.WordLength;
++        Message[6] = Port->Line.Parity;
++        Message[7] = Port->Line.StopBits;
++        length = 8;
++        Port->LineDirty = FALSE;
++    } else if (Port->BreakDirty) {
++        Message[0] = ELVC_MSG_BREAK_IN;
++        Message[1] = Port->BreakOn ? 1 : 0;
++        length = 2;
++        Port->BreakDirty = FALSE;
++    } else if (Port->XcharPending) {
++        Message[0] = ELVC_MSG_DATA;
++        Message[1] = Port->Xchar;
++        length = 2;
++        Port->XcharPending = FALSE;
++    } else if ((Port->CurrentWrite != NULL) && !PortTxHeldLocked(Port, NULL)) {
++        PREQUEST_CONTEXT ctx = GetRequestContext(Port->CurrentWrite);
++        BYTE *buffer = NULL;
++        size_t size = 0;
++
++        if ((ctx->Done < ctx->Length) &&
++            NT_SUCCESS(WdfRequestRetrieveInputBuffer(Port->CurrentWrite, 1, (PVOID *) &buffer, &size))) {
++            ULONG chunk = (ULONG) min(ctx->Length - ctx->Done, (size_t) min(PORT_MAX_DATA, Capacity - 1));
++            Message[0] = ELVC_MSG_DATA;
++            memcpy(Message + 1, buffer + ctx->Done, chunk);
++            length = chunk + 1;
++            *DataSeq = ctx->Seq;
++            *DataBytes = chunk;
+         }
+-
+-        //
+-        // Instead of "break", use "return" to prevent the current request
+-        // from being completed.
+-        //
+-        return;
+     }
++    PortUnlock(Port);
++    return length;
++}
+ 
+-    case IOCTL_SERIAL_SET_WAIT_MASK:
+-    {
+-        //
+-        // NOTE: If a wait-on-mask request is already pending when set-wait-mask
+-        // request is processed, the pending wait-on-event request is completed
+-        // with STATUS_SUCCESS and the output wait event mask is set to zero.
+-        //
+-        WDFREQUEST savedRequest;
++VOID
++PortDataSent(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ ULONG DataSeq,
++    _In_ ULONG DataBytes
++    )
++{
++    PORT_COMPLETIONS done;
++
++    done.Count = 0;
++    PortLock(Port);
++    Port->Stats.TransmittedCount += DataBytes;
++    if ((Port->CurrentWrite != NULL) && (GetRequestContext(Port->CurrentWrite)->Seq == DataSeq)) {
++        GetRequestContext(Port->CurrentWrite)->Done += DataBytes;
++        PortTxDebitLocked(Port, DataBytes);
++    }
++    PortServiceLocked(Port, &done);
++    PortUnlock(Port);
++    CompletionsRun(&done);
++}
+ 
+-        status = WdfIoQueueRetrieveNextRequest(
+-                            queueContext->WaitMaskQueue,
+-                            &savedRequest);
++// ------------------------------------------------------------------ queue setup
+ 
+-        if (NT_SUCCESS(status)) {
++NTSTATUS
++QueueCreate(
++    _In_  PDEVICE_CONTEXT   DeviceContext
++    )
++{
++    NTSTATUS                status;
++    WDFDEVICE               device = DeviceContext->Device;
++    WDF_IO_QUEUE_CONFIG     queueConfig;
++    WDF_OBJECT_ATTRIBUTES   attributes;
++    WDF_TIMER_CONFIG        timerConfig;
++    WDFQUEUE                queue;
++    PQUEUE_CONTEXT          port;
+ 
+-            ULONG eventMask = 0;
+-            status = RequestCopyFromBuffer(
+-                            savedRequest,
+-                            &eventMask,
+-                            sizeof(eventMask));
++    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
++    queueConfig.EvtIoRead           = EvtIoRead;
++    queueConfig.EvtIoWrite          = EvtIoWrite;
++    queueConfig.EvtIoDeviceControl  = EvtIoDeviceControl;
+ 
+-            WdfRequestComplete(savedRequest, status);
+-        }
++    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, QUEUE_CONTEXT);
++    attributes.EvtCleanupCallback = EvtQueueCleanup;
+ 
+-        //
+-        // NOTE: The application expects STATUS_SUCCESS for these IOCTLs.
+-        //
+-        status = STATUS_SUCCESS;
+-        break;
++    status = WdfIoQueueCreate(device, &queueConfig, &attributes, &queue);
++    if (!NT_SUCCESS(status)) {
++        Trace(TRACE_LEVEL_ERROR, "Error: WdfIoQueueCreate failed 0x%x", status);
++        return status;
+     }
+ 
+-    case IOCTL_SERIAL_SET_QUEUE_SIZE:
 -    case IOCTL_SERIAL_SET_DTR:
 -    case IOCTL_SERIAL_SET_RTS:
 -    case IOCTL_SERIAL_CLR_RTS:
-     case IOCTL_SERIAL_SET_XON:
-     case IOCTL_SERIAL_SET_XOFF:
-     case IOCTL_SERIAL_SET_CHARS:
-@@ -411,9 +560,167 @@
-     case IOCTL_SERIAL_GET_HANDFLOW:
-     case IOCTL_SERIAL_SET_HANDFLOW:
-     case IOCTL_SERIAL_RESET_DEVICE:
-+    case IOCTL_SERIAL_SET_BREAK_ON:
-+    case IOCTL_SERIAL_SET_BREAK_OFF:
-+    case IOCTL_SERIAL_LSRMST_INSERT:
-         //
-         // NOTE: The application expects STATUS_SUCCESS for these IOCTLs.
-         //
-+        status = STATUS_SUCCESS;
-+        break;
-+
-+    //
-+    // The stock VirtualSerial sample falls through to default (and therefore
-+    // STATUS_INVALID_PARAMETER) for every IOCTL below. That makes the port
-+    // unusable to real applications: ClearCommError fails outright, and .NET's
-+    // SerialPort refuses to open it at all.
-+    //
-+
-+    case IOCTL_SERIAL_GET_MODEMSTATUS:
-+    {
-+        //
-+        // Report CTS/DSR/DCD as asserted using the MS_*_ON bit domain that
-+        // GetCommModemStatus() callers decode. This is a null-modem-style port
-+        // with no far-end DCE, so an application that waits for carrier or for
-+        // CTS before writing would otherwise block forever.
-+        //
-+        ULONG modemStatus = MS_CTS_ON | MS_DSR_ON | MS_RLSD_ON;
-+
-+        status = RequestCopyFromBuffer(Request,
-+                            &modemStatus,
-+                            sizeof(modemStatus));
-+        break;
-+    }
-+
-+    case IOCTL_SERIAL_PURGE:
-+    {
-+        ULONG purgeFlags = 0;
-+
-+        status = RequestCopyToBuffer(Request,
-+                            &purgeFlags,
-+                            sizeof(purgeFlags));
-+
-+        if (NT_SUCCESS(status)) {
-+            //
-+            // PURGE_RXABORT / PURGE_RXCLEAR drop anything waiting to be read.
-+            // PURGE_TXABORT / PURGE_TX_CLEAR discard queued transmit data.
-+            //
-+            // Both directions share one ring in this sample, so either flag
-+            // empties it - which matches what a caller of PurgeComm()
-+            // (PURGE_TXABORT|PURGE_RXABORT) actually wants before connecting.
-+            //
-+            if (purgeFlags & (PURGE_RXABORT | PURGE_RXCLEAR |
-+                              PURGE_TXABORT | PURGE_TXCLEAR)) {
-+                RingBufferEmpty(&queueContext->RingBuffer);
-+            }
-+        }
-+        break;
-+    }
-+
-+    case IOCTL_SERIAL_GET_PROPERTIES:
-+    {
-+        SERIAL_COMMPROP properties = {0};
-+
-+        //
-+        // Describe a plain 16550-compatible port. Must match this SDK's
-+        // SERIAL_COMMPROP layout exactly or GetCommProperties() fails with
-+        // ERROR_INSUFFICIENT_BUFFER (122), which is what stopped .NET's
-+        // SerialPort from opening the port.
-+        //
-+        properties.PacketLength = sizeof(SERIAL_COMMPROP);
-+        properties.PacketVersion = 1;
-+        properties.ServiceMask = 0;
-+        properties.MaxTxQueue = 4096;
-+        properties.MaxRxQueue = 4096;
-+        properties.MaxBaud = 115200;
-+        properties.ProvSubType = 0;
-+        properties.ProvCapabilities = 0;
-+        properties.SettableParams = 0;
-+        properties.SettableBaud = 0;
-+        properties.SettableData = 0;
-+        properties.SettableStopParity = 0;
-+        properties.CurrentTxQueue = 4096;
-+        properties.CurrentRxQueue = 4096;
-+        properties.ProvSpec1 = 0;
-+        properties.ProvSpec2 = 0;
-+        properties.ProvChar[0] = L'\0';
-+
-+        status = RequestCopyFromBuffer(Request,
-+                            &properties,
-+                            sizeof(properties));
-+        break;
-+    }
-+
-+    case IOCTL_SERIAL_GET_DTRRTS:
-+    {
-+        //
-+        // IOCTL_SERIAL_GET_DTRRTS reports DTR and RTS as the two flags the
-+        // caller reads. serial.h copies only IOCTL codes out of ntddser.h for
-+        // user-mode builds, so SERIAL_DTR_STATE and SERIAL_RTS_STATE are spelled
-+        // out as 0x01 and 0x02. An earlier revision used 0x40 for RTS, which is
-+        // SERIAL_RI_STATE in this same domain: callers saw RTS clear, RI asserted.
-+        //
-+        ULONG control = 0;
-+
-+        if (GetDtr(deviceContext)) { control |= 0x01; }
-+        if (GetRts(deviceContext)) { control |= 0x02; }
-+
-+        status = RequestCopyFromBuffer(Request,
-+                            &control,
-+                            sizeof(control));
-+        break;
-+    }
-+
-+    case IOCTL_SERIAL_GET_COMMSTATUS:
-+    {
-+        SERIAL_STATUS serialStatus = {0};
-+        size_t        available = 0;
-+
-+        //
-+        // ClearCommError() maps this onto COMSTAT: AmountInInQueue becomes
-+        // cbInQue. Reporting a hardcoded zero here makes in_waiting (pyserial)
-+        // and any polling reader believe the port is always empty, so queued
-+        // data would never be delivered. The stock sample never implemented
-+        // this IOCTL at all, which is why the symptom was invisible before.
-+        //
-+        RingBufferGetAvailableData(&queueContext->RingBuffer, &available);
-+
-+        serialStatus.Errors = 0;
-+        serialStatus.HoldReasons = 0;
-+        serialStatus.AmountInInQueue = (ULONG) available;
-+        serialStatus.AmountInOutQueue = 0;
-+
-+        status = RequestCopyFromBuffer(Request,
-+                            &serialStatus,
-+                            sizeof(serialStatus));
-+        break;
-+    }
-+
-+    case IOCTL_SERIAL_CLR_STATS:
-+        //
-+        // Nothing can fault on a virtual port, so there are no accumulated
-+        // errors to discard.
-+        //
-+        status = STATUS_SUCCESS;
-+        break;
-+
-+    case IOCTL_SERIAL_GET_STATS:
-+    {
-+        SERIAL_STATS serialStats = {0};
-+
-+        serialStats.ModemStatus = SERIAL_MSR_CTS | SERIAL_MSR_DSR |
-+                                  SERIAL_MSR_RLSD;
-+
-+        status = RequestCopyFromBuffer(Request,
-+                            &serialStats,
-+                            sizeof(serialStats));
-+        break;
-+    }
-+
-+    case IOCTL_SERIAL_APPLY_DEFAULT_CONFIGURATION:
-+        SetBaudRate(deviceContext, 115200);
-+        SetDtr(deviceContext, TRUE);
-+        SetRts(deviceContext, TRUE);
-         status = STATUS_SUCCESS;
-         break;
+-    case IOCTL_SERIAL_SET_XON:
+-    case IOCTL_SERIAL_SET_XOFF:
+-    case IOCTL_SERIAL_SET_CHARS:
+-    case IOCTL_SERIAL_GET_CHARS:
+-    case IOCTL_SERIAL_GET_HANDFLOW:
+-    case IOCTL_SERIAL_SET_HANDFLOW:
+-    case IOCTL_SERIAL_RESET_DEVICE:
+-        //
+-        // NOTE: The application expects STATUS_SUCCESS for these IOCTLs.
+-        //
+-        status = STATUS_SUCCESS;
+-        break;
++    port = GetQueueContext(queue);
++    port->Queue = queue;
++    port->DeviceContext = DeviceContext;
++    InitializeCriticalSection(&port->Lock);
++    port->LockReady = TRUE;
  
-@@ -439,7 +743,6 @@
-     NTSTATUS                status;
-     PQUEUE_CONTEXT          queueContext = GetQueueContext(Queue);
-     WDFMEMORY               memory;
--    WDFREQUEST              savedRequest;
-     size_t                  availableData = 0;
- 
-     Trace(TRACE_LEVEL_INFO,
-@@ -453,12 +756,23 @@
+-    default:
+-        status = STATUS_INVALID_PARAMETER;
+-        break;
++    WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
++    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &port->ReadQueue);
++    if (!NT_SUCCESS(status)) {
++        return status;
++    }
++    WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
++    queueConfig.EvtIoCanceledOnQueue = EvtWriteCanceledOnQueue;
++    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &port->WriteQueue);
++    if (!NT_SUCCESS(status)) {
++        return status;
      }
  
++    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, EvtPortTimer, PORT_TICK_MS);
      //
+-    // complete the request
++    // The timer takes the port lock like the pipe thread does; it needs no
++    // framework serialization (which UMDF would refuse here with
++    // STATUS_WDF_INCOMPATIBLE_EXECUTION_LEVEL).
+     //
+-    WdfRequestComplete(Request, status);
+-}
++    timerConfig.AutomaticSerialization = FALSE;
++    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
++    attributes.ParentObject = queue;
++    status = WdfTimerCreate(&timerConfig, &attributes, &port->Timer);
++    if (!NT_SUCCESS(status)) {
++        return status;
++    }
+ 
++    //
++    // Device-lifetime defaults; an application's SetCommState replaces them.
++    //
++    port->BaudRate = 115200;
++    port->Line.WordLength = 8;
++    port->Line.Parity = NO_PARITY;
++    port->Line.StopBits = STOP_BIT_1;
++    port->Handflow.ControlHandShake = SERIAL_DTR_CONTROL;
++    port->Handflow.FlowReplace = SERIAL_RTS_CONTROL;
++    port->Handflow.XonLimit = PORT_RX_SIZE / 4;
++    port->Handflow.XoffLimit = PORT_RX_SIZE / 4;
++    port->Chars.XonChar = 0x11;
++    port->Chars.XoffChar = 0x13;
++
++    DeviceContext->Port = port;
++
++    port->Broker = BrokerStart(port);
++    if (port->Broker == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    return STATUS_SUCCESS;
++}
+ 
+ VOID
+-EvtIoWrite(
+-    _In_  WDFQUEUE          Queue,
+-    _In_  WDFREQUEST        Request,
+-    _In_  size_t            Length
++EvtQueueCleanup(
++    _In_ WDFOBJECT Object
+     )
+ {
+-    NTSTATUS                status;
+-    PQUEUE_CONTEXT          queueContext = GetQueueContext(Queue);
+-    WDFMEMORY               memory;
+-    WDFREQUEST              savedRequest;
+-    size_t                  availableData = 0;
+-
+-    Trace(TRACE_LEVEL_INFO,
+-            "EvtIoWrite 0x%p", Request);
+-
+-    status = WdfRequestRetrieveInputMemory(Request, &memory);
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfRequestRetrieveInputMemory failed 0x%x", status);
+-        return;
++    PQUEUE_CONTEXT port = GetQueueContext((WDFQUEUE) Object);
++
++    if (port->Timer != NULL) {
++        WdfTimerStop(port->Timer, FALSE);
+     }
++    BrokerStop((PBROKER_CONTEXT) port->Broker);
++    port->Broker = NULL;
++    if (port->DeviceContext != NULL) {
++        port->DeviceContext->Port = NULL;
++    }
++    if (port->LockReady) {
++        DeleteCriticalSection(&port->Lock);
++        port->LockReady = FALSE;
++    }
++}
+ 
+-    //
 -    // Process input
 -    //
 -    status = QueueProcessWriteBytes(
 -                            queueContext,
 -                            (PUCHAR)WdfMemoryGetBuffer(memory, NULL),
-+    // Process input.
-+    //
-+    // Once El-Modem is attached, terminal output goes straight down the pipe.
-+    // Putting it in the ring instead would let the broker pump pull it back
-+    // out on its next pass and echo it to the modem rather than the terminal.
-+    //
-+    if (BrokerIsConnected((PBROKER_CONTEXT) queueContext->Broker)) {
-+        status = BrokerSend(queueContext,
-+                            (PUCHAR) WdfMemoryGetBuffer(memory, NULL),
-                             Length);
-+    }
-+    else {
-+        status = QueueProcessWriteBytes(
-+                                queueContext,
-+                                (PUCHAR)WdfMemoryGetBuffer(memory, NULL),
-+                                Length);
-+    }
-     if( !NT_SUCCESS(status) ) {
+-                            Length);
+-    if( !NT_SUCCESS(status) ) {
++VOID
++EvtPortTimer(
++    _In_ WDFTIMER Timer
++    )
++{
++    PQUEUE_CONTEXT port = GetQueueContext((WDFQUEUE) WdfTimerGetParentObject(Timer));
++
++    PortService(port);
++}
++
++// ------------------------------------------------------------------ open / close
++
++VOID
++EvtDeviceFileCreate(
++    _In_ WDFDEVICE Device,
++    _In_ WDFREQUEST Request,
++    _In_ WDFFILEOBJECT FileObject
++    )
++{
++    PQUEUE_CONTEXT port = PortFromDevice(Device);
++
++    UNREFERENCED_PARAMETER(FileObject);
++
++    if (port == NULL) {
++        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
          return;
      }
-@@ -477,28 +791,11 @@
+ 
+-    WdfRequestCompleteWithInformation(Request, status, Length);
+-
++    PortLock(port);
++    port->RxHead = 0;
++    port->RxCount = 0;               // a new session never sees a previous one's bytes
++    port->Errors = 0;
++    port->History = 0;
++    port->WaitMask = 0;
++    port->RxHeld = FALSE;
++    port->TxXoff = FALSE;
++    port->RxXoffSent = FALSE;
++    port->XcharPending = FALSE;
++    port->BreakOn = FALSE;
++    port->BreakDirty = TRUE;
++    RtlZeroMemory(&port->Timeouts, sizeof(port->Timeouts));
+     //
+-    // Get the amount of data available in the ring buffer
++    // As serial.sys: opening the port applies its handflow, which by default
++    // raises DTR and RTS.
+     //
+-    RingBufferGetAvailableData(
+-                            &queueContext->RingBuffer,
+-                            &availableData);
++    port->DtrSet = (port->Handflow.ControlHandShake & SERIAL_DTR_MASK) == SERIAL_DTR_CONTROL;
++    port->RtsSet = (port->Handflow.FlowReplace & SERIAL_RTS_MASK) == SERIAL_RTS_CONTROL;
++    port->Open = TRUE;
++    port->ControlDirty = TRUE;
++    PortOutputsLocked(port);
++    PortUnlock(port);
++
++    WdfTimerStart(port->Timer, WDF_REL_TIMEOUT_IN_MS(PORT_TICK_MS));
++    PortKick(port);
++    WdfRequestComplete(Request, STATUS_SUCCESS);
++}
++
++VOID
++EvtFileCleanup(
++    _In_ WDFFILEOBJECT FileObject
++    )
++{
++    PQUEUE_CONTEXT port = PortFromDevice(WdfFileObjectGetDevice(FileObject));
++    PORT_COMPLETIONS done;
++    WDFREQUEST held[2];
++    ULONG i;
+ 
+-    if (availableData == 0) {
++    if (port == NULL) {
+         return;
      }
++    done.Count = 0;
++    PortLock(port);
++    if (port->CurrentWrite != NULL) {
++        PortFinishWriteLocked(port, STATUS_CANCELLED, &done);
++    }
++    held[0] = port->CurrentRead;
++    held[1] = port->CurrentWait;
++    for (i = 0; i < 2; i++) {
++        if ((held[i] != NULL) && PortRelease(held[i])) {
++            CompletionsAdd(&done, held[i], STATUS_CANCELLED,
++                           (i == 0) ? GetRequestContext(held[i])->Done : 0);
++        }
++    }
++    port->CurrentRead = NULL;
++    port->CurrentWait = NULL;
++    port->Open = FALSE;              // DTR and RTS drop: the terminal hung up its end
++    if (port->BreakOn) {
++        port->BreakOn = FALSE;
++        port->BreakDirty = TRUE;
++    }
++    port->RxCount = 0;
++    port->RxHead = 0;
++    port->ControlDirty = TRUE;
++    PortOutputsLocked(port);
++    PortUnlock(port);
++    CompletionsRun(&done);
  
      //
 -    // Continue with the next request, if there is one pending
--    //
++    // Requests of this handle still waiting their turn are cancelled here,
++    // in batches, rather than left to the framework.
+     //
 -    for ( ; ; ) {
 -
 -        status = WdfIoQueueRetrieveNextRequest(
@@ -1292,130 +2418,1365 @@
 -                            &savedRequest);
 -
 -        if (!NT_SUCCESS(status)) {
--            break;
--        }
--
++    for (;;) {
++        WDFREQUEST queued;
++
++        done.Count = 0;
++        PortLock(port);
++        while ((done.Count < PORT_MAX_COMPLETIONS) &&
++               NT_SUCCESS(WdfIoQueueRetrieveRequestByFileObject(port->ReadQueue, FileObject, &queued))) {
++            CompletionsAdd(&done, queued, STATUS_CANCELLED, 0);
++        }
++        while ((done.Count < PORT_MAX_COMPLETIONS) &&
++               NT_SUCCESS(WdfIoQueueRetrieveRequestByFileObject(port->WriteQueue, FileObject, &queued))) {
++            PortTxDebitLocked(port, GetRequestContext(queued)->Length);
++            CompletionsAdd(&done, queued, STATUS_CANCELLED, 0);
++        }
++        PortUnlock(port);
++        if (done.Count == 0) {
+             break;
+         }
++        CompletionsRun(&done);
++    }
++    PortKick(port);
++}
+ 
 -        status = WdfRequestForwardToIoQueue(
 -                            savedRequest,
 -                            Queue);
--
++VOID
++EvtFileClose(
++    _In_ WDFFILEOBJECT FileObject
++    )
++{
++    PQUEUE_CONTEXT port = PortFromDevice(WdfFileObjectGetDevice(FileObject));
+ 
 -        if( !NT_SUCCESS(status) ) {
 -            Trace(TRACE_LEVEL_ERROR,
 -                "Error: WdfRequestForwardToIoQueue failed 0x%x", status);
 -            WdfRequestComplete(savedRequest, status);
 -        }
--    }
-+    // Continue with the next request, if there is one pending. Parked reads
-+    // are completed directly rather than forwarded back onto this queue, so
-+    // that data already buffered is handed over without another round trip.
-+    //
-+    QueueServicePendingReads(queueContext);
++    if (port != NULL) {
++        WdfTimerStop(port->Timer, FALSE);
+     }
  }
  
++// ------------------------------------------------------------------ read / write / cancel
  
-@@ -543,7 +840,9 @@
+ VOID
+ EvtIoRead(
+-    _In_  WDFQUEUE          Queue,
+-    _In_  WDFREQUEST        Request,
+-    _In_  size_t            Length
++    _In_ WDFQUEUE   Queue,
++    _In_ WDFREQUEST Request,
++    _In_ size_t     Length
+     )
+ {
+-    NTSTATUS                status;
+-    PQUEUE_CONTEXT          queueContext = GetQueueContext(Queue);
+-    WDFMEMORY               memory;
+-    size_t                  bytesCopied = 0;
++    PQUEUE_CONTEXT port = GetQueueContext(Queue);
++    NTSTATUS status;
+ 
+-    Trace(TRACE_LEVEL_INFO,
+-            "EvtIoRead 0x%p", Request);
+-
+-    status = WdfRequestRetrieveOutputMemory(Request, &memory);
+-    if( !NT_SUCCESS(status) ) {
+-        Trace(TRACE_LEVEL_ERROR,
+-            "Error: WdfRequestRetrieveOutputMemory failed 0x%x", status);
+-        WdfRequestComplete(Request, status);
++    GetRequestContext(Request)->Length = Length;
++    if (Length == 0) {
++        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+         return;
      }
-     else {
-         //
+-
+-    status = RingBufferRead(&queueContext->RingBuffer,
+-                            (BYTE*)WdfMemoryGetBuffer(memory, NULL),
+-                            Length,
+-                            &bytesCopied);
+-    if( !NT_SUCCESS(status) ) {
++    status = WdfRequestForwardToIoQueue(Request, port->ReadQueue);
++    if (!NT_SUCCESS(status)) {
+         WdfRequestComplete(Request, status);
+         return;
+     }
++    PortService(port);
++}
++
++VOID
++EvtIoWrite(
++    _In_ WDFQUEUE   Queue,
++    _In_ WDFREQUEST Request,
++    _In_ size_t     Length
++    )
++{
++    PQUEUE_CONTEXT port = GetQueueContext(Queue);
++    NTSTATUS status;
+ 
+-    if (bytesCopied > 0) {
+-        //
+-        // Data was read from buffer succesfully
+-        //
+-        WdfRequestCompleteWithInformation(Request, status, bytesCopied);
++    GetRequestContext(Request)->Length = Length;
++    GetRequestContext(Request)->Done = 0;
++    if (Length == 0) {
++        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+         return;
+     }
+-    else {
+-        //
 -        // No data to read. Queue the request for later processing.
-+        // No data to read. Park the request and arm the read timer so it
-+        // still completes when its timeout expires. Without this a read that
-+        // arrives before any data simply never returns.
-         //
-         status = WdfRequestForwardToIoQueue(Request,
-                             queueContext->ReadQueue);
-@@ -551,6 +850,17 @@
-             Trace(TRACE_LEVEL_ERROR,
-                 "Error: WdfRequestForwardToIoQueue failed 0x%x", status);
-             WdfRequestComplete(Request, status);
-+        } else {
-+            ULONG timeout = QueueGetReadTimeoutMs(queueContext);
-+
-+            if (timeout == 0) {
-+                //
-+                // Non-blocking read requested: satisfy it straight away.
-+                //
-+                QueueServicePendingReads(queueContext);
-+            } else if (timeout != INFINITE) {
-+                WdfTimerStart(queueContext->ReadTimer, timeout);
-+            }
-         }
+-        //
+-        status = WdfRequestForwardToIoQueue(Request,
+-                            queueContext->ReadQueue);
+-        if( !NT_SUCCESS(status) ) {
+-            Trace(TRACE_LEVEL_ERROR,
+-                "Error: WdfRequestForwardToIoQueue failed 0x%x", status);
+-            WdfRequestComplete(Request, status);
+-        }
++    PortLock(port);
++    port->TxQueuedBytes += (ULONG) Length;
++    PortUnlock(port);
++    status = WdfRequestForwardToIoQueue(Request, port->WriteQueue);
++    if (!NT_SUCCESS(status)) {
++        PortLock(port);
++        PortTxDebitLocked(port, Length);
++        PortUnlock(port);
++        WdfRequestComplete(Request, status);
++        return;
      }
++    PortService(port);
  }
-@@ -658,6 +968,17 @@
-                 //  got a CR, send a response to the command
-                 //
-                 QueueContext->CommandMatchState = COMMAND_MATCH_STATE_IDLE;
-+
-+                //
-+                // Once El-Modem is attached it owns the AT conversation. The
-+                // sample's synthesised OK/CONNECT would otherwise land in the
-+                // ring and be forwarded straight back to the modem as if the
-+                // terminal had typed it.
-+                //
-+                if (BrokerIsConnected((PBROKER_CONTEXT) QueueContext->Broker)) {
-+                    QueueContext->ConnectCommand = FALSE;
-+                    break;
-+                }
  
-                 if (QueueContext->ConnectCommand) {
-                     //
+-
+-NTSTATUS
+-QueueProcessWriteBytes(
+-    _In_  PQUEUE_CONTEXT    QueueContext,
+-    _In_reads_bytes_(Length)
+-          PUCHAR            Characters,
+-    _In_  size_t            Length
++//
++// A write cancelled before it started (application cancel, or the handle
++// closing) leaves the transmit accounting here.
++//
++VOID
++EvtWriteCanceledOnQueue(
++    _In_ WDFQUEUE Queue,
++    _In_ WDFREQUEST Request
+     )
+-/*++
+-Routine Description:
+-
+-    This function is called when the framework receives IRP_MJ_WRITE
+-    requests from the system. The write event handler(FmEvtIoWrite) calls ProcessWriteBytes.
+-    It parses the Characters passed in and looks for the  for sequences "AT" -ok  ,
+-    "ATA" --CONNECT, ATD<number> -- CONNECT and sets the state of the device appropriately.
+-    These bytes are placed in the read Buffer to be processed later since this device
+-    works in a loopback fashion.
+-
+-Arguments:
+-
+-    Characters - Pointer to the write IRP's system buffer.
+-
+-    Length - Length of the IO operation
+-                 The default property of the queue is to not dispatch
+-                 zero lenght read & write requests to the driver and
+-                 complete is with status success. So we will never get
+-                 a zero length request.
+---*/
+ {
+-    NTSTATUS                status = STATUS_SUCCESS;
+-    UCHAR                   currentCharacter;
+-    UCHAR                   connectString[]  = "\r\nCONNECT\r\n";
+-    UCHAR                   connectStringCch = ARRAY_SIZE(connectString) - 1;
+-    UCHAR                   okString[]       = "\r\nOK\r\n";
+-    UCHAR                   okStringCch      = ARRAY_SIZE(okString) - 1;
+-
+-    while (Length != 0) {
+-
+-        currentCharacter = *(Characters++);
+-        Length--;
+-
+-        if(currentCharacter == '\0') {
+-            continue;
+-        }
+-
+-        status = RingBufferWrite(&QueueContext->RingBuffer,
+-                            &currentCharacter,
+-                            sizeof(currentCharacter));
+-        if( !NT_SUCCESS(status) ) {
+-            return status;
+-        }
+-
+-        switch (QueueContext->CommandMatchState) {
+-
+-        case COMMAND_MATCH_STATE_IDLE:
+-
+-            if ((currentCharacter == 'a') || (currentCharacter == 'A')) {
+-                //
+-                //  got an A
+-                //
+-                QueueContext->CommandMatchState = COMMAND_MATCH_STATE_GOT_A;
+-                QueueContext->ConnectCommand = FALSE;
+-                QueueContext->IgnoreNextChar = FALSE;
+-            }
+-            break;
+-
+-        case COMMAND_MATCH_STATE_GOT_A:
+-
+-            if ((currentCharacter == 't') || (currentCharacter == 'T')) {
+-                //
+-                //  got a T
+-                //
+-                QueueContext->CommandMatchState = COMMAND_MATCH_STATE_GOT_T;
+-            }
+-            else {
+-                QueueContext->CommandMatchState = COMMAND_MATCH_STATE_IDLE;
+-            }
+-
+-            break;
+-
+-        case COMMAND_MATCH_STATE_GOT_T:
+-
+-            if (! QueueContext->IgnoreNextChar) {
+-                //
+-                //  the last char was not a special char
+-                //  check for CONNECT command
+-                //
+-                if ((currentCharacter == 'A') || (currentCharacter == 'a')) {
+-                    QueueContext->ConnectCommand = TRUE;
+-                }
+-
+-                if ((currentCharacter == 'D') || (currentCharacter == 'd')) {
+-                    QueueContext->ConnectCommand = TRUE;
+-                }
+-            }
+-
+-            QueueContext->IgnoreNextChar = TRUE;
+-
+-            if (currentCharacter == '\r') {
+-                //
+-                //  got a CR, send a response to the command
+-                //
+-                QueueContext->CommandMatchState = COMMAND_MATCH_STATE_IDLE;
+-
+-                if (QueueContext->ConnectCommand) {
+-                    //
+-                    //  place <cr><lf>CONNECT<cr><lf>  in the buffer
+-                    //
+-                    status = RingBufferWrite(&QueueContext->RingBuffer,
+-                            connectString,
+-                            connectStringCch);
+-                    if( !NT_SUCCESS(status) ) {
+-                        return status;
+-                    }
+-                    //
+-                    //  connected now raise CD
+-                    //
+-                    QueueContext->CurrentlyConnected = TRUE;
+-                    QueueContext->ConnectionStateChanged = TRUE;
+-                }
+-                else {
+-                    //
+-                    //  place <cr><lf>OK<cr><lf>  in the buffer
+-                    //
+-                    status = RingBufferWrite(&QueueContext->RingBuffer,
+-                            okString,
+-                            okStringCch);
+-                    if( !NT_SUCCESS(status) ) {
+-                        return status;
+-                    }
+-                }
+-            }
+-            break;
+-
+-        default:
+-            break;
+-        }
++    PQUEUE_CONTEXT port = PortFromDevice(WdfIoQueueGetDevice(Queue));
++
++    if (port != NULL) {
++        PortLock(port);
++        PortTxDebitLocked(port, GetRequestContext(Request)->Length);
++        PortOutputsLocked(port);
++        PortUnlock(port);
++        PortKick(port);
+     }
+-    return status;
++    WdfRequestComplete(Request, STATUS_CANCELLED);
+ }
+ 
+-
+-NTSTATUS
+-QueueProcessGetLineControl(
+-    _In_  PQUEUE_CONTEXT    QueueContext,
+-    _In_  WDFREQUEST        Request
++VOID
++EvtRequestCancel(
++    _In_ WDFREQUEST Request
+     )
+ {
+-    NTSTATUS                status;
+-    PDEVICE_CONTEXT         deviceContext;
+-    SERIAL_LINE_CONTROL     lineControl = {0};
+-    ULONG                   lineControlSnapshot;
+-    ULONG                   *lineControlRegister;
++    PQUEUE_CONTEXT port = PortFromDevice(WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request)));
++    ULONG_PTR info = 0;
+ 
+-    deviceContext = QueueContext->DeviceContext;
+-    lineControlRegister = GetLineControlRegisterPtr(deviceContext);
++    if (port == NULL) {
++        WdfRequestComplete(Request, STATUS_CANCELLED);
++        return;
++    }
++    PortLock(port);
++    if (port->CurrentRead == Request) {
++        port->CurrentRead = NULL;
++        info = GetRequestContext(Request)->Done;
++    } else if (port->CurrentWrite == Request) {
++        PREQUEST_CONTEXT ctx = GetRequestContext(Request);
++        port->CurrentWrite = NULL;
++        PortTxDebitLocked(port, ctx->Length - ctx->Done);
++        info = ctx->Done;
++    } else if (port->CurrentWait == Request) {
++        port->CurrentWait = NULL;
++    }
++    PortUnlock(port);
++    WdfRequestCompleteWithInformation(Request, STATUS_CANCELLED, info);
++    PortService(port);
++}
+ 
+-    ASSERT(lineControlRegister);
++// ------------------------------------------------------------------ IOCTLs
+ 
+-    //
+-    // Take a snapshot of the line control register variable
+-    //
+-    lineControlSnapshot = ReadNoFence((LONG *)lineControlRegister);
++#define INPUT(T, p)   NT_SUCCESS(status = WdfRequestRetrieveInputBuffer(Request, sizeof(T), (PVOID *) &(p), NULL))
++#define OUTPUT(T, p)  NT_SUCCESS(status = WdfRequestRetrieveOutputBuffer(Request, sizeof(T), (PVOID *) &(p), NULL))
+ 
+-    //
+-    // Decode the word length
+-    //
+-    if ((lineControlSnapshot & SERIAL_DATA_MASK) == SERIAL_5_DATA)
+-    {
+-        lineControl.WordLength = 5;
++static NTSTATUS
++PortSetHandflowLocked(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ const SERIAL_HANDFLOW *Flow
++    )
++{
++    if ((Flow->ControlHandShake & SERIAL_CONTROL_INVALID) || (Flow->FlowReplace & SERIAL_FLOW_INVALID) ||
++        ((Flow->ControlHandShake & SERIAL_DTR_MASK) == SERIAL_DTR_MASK) ||
++        (Flow->XonLimit < 0) || ((ULONG) Flow->XonLimit > PORT_RX_SIZE) ||
++        (Flow->XoffLimit < 0) || ((ULONG) Flow->XoffLimit > PORT_RX_SIZE)) {
++        return STATUS_INVALID_PARAMETER;
+     }
+-    else if ((lineControlSnapshot & SERIAL_DATA_MASK) == SERIAL_6_DATA)
+-    {
+-        lineControl.WordLength = 6;
++    Port->Handflow = *Flow;
++    switch (Flow->ControlHandShake & SERIAL_DTR_MASK) {
++    case SERIAL_DTR_CONTROL: Port->DtrSet = TRUE; break;
++    case 0:                  Port->DtrSet = FALSE; break;
++    default:                 break;
+     }
+-    else if ((lineControlSnapshot & SERIAL_DATA_MASK) == SERIAL_7_DATA)
+-    {
+-        lineControl.WordLength = 7;
++    switch (Flow->FlowReplace & SERIAL_RTS_MASK) {
++    case SERIAL_RTS_CONTROL: Port->RtsSet = TRUE; break;
++    case 0:                  Port->RtsSet = FALSE; break;
++    default:                 break;
+     }
+-    else if ((lineControlSnapshot & SERIAL_DATA_MASK) == SERIAL_8_DATA)
+-    {
+-        lineControl.WordLength = 8;
++    if (!(Flow->FlowReplace & SERIAL_AUTO_TRANSMIT)) {
++        Port->TxXoff = FALSE;
+     }
++    PortRxFlowLocked(Port);
++    PortOutputsLocked(Port);
++    return STATUS_SUCCESS;
++}
+ 
+-    //
+-    // Decode the parity
+-    //
+-    if ((lineControlSnapshot & SERIAL_PARITY_MASK) == SERIAL_NONE_PARITY)
+-    {
+-        lineControl.Parity = NO_PARITY;
++static VOID
++PortFillProperties(
++    _Out_ SERIAL_COMMPROP *p
++    )
++{
++    RtlZeroMemory(p, sizeof(*p));
++    p->PacketLength = sizeof(SERIAL_COMMPROP);
++    p->PacketVersion = 2;
++    p->ServiceMask = SERIAL_SP_SERIALCOMM;
++    p->MaxTxQueue = 0;                         // writes are not buffered beyond the request
++    p->MaxRxQueue = PORT_RX_SIZE;
++    p->MaxBaud = SERIAL_BAUD_USER;
++    p->ProvSubType = SERIAL_SP_RS232;
++    p->ProvCapabilities = SERIAL_PCF_DTRDSR | SERIAL_PCF_RTSCTS | SERIAL_PCF_CD | SERIAL_PCF_PARITY_CHECK |
++                          SERIAL_PCF_XONXOFF | SERIAL_PCF_SETXCHAR | SERIAL_PCF_TOTALTIMEOUTS |
++                          SERIAL_PCF_INTTIMEOUTS;
++    p->SettableParams = SERIAL_SP_PARITY | SERIAL_SP_BAUD | SERIAL_SP_DATABITS | SERIAL_SP_STOPBITS |
++                        SERIAL_SP_HANDSHAKING | SERIAL_SP_PARITY_CHECK | SERIAL_SP_CARRIER_DETECT;
++    p->SettableBaud = SERIAL_BAUD_075 | SERIAL_BAUD_110 | SERIAL_BAUD_150 | SERIAL_BAUD_300 |
++                      SERIAL_BAUD_600 | SERIAL_BAUD_1200 | SERIAL_BAUD_1800 | SERIAL_BAUD_2400 |
++                      SERIAL_BAUD_4800 | SERIAL_BAUD_7200 | SERIAL_BAUD_9600 | SERIAL_BAUD_14400 |
++                      SERIAL_BAUD_19200 | SERIAL_BAUD_38400 | SERIAL_BAUD_56K | SERIAL_BAUD_57600 |
++                      SERIAL_BAUD_115200 | SERIAL_BAUD_128K | SERIAL_BAUD_USER;
++    p->SettableData = SERIAL_DATABITS_5 | SERIAL_DATABITS_6 | SERIAL_DATABITS_7 | SERIAL_DATABITS_8;
++    p->SettableStopParity = SERIAL_STOPBITS_10 | SERIAL_STOPBITS_15 | SERIAL_STOPBITS_20 |
++                            SERIAL_PARITY_NONE | SERIAL_PARITY_ODD | SERIAL_PARITY_EVEN |
++                            SERIAL_PARITY_MARK | SERIAL_PARITY_SPACE;
++    p->CurrentTxQueue = 0;
++    p->CurrentRxQueue = PORT_RX_SIZE;
++}
++
++VOID
++EvtIoDeviceControl(
++    _In_  WDFQUEUE          Queue,
++    _In_  WDFREQUEST        Request,
++    _In_  size_t            OutputBufferLength,
++    _In_  size_t            InputBufferLength,
++    _In_  ULONG             IoControlCode
++    )
++{
++    PQUEUE_CONTEXT      port = GetQueueContext(Queue);
++    PORT_COMPLETIONS    done;
++    NTSTATUS            status = STATUS_SUCCESS;
++    ULONG_PTR           info = 0;
++    BOOLEAN             kick = FALSE;
++
++    UNREFERENCED_PARAMETER(OutputBufferLength);
++    UNREFERENCED_PARAMETER(InputBufferLength);
++
++    done.Count = 0;
++
++    switch (IoControlCode) {
++
++    case IOCTL_SERIAL_SET_BAUD_RATE: {
++        SERIAL_BAUD_RATE *in;
++        if (INPUT(SERIAL_BAUD_RATE, in)) {
++            if (in->BaudRate == 0) { status = STATUS_INVALID_PARAMETER; break; }
++            PortLock(port);
++            port->BaudRate = in->BaudRate;
++            port->LineDirty = TRUE;
++            PortUnlock(port);
++            kick = TRUE;
++        }
++        break;
+     }
+-    else if ((lineControlSnapshot & SERIAL_PARITY_MASK) == SERIAL_ODD_PARITY)
+-    {
+-        lineControl.Parity = ODD_PARITY;
++    case IOCTL_SERIAL_GET_BAUD_RATE: {
++        SERIAL_BAUD_RATE *out;
++        if (OUTPUT(SERIAL_BAUD_RATE, out)) {
++            out->BaudRate = port->BaudRate;
++            info = sizeof(*out);
++        }
++        break;
+     }
+-    else if ((lineControlSnapshot & SERIAL_PARITY_MASK) == SERIAL_EVEN_PARITY)
+-    {
+-        lineControl.Parity = EVEN_PARITY;
++    case IOCTL_SERIAL_SET_LINE_CONTROL: {
++        SERIAL_LINE_CONTROL *in;
++        if (INPUT(SERIAL_LINE_CONTROL, in)) {
++            if ((in->WordLength < 5) || (in->WordLength > 8) || (in->Parity > SPACE_PARITY) ||
++                (in->StopBits > STOP_BITS_2) ||
++                ((in->StopBits == STOP_BITS_1_5) && (in->WordLength != 5)) ||
++                ((in->StopBits == STOP_BITS_2) && (in->WordLength == 5))) {
++                status = STATUS_INVALID_PARAMETER;
++                break;
++            }
++            PortLock(port);
++            port->Line = *in;
++            port->LineDirty = TRUE;
++            PortUnlock(port);
++            kick = TRUE;
++        }
++        break;
++    }
++    case IOCTL_SERIAL_GET_LINE_CONTROL: {
++        SERIAL_LINE_CONTROL *out;
++        if (OUTPUT(SERIAL_LINE_CONTROL, out)) {
++            *out = port->Line;
++            info = sizeof(*out);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_SET_TIMEOUTS: {
++        SERIAL_TIMEOUTS *in;
++        if (INPUT(SERIAL_TIMEOUTS, in)) {
++            if ((in->ReadIntervalTimeout == MAXULONG) && (in->ReadTotalTimeoutMultiplier == MAXULONG) &&
++                (in->ReadTotalTimeoutConstant == MAXULONG)) {
++                status = STATUS_INVALID_PARAMETER;
++                break;
++            }
++            PortLock(port);
++            port->Timeouts = *in;
++            PortUnlock(port);
++        }
++        break;
+     }
+-    else if ((lineControlSnapshot & SERIAL_PARITY_MASK) == SERIAL_MARK_PARITY)
+-    {
+-        lineControl.Parity = MARK_PARITY;
++    case IOCTL_SERIAL_GET_TIMEOUTS: {
++        SERIAL_TIMEOUTS *out;
++        if (OUTPUT(SERIAL_TIMEOUTS, out)) {
++            *out = port->Timeouts;
++            info = sizeof(*out);
++        }
++        break;
+     }
+-    else if ((lineControlSnapshot & SERIAL_PARITY_MASK) == SERIAL_SPACE_PARITY)
+-    {
+-        lineControl.Parity = SPACE_PARITY;
++    case IOCTL_SERIAL_SET_HANDFLOW: {
++        SERIAL_HANDFLOW *in;
++        if (INPUT(SERIAL_HANDFLOW, in)) {
++            PortLock(port);
++            status = PortSetHandflowLocked(port, in);
++            PortServiceLocked(port, &done);
++            PortUnlock(port);
++            kick = TRUE;
++        }
++        break;
+     }
+-
+-    //
+-    // Decode the length of the stop bit
+-    //
+-    if (lineControlSnapshot & SERIAL_2_STOP)
+-    {
+-        if (lineControl.WordLength == 5)
+-        {
+-            lineControl.StopBits = STOP_BITS_1_5;
++    case IOCTL_SERIAL_GET_HANDFLOW: {
++        SERIAL_HANDFLOW *out;
++        if (OUTPUT(SERIAL_HANDFLOW, out)) {
++            *out = port->Handflow;
++            info = sizeof(*out);
+         }
+-        else
+-        {
+-            lineControl.StopBits = STOP_BITS_2;
++        break;
++    }
++    case IOCTL_SERIAL_SET_CHARS: {
++        SERIAL_CHARS *in;
++        if (INPUT(SERIAL_CHARS, in)) {
++            if ((port->Handflow.FlowReplace & (SERIAL_AUTO_TRANSMIT | SERIAL_AUTO_RECEIVE)) &&
++                (in->XonChar == in->XoffChar)) {
++                status = STATUS_INVALID_PARAMETER;
++                break;
++            }
++            PortLock(port);
++            port->Chars = *in;
++            PortUnlock(port);
+         }
++        break;
+     }
+-    else
+-    {
+-        lineControl.StopBits = STOP_BIT_1;
++    case IOCTL_SERIAL_GET_CHARS: {
++        SERIAL_CHARS *out;
++        if (OUTPUT(SERIAL_CHARS, out)) {
++            *out = port->Chars;
++            info = sizeof(*out);
++        }
++        break;
+     }
+ 
+-    //
+-    // Copy the information that was decoded to the caller's buffer
+-    //
+-    status = RequestCopyFromBuffer(Request,
+-                        (void*) &lineControl,
+-                        sizeof(lineControl));
+-    return status;
+-}
+-
+-
+-NTSTATUS
+-QueueProcessSetLineControl(
+-    _In_  PQUEUE_CONTEXT    QueueContext,
+-    _In_  WDFREQUEST        Request
+-    )
+-{
+-    NTSTATUS                status;
+-    PDEVICE_CONTEXT         deviceContext;
+-    SERIAL_LINE_CONTROL     lineControl = {0};
+-    ULONG                   *lineControlRegister;
+-    UCHAR                   lineControlData = 0;
+-    UCHAR                   lineControlStop = 0;
+-    UCHAR                   lineControlParity = 0;
+-    ULONG                   lineControlSnapshot;
+-    ULONG                   lineControlNew;
+-    ULONG                   lineControlPrevious;
+-    ULONG                   i;
+-
+-    deviceContext = QueueContext->DeviceContext;
+-    lineControlRegister = GetLineControlRegisterPtr(deviceContext);
+-
+-    ASSERT(lineControlRegister);
+-
+-    //
+-    // This is a driver for a virtual serial port. Since there is no
+-    // actual hardware, we just store the line control register
+-    // configuration and don't do anything with it.
+-    //
+-    status = RequestCopyToBuffer(Request,
+-                        (void*) &lineControl,
+-                        sizeof(lineControl));
+-
+-    //
+-    // Bits 0 and 1 of the line control register
+-    //
+-    if( NT_SUCCESS(status) )
+-    {
+-        switch (lineControl.WordLength)
+-        {
+-        case 5:
+-            lineControlData = SERIAL_5_DATA;
+-            SetValidDataMask(deviceContext, 0x1f);
+-            break;
+-
+-        case 6:
+-            lineControlData = SERIAL_6_DATA;
+-            SetValidDataMask(deviceContext, 0x3f);
+-            break;
+-
+-        case 7:
+-            lineControlData = SERIAL_7_DATA;
+-            SetValidDataMask(deviceContext, 0x7f);
+-            break;
+-
+-        case 8:
+-            lineControlData = SERIAL_8_DATA;
+-            SetValidDataMask(deviceContext, 0xff);
++    case IOCTL_SERIAL_SET_DTR:
++    case IOCTL_SERIAL_CLR_DTR:
++        if ((port->Handflow.ControlHandShake & SERIAL_DTR_MASK) == SERIAL_DTR_HANDSHAKE) {
++            status = STATUS_INVALID_PARAMETER;      // the driver owns DTR in handshake mode
+             break;
++        }
++        PortLock(port);
++        port->DtrSet = (IoControlCode == IOCTL_SERIAL_SET_DTR);
++        PortOutputsLocked(port);
++        PortUnlock(port);
++        kick = TRUE;
++        break;
+ 
+-        default:
++    case IOCTL_SERIAL_SET_RTS:
++    case IOCTL_SERIAL_CLR_RTS: {
++        ULONG mode = port->Handflow.FlowReplace & SERIAL_RTS_MASK;
++        if ((mode == SERIAL_RTS_HANDSHAKE) || (mode == SERIAL_TRANSMIT_TOGGLE)) {
+             status = STATUS_INVALID_PARAMETER;
+             break;
+         }
++        PortLock(port);
++        port->RtsSet = (IoControlCode == IOCTL_SERIAL_SET_RTS);
++        PortOutputsLocked(port);
++        PortUnlock(port);
++        kick = TRUE;
++        break;
++    }
++    case IOCTL_SERIAL_GET_DTRRTS: {
++        ULONG *out;
++        if (OUTPUT(ULONG, out)) {
++            *out = (port->DtrOut ? SERIAL_DTR_STATE : 0) | (port->RtsOut ? SERIAL_RTS_STATE : 0);
++            info = sizeof(*out);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_SET_MODEM_CONTROL: {
++        ULONG *in;
++        if (INPUT(ULONG, in)) {
++            PortLock(port);
++            if ((port->Handflow.ControlHandShake & SERIAL_DTR_MASK) != SERIAL_DTR_HANDSHAKE) {
++                port->DtrSet = (*in & SERIAL_IOC_MCR_DTR) != 0;
++            }
++            if ((port->Handflow.FlowReplace & SERIAL_RTS_MASK) == SERIAL_RTS_CONTROL ||
++                (port->Handflow.FlowReplace & SERIAL_RTS_MASK) == 0) {
++                port->RtsSet = (*in & SERIAL_IOC_MCR_RTS) != 0;
++            }
++            PortOutputsLocked(port);
++            PortUnlock(port);
++            kick = TRUE;
++        }
++        break;
++    }
++    case IOCTL_SERIAL_GET_MODEM_CONTROL: {
++        ULONG *out;
++        if (OUTPUT(ULONG, out)) {
++            *out = (port->DtrOut ? SERIAL_IOC_MCR_DTR : 0) | (port->RtsOut ? SERIAL_IOC_MCR_RTS : 0);
++            info = sizeof(*out);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_GET_MODEMSTATUS: {
++        ULONG *out;
++        if (OUTPUT(ULONG, out)) {
++            *out = port->ModemStatus;           // what El-Modem drives; all low with no modem
++            info = sizeof(*out);
++        }
++        break;
+     }
+ 
+-    //
+-    // Bit 2 of the line control register
+-    //
+-    if( NT_SUCCESS(status) )
+-    {
+-        switch (lineControl.StopBits)
+-        {
+-        case STOP_BIT_1:
+-            lineControlStop = SERIAL_1_STOP;
+-            break;
++    case IOCTL_SERIAL_SET_BREAK_ON:
++    case IOCTL_SERIAL_SET_BREAK_OFF:
++        PortLock(port);
++        port->BreakOn = (IoControlCode == IOCTL_SERIAL_SET_BREAK_ON);
++        port->BreakDirty = TRUE;
++        PortServiceLocked(port, &done);
++        PortUnlock(port);
++        kick = TRUE;
++        break;
+ 
+-        case STOP_BITS_1_5:
+-            if (lineControlData != SERIAL_5_DATA)
+-            {
++    case IOCTL_SERIAL_SET_XOFF:
++        PortLock(port);
++        port->TxXoff = TRUE;                    // as if XOFF had been received
++        PortUnlock(port);
++        break;
++    case IOCTL_SERIAL_SET_XON:
++        PortLock(port);
++        port->TxXoff = FALSE;
++        PortServiceLocked(port, &done);
++        PortUnlock(port);
++        kick = TRUE;
++        break;
++    case IOCTL_SERIAL_IMMEDIATE_CHAR: {
++        UCHAR *in;
++        if (INPUT(UCHAR, in)) {
++            PortLock(port);
++            if (port->XcharPending) {
+                 status = STATUS_INVALID_PARAMETER;
+-                break;
++            } else {
++                port->Xchar = *in;
++                port->XcharPending = TRUE;
+             }
+-            lineControlStop = SERIAL_1_5_STOP;
+-            break;
++            PortUnlock(port);
++            kick = TRUE;
++        }
++        break;
++    }
+ 
+-        case STOP_BITS_2:
+-            if (lineControlData == SERIAL_5_DATA)
+-            {
++    case IOCTL_SERIAL_SET_WAIT_MASK: {
++        ULONG *in;
++        if (INPUT(ULONG, in)) {
++            if (*in & ~(SERIAL_EV_RXCHAR | SERIAL_EV_RXFLAG | SERIAL_EV_TXEMPTY | SERIAL_EV_CTS |
++                        SERIAL_EV_DSR | SERIAL_EV_RLSD | SERIAL_EV_BREAK | SERIAL_EV_ERR |
++                        SERIAL_EV_RING | SERIAL_EV_PERR | SERIAL_EV_RX80FULL |
++                        SERIAL_EV_EVENT1 | SERIAL_EV_EVENT2)) {
+                 status = STATUS_INVALID_PARAMETER;
+                 break;
+             }
+-            lineControlStop = SERIAL_2_STOP;
++            PortLock(port);
++            if ((port->CurrentWait != NULL) && PortRelease(port->CurrentWait)) {
++                CompletionsAdd(&done, port->CurrentWait, STATUS_SUCCESS, sizeof(ULONG));
++                done.Items[done.Count - 1].IsWait = TRUE;
++                done.Items[done.Count - 1].WaitEvents = 0;
++                port->CurrentWait = NULL;
++            }
++            port->WaitMask = *in;
++            port->History = 0;
++            PortUnlock(port);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_GET_WAIT_MASK: {
++        ULONG *out;
++        if (OUTPUT(ULONG, out)) {
++            *out = port->WaitMask;
++            info = sizeof(*out);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_WAIT_ON_MASK: {
++        ULONG *out;
++        if (!OUTPUT(ULONG, out)) {
+             break;
+-
+-        default:
++        }
++        PortLock(port);
++        if ((port->WaitMask == 0) || (port->CurrentWait != NULL)) {
++            PortUnlock(port);
+             status = STATUS_INVALID_PARAMETER;
+             break;
+         }
+-    }
+-
+-    //
+-    // Bits 3, 4 and 5 of the line control register
+-    //
+-    if( NT_SUCCESS(status) )
+-    {
+-        switch (lineControl.Parity)
+-        {
+-        case NO_PARITY:
+-            lineControlParity = SERIAL_NONE_PARITY;
++        if (port->History != 0) {
++            *out = port->History;
++            port->History = 0;
++            PortUnlock(port);
++            info = sizeof(ULONG);
+             break;
++        }
++        status = WdfRequestMarkCancelableEx(Request, EvtRequestCancel);
++        if (NT_SUCCESS(status)) {
++            port->CurrentWait = Request;
++        }
++        PortUnlock(port);
++        if (NT_SUCCESS(status)) {
++            return;                             // completes on an event, SET_WAIT_MASK or cancel
++        }
++        break;
++    }
+ 
+-        case EVEN_PARITY:
+-            lineControlParity = SERIAL_EVEN_PARITY;
++    case IOCTL_SERIAL_PURGE: {
++        ULONG *in;
++        WDFREQUEST request;
++        if (!INPUT(ULONG, in)) {
+             break;
+-
+-        case ODD_PARITY:
+-            lineControlParity = SERIAL_ODD_PARITY;
++        }
++        if (*in & ~(PURGE_TXABORT | PURGE_RXABORT | PURGE_TXCLEAR | PURGE_RXCLEAR)) {
++            status = STATUS_INVALID_PARAMETER;
+             break;
++        }
++        PortLock(port);
++        if (*in & PURGE_TXABORT) {
++            if (port->CurrentWrite != NULL) {
++                PortFinishWriteLocked(port, STATUS_CANCELLED, &done);
++            }
++            // queued writes are drained in batches after the lock is released
++        }
++        if (*in & PURGE_RXABORT) {
++            if ((port->CurrentRead != NULL) && PortRelease(port->CurrentRead)) {
++                CompletionsAdd(&done, port->CurrentRead, STATUS_CANCELLED,
++                               GetRequestContext(port->CurrentRead)->Done);
++                port->CurrentRead = NULL;
++            }
++            // queued reads are drained in batches after the lock is released
++        }
++        if (*in & PURGE_RXCLEAR) {
++            port->RxHead = 0;
++            port->RxCount = 0;
++            PortRxFlowLocked(port);
++        }
++        PortOutputsLocked(port);
++        PortUnlock(port);
++        for (;;) {
++            CompletionsRun(&done);
++            PortLock(port);
++            while ((*in & PURGE_TXABORT) && (done.Count < PORT_MAX_COMPLETIONS) &&
++                   NT_SUCCESS(WdfIoQueueRetrieveNextRequest(port->WriteQueue, &request))) {
++                PortTxDebitLocked(port, GetRequestContext(request)->Length);
++                CompletionsAdd(&done, request, STATUS_CANCELLED, 0);
++            }
++            while ((*in & PURGE_RXABORT) && (done.Count < PORT_MAX_COMPLETIONS) &&
++                   NT_SUCCESS(WdfIoQueueRetrieveNextRequest(port->ReadQueue, &request))) {
++                CompletionsAdd(&done, request, STATUS_CANCELLED, 0);
++            }
++            PortOutputsLocked(port);
++            PortUnlock(port);
++            if (done.Count == 0) {
++                break;
++            }
++        }
++        kick = TRUE;
++        break;
++    }
+ 
+-        case SPACE_PARITY:
+-            lineControlParity = SERIAL_SPACE_PARITY;
+-            break;
++    case IOCTL_SERIAL_GET_COMMSTATUS: {
++        SERIAL_STATUS *out;
++        if (OUTPUT(SERIAL_STATUS, out)) {
++            ULONG holds = 0;
++            PortLock(port);
++            PortTxHeldLocked(port, &holds);
++            RtlZeroMemory(out, sizeof(*out));
++            out->Errors = port->Errors;
++            out->HoldReasons = holds;
++            out->AmountInInQueue = port->RxCount;
++            out->AmountInOutQueue = port->TxQueuedBytes;
++            out->WaitForImmediate = port->XcharPending;
++            port->Errors = 0;                   // ClearCommError clears them
++            PortUnlock(port);
++            info = sizeof(*out);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_GET_PROPERTIES: {
++        SERIAL_COMMPROP *out;
++        if (OUTPUT(SERIAL_COMMPROP, out)) {
++            PortFillProperties(out);
++            info = sizeof(*out);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_GET_STATS: {
++        SERIALPERF_STATS *out;
++        if (OUTPUT(SERIALPERF_STATS, out)) {
++            *out = port->Stats;
++            info = sizeof(*out);
++        }
++        break;
++    }
++    case IOCTL_SERIAL_CLR_STATS:
++        PortLock(port);
++        RtlZeroMemory(&port->Stats, sizeof(port->Stats));
++        PortUnlock(port);
++        break;
++    case IOCTL_SERIAL_CONFIG_SIZE: {
++        ULONG *out;
++        if (OUTPUT(ULONG, out)) {
++            *out = 0;                           // no provider-specific configuration
++            info = sizeof(*out);
++        }
++        break;
++    }
+ 
+-        case MARK_PARITY:
+-            lineControlParity = SERIAL_MARK_PARITY;
+-            break;
++    case IOCTL_SERIAL_SET_QUEUE_SIZE:           // the receive buffer is fixed; any request fits
++    case IOCTL_SERIAL_SET_FIFO_CONTROL:         // no FIFO to configure on a virtual UART
++    case IOCTL_SERIAL_RESET_DEVICE:
++        break;
+ 
+-        default:
+-            status = STATUS_INVALID_PARAMETER;
+-            break;
++    case IOCTL_SERIAL_LSRMST_INSERT: {
++        UCHAR *in;
++        if (INPUT(UCHAR, in) && (*in != 0)) {
++            status = STATUS_NOT_SUPPORTED;      // in-band line status escapes are not produced
+         }
++        break;
+     }
+ 
+-    //
+-    // Update our line control register variable atomically
+-    //
+-    i=0;
+-    do {
+-        i++;
+-        if ((i & 0xf) == 0) {
+-            //
+-            // We've been spinning in a loop for a while trying to
+-            // update the line control register variable atomically.
+-            // Yield the CPU for other threads for a while.
+-            //
+-#ifdef _KERNEL_MODE
+-            LARGE_INTEGER   interval;
+-            interval.QuadPart = 0;
+-            KeDelayExecutionThread(UserMode, FALSE, &interval);
+-#else
+-            SwitchToThread();
+-#endif
+-        }
+-
+-        lineControlSnapshot = ReadNoFence((LONG *)lineControlRegister);
+-
+-        lineControlNew = (lineControlSnapshot & SERIAL_LCR_BREAK) |
+-                        (lineControlData | lineControlParity | lineControlStop);
+-
+-        lineControlPrevious = InterlockedCompareExchange(
+-                      (LONG *) lineControlRegister,
+-                       lineControlNew,
+-                       lineControlSnapshot);
+-
+-    } while (lineControlPrevious != lineControlSnapshot);
+-
+-    return status;
++    case IOCTL_SERIAL_APPLY_DEFAULT_CONFIGURATION:
++        PortLock(port);
++        port->BaudRate = 115200;
++        port->Line.WordLength = 8;
++        port->Line.Parity = NO_PARITY;
++        port->Line.StopBits = STOP_BIT_1;
++        port->LineDirty = TRUE;
++        PortUnlock(port);
++        kick = TRUE;
++        break;
++
++    default:
++        // Name the code: a terminal program that gives up on the port after an IOCTL this
++        // driver does not implement leaves no other trace.
++        BrokerLogA("unsupported serial IOCTL", IoControlCode);
++        status = STATUS_INVALID_PARAMETER;
++        break;
++    }
++
++    CompletionsRun(&done);
++    WdfRequestCompleteWithInformation(Request, status, info);
++    if (kick) {
++        PortKick(port);
++    }
+ }
+diff --git a/queue.h b/queue.h
+index 909d699..c93fda8 100644
 --- a/queue.h
 +++ b/queue.h
-@@ -62,6 +62,17 @@
+@@ -1,6 +1,7 @@
+ /*++
  
-     WDFQUEUE        WaitMaskQueue;      // Manual queue for pending ioctl wait-on-mask
+-Copyright (c) Microsoft Corporation, All Rights Reserved
++Copyright (C) Microsoft Corporation, All Rights Reserved
++Copyright (c) El-Modem Project
  
-+    //
-+    // Arms deferred reads so they complete when their timeout expires.
-+    //
-+    WDFTIMER        ReadTimer;
+ Module Name:
+ 
+@@ -8,11 +9,18 @@ Module Name:
+ 
+ Abstract:
+ 
+-    This file defines the queue callback interface.
++    The serial port engine: one per port, no shared state between ports.
++
++    It behaves like a UART driver with an external modem on its cable. The
++    application's lines (DTR, RTS, BREAK, line settings) go to El-Modem and
++    El-Modem's lines (DCD, DSR, CTS, RI) come back over the pipe (broker.c,
++    PROTOCOL.md). Reads honour SERIAL_TIMEOUTS exactly, writes are held by the
++    output flow control the application asked for, and WAIT_ON_MASK completes
++    on real line and data events. Nothing is reported that did not happen.
+ 
+ Environment:
+ 
+-    Windows Driver Framework
++    Windows Driver Framework (UMDF 2)
+ 
+ --*/
+ 
+@@ -20,50 +28,139 @@ Environment:
+ 
+ #include "internal.h"
+ 
+-// Set ring buffer size
+-#define DATA_BUFFER_SIZE 1024
+-
+ //
+-// Device states
++// Receive buffer: bytes from El-Modem waiting for the application. The pipe is
++// only read while at least one maximum-size message fits, so it never
++// overflows; El-Modem's writes stall instead (PROTOCOL.md, flow control).
+ //
+-#define COMMAND_MATCH_STATE_IDLE   0
+-#define COMMAND_MATCH_STATE_GOT_A  1
+-#define COMMAND_MATCH_STATE_GOT_T  2
++#define PORT_RX_SIZE            16384
+ 
+ //
+-// Define useful macros
++// Largest DATA payload in one protocol message.
+ //
++#define PORT_MAX_DATA           4096
+ 
+-#ifndef ARRAY_SIZE
+-#define ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
+-#endif
++//
++// Timer resolution for read/write timeouts.
++//
++#define PORT_TICK_MS            10
+ 
++#ifndef MAXULONG
+ #define MAXULONG    0xffffffff
++#endif
+ 
+-typedef struct _QUEUE_CONTEXT
++//
++// Per-request bookkeeping for reads and writes in progress.
++//
++typedef struct _REQUEST_CONTEXT
+ {
+-    UCHAR           CommandMatchState;
+-
+-    BOOLEAN         ConnectCommand;
++    size_t      Length;             // bytes the caller asked for
++    size_t      Done;               // bytes moved so far
++    ULONGLONG   TotalDeadline;      // GetTickCount64() value, 0 = no total timeout
++    ULONG       IntervalMs;         // read interval timeout, 0 = none
++    ULONGLONG   LastByte;           // when the last byte arrived (reads)
++    UCHAR       Mode;               // READ_MODE_*
++    ULONG       Seq;                // writes: identifies this write to the pipe thread
++} REQUEST_CONTEXT, *PREQUEST_CONTEXT;
+ 
+-    BOOLEAN         IgnoreNextChar;
++WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(REQUEST_CONTEXT, GetRequestContext);
+ 
+-    BOOLEAN         ConnectionStateChanged;
++#define READ_MODE_STANDARD      0   // until Length, total timeout or interval timeout
++#define READ_MODE_IMMEDIATE     1   // MAXULONG/0/0: return what is there now
++#define READ_MODE_ANY           2   // MAXULONG/MAXULONG/C: first byte(s), or C ms
+ 
+-    BOOLEAN         CurrentlyConnected;
+-
+-    RING_BUFFER     RingBuffer;         // Ring buffer for pending data
+-
+-    BYTE            Buffer[DATA_BUFFER_SIZE];
+-
+-    WDFQUEUE        Queue;              // Default parallel queue
+-
+-    WDFQUEUE        ReadQueue;          // Manual queue for pending reads
+-
+-    WDFQUEUE        WaitMaskQueue;      // Manual queue for pending ioctl wait-on-mask
++//
++// Requests to complete once the port lock is released.
++//
++#define PORT_MAX_COMPLETIONS    32
+ 
+-    PDEVICE_CONTEXT DeviceContext;
++typedef struct _PORT_COMPLETION
++{
++    WDFREQUEST  Request;
++    NTSTATUS    Status;
++    ULONG_PTR   Information;
++    BOOLEAN     IsWait;
++    ULONG       WaitEvents;
++} PORT_COMPLETION;
++
++typedef struct _PORT_COMPLETIONS
++{
++    PORT_COMPLETION Items[PORT_MAX_COMPLETIONS];
++    ULONG           Count;
++} PORT_COMPLETIONS, *PPORT_COMPLETIONS;
+ 
++typedef struct _QUEUE_CONTEXT
++{
++    PDEVICE_CONTEXT     DeviceContext;
++    WDFQUEUE            Queue;              // default queue (parallel; device-synchronized)
++    WDFQUEUE            ReadQueue;          // reads waiting behind CurrentRead
++    WDFQUEUE            WriteQueue;         // writes waiting behind CurrentWrite
++    WDFTIMER            Timer;              // read/write timeouts while the port is open
 +
 +    //
-+    // Named-pipe transport to El-Modem (see broker.h). Typed as PVOID to avoid
-+    // a circular include between this header and broker.h; callers cast.
++    // Guards everything below. The framework serializes its own callbacks for
++    // this device; the lock is for the pipe thread.
 +    //
-+    PVOID           Broker;
++    CRITICAL_SECTION    Lock;
++    BOOLEAN             LockReady;
 +
-     PDEVICE_CONTEXT DeviceContext;
- 
++    BYTE                Rx[PORT_RX_SIZE];
++    ULONG               RxHead;
++    ULONG               RxCount;
++
++    WDFREQUEST          CurrentRead;
++    WDFREQUEST          CurrentWrite;
++    WDFREQUEST          CurrentWait;
++    ULONG               TxQueuedBytes;      // bytes in CurrentWrite + WriteQueue not yet sent
++    ULONG               WriteSeq;           // last write sequence number handed out
++
++    //
++    // What the application configured.
++    //
++    ULONG               BaudRate;
++    SERIAL_LINE_CONTROL Line;
++    SERIAL_HANDFLOW     Handflow;
++    SERIAL_CHARS        Chars;
++    SERIAL_TIMEOUTS     Timeouts;
++    ULONG               WaitMask;
++    ULONG               History;            // events seen since the last WAIT_ON_MASK
++    ULONG               Errors;             // SERIAL_ERROR_*, cleared by GET_COMMSTATUS
++
++    //
++    // The application's lines (DTE -> modem).
++    //
++    BOOLEAN             Open;
++    BOOLEAN             DtrSet;             // DTR as SET_DTR/CLR_DTR/handflow left it
++    BOOLEAN             RtsSet;             // RTS likewise
++    BOOLEAN             DtrOut;             // what is actually on the line
++    BOOLEAN             RtsOut;
++    BOOLEAN             BreakOn;
++
++    //
++    // Flow control state.
++    //
++    BOOLEAN             RxHeld;             // receive buffer over XoffLimit: handshake line dropped
++    BOOLEAN             TxXoff;             // XOFF received (AUTO_TRANSMIT) or SET_XOFF
++    BOOLEAN             RxXoffSent;         // we sent XOFF to the modem (AUTO_RECEIVE)
++    BOOLEAN             XcharPending;       // XON/XOFF/IMMEDIATE_CHAR to send ahead of data
++    UCHAR               Xchar;
++
++    //
++    // El-Modem's lines (modem -> DTE).
++    //
++    BOOLEAN             Connected;          // protocol HELLO completed
++    ULONG               ModemStatus;        // MS_CTS_ON | MS_DSR_ON | MS_RING_ON | MS_RLSD_ON
++
++    //
++    // What the pipe thread still has to tell El-Modem.
++    //
++    BOOLEAN             ControlDirty;
++    BOOLEAN             LineDirty;
++    BOOLEAN             BreakDirty;
++
++    SERIALPERF_STATS    Stats;
++
++    PVOID               Broker;             // PBROKER_CONTEXT (broker.h)
  } QUEUE_CONTEXT, *PQUEUE_CONTEXT;
-@@ -111,3 +122,32 @@
-     _In_  size_t            NumBytesToCopyTo
+ 
+ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(QUEUE_CONTEXT, GetQueueContext);
+@@ -71,43 +168,84 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(QUEUE_CONTEXT, GetQueueContext);
+ EVT_WDF_IO_QUEUE_IO_READ            EvtIoRead;
+ EVT_WDF_IO_QUEUE_IO_WRITE           EvtIoWrite;
+ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL  EvtIoDeviceControl;
++EVT_WDF_OBJECT_CONTEXT_CLEANUP      EvtQueueCleanup;
++EVT_WDF_TIMER                       EvtPortTimer;
++EVT_WDF_REQUEST_CANCEL              EvtRequestCancel;
++EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE EvtWriteCanceledOnQueue;
++EVT_WDF_DEVICE_FILE_CREATE          EvtDeviceFileCreate;
++EVT_WDF_FILE_CLEANUP                EvtFileCleanup;
++EVT_WDF_FILE_CLOSE                  EvtFileClose;
+ 
+ NTSTATUS
+ QueueCreate(
+     _In_  PDEVICE_CONTEXT   DeviceContext
      );
  
+-NTSTATUS
+-QueueProcessWriteBytes(
+-    _In_  PQUEUE_CONTEXT    QueueContext,
+-    _In_reads_bytes_(Length)
+-          PUCHAR            Characters,
+-    _In_  size_t            Length
 +//
-+// Completes every request currently parked on the manual ReadQueue, handing
-+// each one whatever is available in the ring buffer (possibly nothing).
++// Called by the pipe thread (broker.c). Each takes the port lock itself and
++// completes whatever became complete after releasing it.
 +//
-+// The stock sample only ever drained this queue from EvtIoWrite, so a terminal
-+// that read without writing first waited forever. The broker pump also needs
-+// this: it fills the ring from an arbitrary thread, and forwarding requests
-+// from there does not reliably service them.
-+//
-+VOID
-+QueueServicePendingReads(
-+    _In_ PQUEUE_CONTEXT QueueContext
-+    );
 +
++VOID
++PortLinkUp(
++    _In_ PQUEUE_CONTEXT Port
+     );
+ 
+-NTSTATUS
+-QueueProcessGetLineControl(
+-    _In_  PQUEUE_CONTEXT    QueueContext,
+-    _In_  WDFREQUEST        Request
++VOID
++PortLinkDown(
++    _In_ PQUEUE_CONTEXT Port
+     );
+ 
+-NTSTATUS
+-QueueProcessSetLineControl(
+-    _In_  PQUEUE_CONTEXT    QueueContext,
+-    _In_  WDFREQUEST        Request
 +//
-+// Computes how long a deferred read may wait, in milliseconds, from the
-+// current SERIAL_TIMEOUTS. Returns 0 for "no wait" and INFINITE-ish for a
-+// read that should never time out.
++// Free receive space, in bytes. The pipe thread reads only when a whole
++// maximum-size message fits.
 +//
 +ULONG
-+QueueGetReadTimeoutMs(
-+    _In_ PQUEUE_CONTEXT QueueContext
++PortRxSpace(
++    _In_ PQUEUE_CONTEXT Port
+     );
+ 
+-NTSTATUS
+-RequestCopyFromBuffer(
+-    _In_  WDFREQUEST        Request,
+-    _In_  PVOID             SourceBuffer,
+-    _In_  size_t            NumBytesToCopyFrom
++VOID
++PortOnModemData(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_reads_bytes_(Length) const BYTE *Data,
++    _In_ ULONG Length
+     );
+ 
+-NTSTATUS
+-RequestCopyToBuffer(
+-    _In_  WDFREQUEST        Request,
+-    _In_  PVOID             DestinationBuffer,
+-    _In_  size_t            NumBytesToCopyTo
++VOID
++PortOnModemStatus(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ ULONG Status
+     );
+ 
++VOID
++PortOnModemBreak(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ ULONG DurationMs
++    );
++
++//
++// The next message the pipe thread should send, if any. Control messages come
++// first, then a pending XON/XOFF/immediate character, then application data
++// (only while output flow control allows it). Returns the message length, 0
++// for nothing to send. *DataSeq/*DataBytes identify a DATA chunk taken from
++// CurrentWrite, to be confirmed with PortDataSent once written. A sequence
++// number, not the request handle: the write can be cancelled while the chunk
++// is in flight, and the framework may hand the same handle value to the next
++// request.
++//
++ULONG
++PortTakeOutbound(
++    _In_ PQUEUE_CONTEXT Port,
++    _Out_writes_bytes_(Capacity) BYTE *Message,
++    _In_ ULONG Capacity,
++    _Out_ ULONG *DataSeq,
++    _Out_ ULONG *DataBytes
 +    );
 +
 +VOID
-+QueueEvtTimer(
-+    _In_ WDFTIMER            Timer
++PortDataSent(
++    _In_ PQUEUE_CONTEXT Port,
++    _In_ ULONG DataSeq,
++    _In_ ULONG DataBytes
 +    );
-+
+diff --git a/ringbuffer.h b/ringbuffer.h
+index 8c5e3e3..306c4aa 100644
 --- a/ringbuffer.h
 +++ b/ringbuffer.h
-@@ -115,3 +115,20 @@
+@@ -115,3 +115,20 @@ RingBufferGetAvailableData(
      _In_  PRING_BUFFER      Self,
      _Out_ size_t            *AvailableData
      );
@@ -1436,9 +3797,11 @@
 +    Self->Head = Self->Base;
 +    Self->Tail = Self->Base;
 +}
+diff --git a/serial.h b/serial.h
+index 223c1ce..a57e5cb 100644
 --- a/serial.h
 +++ b/serial.h
-@@ -120,6 +120,113 @@
+@@ -120,6 +120,243 @@ typedef struct _SERIAL_TIMEOUTS {
  #define MARK_PARITY      3
  #define SPACE_PARITY     4
  
@@ -1465,17 +3828,18 @@
 +#define IOCTL_SERIAL_APPLY_DEFAULT_CONFIGURATION CTL_CODE(FILE_DEVICE_SERIAL_PORT, 40,METHOD_BUFFERED,FILE_ANY_ACCESS)
 +
 +//
-+// Modem status bits, as reported through SERIAL_MSR_*.
++// 16550 modem status register bits (ntddser.h). The low nibble is the delta
++// bits; the high nibble is the same domain as MS_*_ON. An earlier revision
++// had invented values here (DCD=0x01, CTS=0x02, ...).
 +//
-+#define SERIAL_MSR_DCD         0x01
-+#define SERIAL_MSR_RLSD        0x01   /* alias for DCD; Windows uses RLSD in SERIAL_STATUS.Mask */
-+#define SERIAL_MSR_CTS         0x02
-+#define SERIAL_MSR_DSR         0x04
-+#define SERIAL_MSR_RI          0x08
-+#define SERIAL_MSR_DTR         0x10
-+#define SERIAL_MSR_RTS         0x20
-+#define SERIAL_MSR_LOOP        0x40
-+#define SERIAL_MSR_CALL        0x80
++#define SERIAL_MSR_DCTS        0x01
++#define SERIAL_MSR_DDSR        0x02
++#define SERIAL_MSR_TERI        0x04
++#define SERIAL_MSR_DDCD        0x08
++#define SERIAL_MSR_CTS         0x10
++#define SERIAL_MSR_DSR         0x20
++#define SERIAL_MSR_RI          0x40
++#define SERIAL_MSR_DCD         0x80
 +
 +//
 +// Layout copied verbatim from the WDK's ntddser.h. Getting this wrong is not
@@ -1492,12 +3856,18 @@
 +    BOOLEAN WaitForImmediate;
 +    } SERIAL_STATUS,*PSERIAL_STATUS;
 +
-+typedef struct _SERIAL_STATS {
-+    ULONG Errors[4];
-+    ULONG BytesInTransmitBuffer;
-+    ULONG BytesInReceiveBuffer;
-+    ULONG ModemStatus;
-+    } SERIAL_STATS,*PSERIAL_STATS;
++//
++// IOCTL_SERIAL_GET_STATS returns SERIALPERF_STATS (ntddser.h). An earlier
++// revision returned an invented 28-byte SERIAL_STATS.
++//
++typedef struct _SERIALPERF_STATS {
++    ULONG ReceivedCount;
++    ULONG TransmittedCount;
++    ULONG FrameErrorCount;
++    ULONG SerialOverrunErrorCount;
++    ULONG BufferOverrunErrorCount;
++    ULONG ParityErrorCount;
++    } SERIALPERF_STATS,*PSERIALPERF_STATS;
 +
 +//
 +// Modem status values as GetCommModemStatus() reports them.
@@ -1548,6 +3918,129 @@
 +    ULONG ProvSpec2;
 +    WCHAR ProvChar[1];
 +    } SERIAL_COMMPROP,*PSERIAL_COMMPROP;
++
++
++//
++// The rest of what a UART driver needs from ntddser.h, values verbatim.
++//
++typedef struct _SERIAL_HANDFLOW {
++    ULONG ControlHandShake;
++    ULONG FlowReplace;
++    LONG XonLimit;
++    LONG XoffLimit;
++    } SERIAL_HANDFLOW,*PSERIAL_HANDFLOW;
++
++typedef struct _SERIAL_CHARS {
++    UCHAR EofChar;
++    UCHAR ErrorChar;
++    UCHAR BreakChar;
++    UCHAR EventChar;
++    UCHAR XonChar;
++    UCHAR XoffChar;
++    } SERIAL_CHARS,*PSERIAL_CHARS;
++
++#define SERIAL_DTR_MASK           ((ULONG)0x03)
++#define SERIAL_DTR_CONTROL        ((ULONG)0x01)
++#define SERIAL_DTR_HANDSHAKE      ((ULONG)0x02)
++#define SERIAL_CTS_HANDSHAKE      ((ULONG)0x08)
++#define SERIAL_DSR_HANDSHAKE      ((ULONG)0x10)
++#define SERIAL_DCD_HANDSHAKE      ((ULONG)0x20)
++#define SERIAL_OUT_HANDSHAKEMASK  ((ULONG)0x38)
++#define SERIAL_DSR_SENSITIVITY    ((ULONG)0x40)
++#define SERIAL_ERROR_ABORT        ((ULONG)0x80000000)
++#define SERIAL_CONTROL_INVALID    ((ULONG)0x7fffff84)
++#define SERIAL_AUTO_TRANSMIT      ((ULONG)0x01)
++#define SERIAL_AUTO_RECEIVE       ((ULONG)0x02)
++#define SERIAL_ERROR_CHAR         ((ULONG)0x04)
++#define SERIAL_NULL_STRIPPING     ((ULONG)0x08)
++#define SERIAL_BREAK_CHAR         ((ULONG)0x10)
++#define SERIAL_RTS_MASK           ((ULONG)0xc0)
++#define SERIAL_RTS_CONTROL        ((ULONG)0x40)
++#define SERIAL_RTS_HANDSHAKE      ((ULONG)0x80)
++#define SERIAL_TRANSMIT_TOGGLE    ((ULONG)0xc0)
++#define SERIAL_XOFF_CONTINUE      ((ULONG)0x80000000)
++#define SERIAL_FLOW_INVALID       ((ULONG)0x7fffff20)
++
++#define SERIAL_EV_RXCHAR           0x0001
++#define SERIAL_EV_RXFLAG           0x0002
++#define SERIAL_EV_TXEMPTY          0x0004
++#define SERIAL_EV_CTS              0x0008
++#define SERIAL_EV_DSR              0x0010
++#define SERIAL_EV_RLSD             0x0020
++#define SERIAL_EV_BREAK            0x0040
++#define SERIAL_EV_ERR              0x0080
++#define SERIAL_EV_RING             0x0100
++#define SERIAL_EV_PERR             0x0200
++#define SERIAL_EV_RX80FULL         0x0400
++#define SERIAL_EV_EVENT1           0x0800
++#define SERIAL_EV_EVENT2           0x1000
++
++#define SERIAL_TX_WAITING_FOR_CTS      ((ULONG)0x00000001)
++#define SERIAL_TX_WAITING_FOR_DSR      ((ULONG)0x00000002)
++#define SERIAL_TX_WAITING_FOR_DCD      ((ULONG)0x00000004)
++#define SERIAL_TX_WAITING_FOR_XON      ((ULONG)0x00000008)
++#define SERIAL_TX_WAITING_XOFF_SENT    ((ULONG)0x00000010)
++#define SERIAL_TX_WAITING_ON_BREAK     ((ULONG)0x00000020)
++#define SERIAL_RX_WAITING_FOR_DSR      ((ULONG)0x00000040)
++
++#define SERIAL_ERROR_BREAK             ((ULONG)0x00000001)
++#define SERIAL_ERROR_FRAMING           ((ULONG)0x00000002)
++#define SERIAL_ERROR_OVERRUN           ((ULONG)0x00000004)
++#define SERIAL_ERROR_QUEUEOVERRUN      ((ULONG)0x00000008)
++#define SERIAL_ERROR_PARITY            ((ULONG)0x00000010)
++
++#define SERIAL_DTR_STATE         ((ULONG)0x00000001)
++#define SERIAL_RTS_STATE         ((ULONG)0x00000002)
++
++#define SERIAL_SP_SERIALCOMM     ((ULONG)0x00000001)
++#define SERIAL_SP_RS232          ((ULONG)0x00000001)
++#define SERIAL_PCF_DTRDSR        ((ULONG)0x0001)
++#define SERIAL_PCF_RTSCTS        ((ULONG)0x0002)
++#define SERIAL_PCF_CD            ((ULONG)0x0004)
++#define SERIAL_PCF_PARITY_CHECK  ((ULONG)0x0008)
++#define SERIAL_PCF_XONXOFF       ((ULONG)0x0010)
++#define SERIAL_PCF_SETXCHAR      ((ULONG)0x0020)
++#define SERIAL_PCF_TOTALTIMEOUTS ((ULONG)0x0040)
++#define SERIAL_PCF_INTTIMEOUTS   ((ULONG)0x0080)
++#define SERIAL_SP_PARITY         ((ULONG)0x0001)
++#define SERIAL_SP_BAUD           ((ULONG)0x0002)
++#define SERIAL_SP_DATABITS       ((ULONG)0x0004)
++#define SERIAL_SP_STOPBITS       ((ULONG)0x0008)
++#define SERIAL_SP_HANDSHAKING    ((ULONG)0x0010)
++#define SERIAL_SP_PARITY_CHECK   ((ULONG)0x0020)
++#define SERIAL_SP_CARRIER_DETECT ((ULONG)0x0040)
++#define SERIAL_BAUD_075          ((ULONG)0x00000001)
++#define SERIAL_BAUD_110          ((ULONG)0x00000002)
++#define SERIAL_BAUD_134_5        ((ULONG)0x00000004)
++#define SERIAL_BAUD_150          ((ULONG)0x00000008)
++#define SERIAL_BAUD_300          ((ULONG)0x00000010)
++#define SERIAL_BAUD_600          ((ULONG)0x00000020)
++#define SERIAL_BAUD_1200         ((ULONG)0x00000040)
++#define SERIAL_BAUD_1800         ((ULONG)0x00000080)
++#define SERIAL_BAUD_2400         ((ULONG)0x00000100)
++#define SERIAL_BAUD_4800         ((ULONG)0x00000200)
++#define SERIAL_BAUD_7200         ((ULONG)0x00000400)
++#define SERIAL_BAUD_9600         ((ULONG)0x00000800)
++#define SERIAL_BAUD_14400        ((ULONG)0x00001000)
++#define SERIAL_BAUD_19200        ((ULONG)0x00002000)
++#define SERIAL_BAUD_38400        ((ULONG)0x00004000)
++#define SERIAL_BAUD_56K          ((ULONG)0x00008000)
++#define SERIAL_BAUD_128K         ((ULONG)0x00010000)
++#define SERIAL_BAUD_115200       ((ULONG)0x00020000)
++#define SERIAL_BAUD_57600        ((ULONG)0x00040000)
++#define SERIAL_BAUD_USER         ((ULONG)0x10000000)
++#define SERIAL_DATABITS_5        ((USHORT)0x0001)
++#define SERIAL_DATABITS_6        ((USHORT)0x0002)
++#define SERIAL_DATABITS_7        ((USHORT)0x0004)
++#define SERIAL_DATABITS_8        ((USHORT)0x0008)
++#define SERIAL_STOPBITS_10       ((USHORT)0x0001)
++#define SERIAL_STOPBITS_15       ((USHORT)0x0002)
++#define SERIAL_STOPBITS_20       ((USHORT)0x0004)
++#define SERIAL_PARITY_NONE       ((USHORT)0x0100)
++#define SERIAL_PARITY_ODD        ((USHORT)0x0200)
++#define SERIAL_PARITY_EVEN       ((USHORT)0x0400)
++#define SERIAL_PARITY_MARK       ((USHORT)0x0800)
++#define SERIAL_PARITY_SPACE      ((USHORT)0x1000)
 +
  #endif  // #ifdef _KERNEL_MODE, #include <ntddser.h>
  

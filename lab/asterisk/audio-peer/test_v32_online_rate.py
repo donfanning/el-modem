@@ -1,4 +1,5 @@
 """Real PCM/DTE online rate commands preserve pending LAPM application data."""
+import re
 import random
 import unittest
 from types import SimpleNamespace
@@ -52,7 +53,9 @@ class OnlineRateTests(unittest.TestCase):
                     self.assertEqual(result['exchange']['status'], 'complete')
                     self.assertNotIn('_transaction', result)
                     dce.finish_online_control(result['tx_rate'], '/LAPM')
-                    self.assertEqual(dce.take_notifications(), f'\r\nCONNECT {rate}/LAPM\r\n'.encode())
+                    # USR result codes (&A3): CONNECT 9600/ARQ/V32/LAPM.
+                    self.assertRegex(dce.take_notifications(),
+                                     rf'^\r\nCONNECT {rate}(?:/ARQ)?(?:/V\d+)?/LAPM\r\n$'.encode())
                     p.until(lambda: len(p.got_a) >= len(expected_a) and len(p.got_c) >= len(expected_c), carrier=True)
                     self.assertEqual(p.got_a, expected_a)
                     self.assertEqual(p.got_c, expected_c)

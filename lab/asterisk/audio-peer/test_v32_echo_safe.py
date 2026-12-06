@@ -75,4 +75,36 @@ class SafeEchoTests(unittest.TestCase):
         self.assertEqual(int(np.argmax(np.abs(ec.c))),8)
 
 
+class EchoMeterTests(unittest.TestCase):
+    def run_canceller(self,safe,train):
+        rng=np.random.default_rng(3814)
+        with patch.dict(os.environ,{'V32_ECHO_SAFE':'1' if safe else '0'}):ec=EchoCanceller(taps=16)
+        ec.configure(56)
+        tx=rng.normal(size=12000)+1j*rng.normal(size=12000)
+        remote=0.5*(rng.normal(size=12000)+1j*rng.normal(size=12000))   # the far end, independent of us
+        for m,x in enumerate(tx):
+            ec.push_tx(x)
+            echo=sum(g*tx[m-d] for d,g in [(62,.04),(64,.25),(67,-.025)] if m>=d)
+            ec.process(echo+remote[m],m,(.2 if m<7000 else 0.) if train else 0.)
+        return ec.meters()
+
+    def test_a_trained_canceller_shows_the_echo_removed(self):
+        for safe in (False,True):
+            with self.subTest(safe=safe):
+                meters=self.run_canceller(safe,train=True)
+                # The far end is eight times the echo's power, so the residual is noise-limited: about 14.5 dB.
+                self.assertGreater(meters['input_echo_correlation'],0.3)
+                self.assertLess(meters['residual_echo_correlation'],meters['input_echo_correlation']/3)
+                self.assertGreater(meters['erle_db'],10)
+
+    def test_an_untrained_canceller_removes_nothing(self):
+        meters=self.run_canceller(False,train=False)
+        self.assertGreater(meters['input_echo_correlation'],0.3,'the meter watches the centred tap before training')
+        self.assertAlmostEqual(meters['erle_db'],0.0,delta=0.5)
+        self.assertAlmostEqual(meters['input_echo_correlation'],meters['residual_echo_correlation'],delta=0.01)
+
+    def test_meters_are_absent_before_anything_was_metered(self):
+        self.assertIsNone(EchoCanceller(taps=16).meters()['erle_db'])
+
+
 if __name__=='__main__':unittest.main()

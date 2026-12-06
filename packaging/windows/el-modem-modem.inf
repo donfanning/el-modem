@@ -1,0 +1,28 @@
+; Data-modem identity mapping only. Does not replace the virtual COM driver.
+; Project-local ELM0001 is not a registered vendor allocation.
+; Needs catalog generation/signing and installation qualification before shipping.
+[Version]
+Signature="$Windows NT$"
+Class=Modem
+ClassGuid={4D36E96D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=10/19/2026,0.2.0.0
+CatalogFile=el-modem-modem.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTamd64
+
+[Models.NTamd64]
+%Model%=ElModem.Install,SERENUM\ELM0001,ELM0001
+
+[ElModem.Install]
+Include=mdmgen.inf
+Needs=Gen336
+
+[ElModem.Install.Services]
+AddService=,0x00000002
+
+[Strings]
+Provider="El-Modem Project"
+Model="El-Modem Standard 33600 bps Data Modem"

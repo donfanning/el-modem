@@ -394,18 +394,27 @@ class LostAnswererETests(unittest.TestCase):
 
     def test_the_e_wait_is_two_round_trips_plus_64T_plus_blocks_plus_the_measured_gap(self):
         from types import SimpleNamespace
-        from v32_stream import BAUD
+        from v32_stream import BAUD, R3_WORD_BUDGET
+        # A long path: the round-trip formula is above the R3 word budget and sets the wait.
         m = V32Modem(use_v8=False, echo=False)
-        m._round_trip_samples = lambda: 4000                       # 0.5 s measured
-        base = 2 * 4000 + 64 * m.fs / BAUD + 2 * m.blk
-        # A recorded ACTS answerer's E came 0.88 s after ours on a 0.53 s round trip: inside this budget.
-        self.assertGreater((2 * 0.53 + 64 / BAUD) * m.fs + 2 * m.blk, 0.88 * m.fs)
+        m._round_trip_samples = lambda: 2 * 8000                   # 2 s measured
+        base = 2 * 16000 + 64 * m.fs / BAUD + 2 * m.blk
         self.assertEqual(m._e_wait_samples(), int(base))
-        m.call_measurements = SimpleNamespace(packets=50, max_gap=0.12)
+        m.call_measurements = SimpleNamespace(max_gap=0.12, packets=10)
         self.assertEqual(m._e_wait_samples(), int(base + 0.12 * m.fs))
-        m._round_trip_samples = lambda: None                       # nothing measured: the R3 word budget
-        from v32_stream import R3_WORD_BUDGET
+        m._round_trip_samples = lambda: 0
         self.assertEqual(m._e_wait_samples(), int(R3_WORD_BUDGET * m.fs))
+
+    def test_a_short_path_still_waits_for_the_answerers_turnaround(self):
+        from v32_stream import R3_WORD_BUDGET
+        # Local line, 50 ms round trip: an El-Modem answerer's E came 0.64 s after ours. The wait must cover it,
+        # and the recorded ACTS answerer's (0.88 s after ours on a 0.53 s round trip) too.
+        m = V32Modem(use_v8=False, echo=False)
+        m._round_trip_samples = lambda: int(0.05 * 8000)
+        self.assertGreaterEqual(m._e_wait_samples(), int(0.64 * m.fs))
+        self.assertEqual(m._e_wait_samples(), int(R3_WORD_BUDGET * m.fs))
+        m._round_trip_samples = lambda: int(0.53 * m.fs)
+        self.assertGreaterEqual(m._e_wait_samples(), int(0.88 * m.fs))
 
     def test_an_exhausted_budget_clears_down_without_connecting(self):
         rnd = random.Random(5)

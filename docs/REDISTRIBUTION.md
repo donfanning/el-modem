@@ -15,6 +15,7 @@ the cached original Fisher files or that the re-expression was clean-room.
 | NumPy | DSP dependency | BSD notices and licenses of included numerical libraries |
 | Numba / llvmlite / LLVM | Optional compiled DSP | Review pinned package license files and bundled LLVM notices |
 | Textual / Rich and dependencies | TUI | MIT and each actual transitive dependency's notices |
+| tomlkit | Configuration file (`el-modem.toml`) reading and comment-preserving writing | MIT; retain the license file |
 | PyInstaller | Executable builder/bootloader | GPL exception permits applications under other licenses; retain required notices |
 | Windows UMDF2 source overlay and reconstruction helper | Separate virtual COM driver | MS-PL; pinned Microsoft baseline and original notices retained; no binary, certificate or private key included |
 | serialsim patch | Separate Linux driver prerequisite | GPL-2.0-or-later; retain driver provenance and source |
@@ -29,6 +30,7 @@ Primary references:
 - [Numba license](https://github.com/numba/numba/blob/main/LICENSE)
 - [llvmlite licenses](https://github.com/numba/llvmlite)
 - [Textual license](https://github.com/Textualize/textual/blob/main/LICENSE)
+- [tomlkit license](https://github.com/python-poetry/tomlkit/blob/master/LICENSE)
 - [Python license](https://docs.python.org/3/license.html)
 - [NumPy license](https://github.com/numpy/numpy/blob/main/LICENSE.txt)
 

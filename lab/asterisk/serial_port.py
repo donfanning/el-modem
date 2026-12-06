@@ -189,6 +189,22 @@ def set_tty_character_format(fd: int, format_code: int, parity_code: int) -> boo
         return False
 
 
+# A serial cable holds a few bytes; a TCP connection left to autotune holds hundreds of kilobytes. A program
+# writing into a modem call through it (sz on a 14400 bit/s line) finished minutes before its data reached
+# the line and gave up waiting for the far end's answer. Small socket buffers keep the bridge close to a cable;
+# 8 KiB is still far more than a modem line needs on a LAN.
+SERIAL_TCP_BUFFER = 8192
+
+
+def small_buffers(sock: socket.socket) -> socket.socket:
+    for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, option, SERIAL_TCP_BUFFER)
+        except OSError:
+            pass
+    return sock
+
+
 class PtySerial:
     supports_modem_control = False
     supports_dte_baud = True
@@ -392,7 +408,8 @@ class TcpSerial:
                  baud_control_port: int | None = None):
         self.exclusive = exclusive
         self.supports_dte_baud = baud_control_port is not None
-        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # small buffers set on the listener, before any connection's window is negotiated
+        self._srv = small_buffers(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind((host, port))
         self._srv.listen(1)
@@ -449,6 +466,7 @@ class TcpSerial:
                 if self._conn is not None:      # a newer client replaces the old one
                     self._close_conn()
                     dropped = True
+                small_buffers(conn)
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 conn.setblocking(False)
                 self._conn = conn

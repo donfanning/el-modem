@@ -291,6 +291,11 @@ class V32Answerer(V32Modem):
             self._ev(f"R2 = 0x{w:04X}")
             if not rate:
                 return self._fail("no common rate")
+            allowed = self._rates_training_allows(r for r in IMPLEMENTED_RATES if agreed & RATE_BITS[r])
+            if rate not in allowed:
+                # our training on the caller's TRN rules this rate out (see V32Modem._rates_training_allows)
+                self._ev(f"training error {self._trained_floor:.3f} cannot hold sync at {rate} bps: R3 offers {max(allowed)}")
+                rate = max(allowed)
             self._rate = rate
             self._e_expected = 0xF000 | RATE_WORD_BASE | RATE_BITS[rate]
             self.tx.rate_word = RATE_WORD_BASE | RATE_BITS[rate]              # R3: the chosen rate only
@@ -300,7 +305,14 @@ class V32Answerer(V32Modem):
             self._phase = "e"
             self._ev(f"sending second training and R3 for {rate} bps")
             return
-        if self._phase == "e" and is_e_word(self._word_at_end(), self._rate) and self._nbits % 2 == 0:
+        # The caller finishes its current R2 word and then sends its single E (V.32bis 5.4), so a real E follows a
+        # whole R2 word; the caller checks the same of our E after R3. Without it the structural match passes a
+        # random word about once in 2^9, read every 2 bits: in a retrain our receive was garbled during our own
+        # second training and took a false E 0.9-1.1 s into it, before the caller could have heard R3. We went to
+        # data, R3 stopped, and the caller cleared down with "R3 did not decode" (live circuit, linesim 1a,
+        # 2026-12-02: 9 of 20 calls, every one with E at 0.88-1.12 s against 1.66-2.0 s for a real one).
+        if (self._phase == "e" and is_e_word(self._word_at_end(), self._rate) and self._nbits % 2 == 0
+                and self._word_at_end(16) == self._r2):
             self.tx.request_e(self._rate)
             self.bit_rate = self._rate
             self.connected = True

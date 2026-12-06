@@ -103,9 +103,11 @@ recordings on disk and does not reuse that retained instance ID.
 runtime, adding pinned Textual 0.89.1. The same executable starts its worker
 processes. The build embeds source digests and includes Textual resources.
 The UI stays outside DSP workers; status is coalesced at 10 Hz over bounded local
-IPC. Full PCM/DSP recording is enabled by default, bounded to 600 seconds per
-call; each worker run has its own capture directory. Recording duration and
-enabling are configurable named settings applied after restart.
+IPC. Full PCM/DSP call recording is off by default. Turn it on with
+`recording.enabled=1` when you need a call for diagnosis: each call writes
+about 23 MB, bounded to `recording.seconds` (600) per call, into the worker
+run's own capture directory, and nothing deletes old recordings. Both settings
+apply after a restart.
 
 See the README for the source preview qualification limits. An
 implemented feature is not a claim of qualification on every modem, kernel, or

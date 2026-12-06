@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from sip_uas import parse_message, parse_remote_audio
+from udp_reset import no_udp_reset
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,7 @@ class SipOriginateCall:
         on_connected/on_failed/on_hangup callbacks.
         """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        no_udp_reset(sock)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((self.host, self.port))

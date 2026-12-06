@@ -824,6 +824,44 @@ class RuntimeClockTests(unittest.TestCase):
             self.assertEqual(info["source"], "time.monotonic")
 
 
+class DteReadBackpressureTests(unittest.TestCase):
+    """A PTY or TCP DTE has no CTS: El-Modem must stop reading it while the line is behind, or a host
+    pushing a file has it all swallowed at once."""
+
+    class Ser:
+        def __init__(self, cts):
+            self.supports_modem_control = cts
+
+        def fds(self):
+            return [7]
+
+    def read_fds(self, cts=False, online=True, flow_control=3, backlog_bits=0):
+        import modem_dce
+        asked = []
+
+        def backlog():
+            asked.append(True)
+            return backlog_bits
+
+        fds = modem_dce.dte_read_fds(self.Ser(cts), online=online, flow_control=flow_control,
+                                     backlog_bits=backlog)
+        if cts or not online or not flow_control:
+            self.assertEqual(asked, [])                 # the backlog is not even computed when it cannot apply
+        return fds
+
+    def test_pty_or_tcp_dte_is_not_read_while_the_backlog_is_over_the_cts_threshold(self):
+        import modem_dce
+        self.assertEqual(self.read_fds(backlog_bits=modem_dce.DTE_BACKLOG_BITS), [])
+        self.assertEqual(self.read_fds(backlog_bits=modem_dce.DTE_BACKLOG_BITS - 1), [7])
+
+    def test_backends_with_cts_keep_being_read_cts_does_the_pausing(self):
+        self.assertEqual(self.read_fds(cts=True, backlog_bits=10 ** 6), [7])
+
+    def test_no_flow_control_or_command_mode_always_reads(self):
+        self.assertEqual(self.read_fds(flow_control=0, backlog_bits=10 ** 6), [7])
+        self.assertEqual(self.read_fds(online=False, backlog_bits=10 ** 6), [7])
+
+
 class DtrLapmReleaseIntegrationTests(unittest.TestCase):
     def test_dtr_drop_keeps_sip_call_until_lapm_release_completes(self) -> None:
         shared = {"events": [], "sip_hungup": False, "dtr1_ok_before_hangup": False}
@@ -925,6 +963,7 @@ class DtrLapmReleaseIntegrationTests(unittest.TestCase):
                 self.connect_suffix = "/LAPM"
                 self.modulation_name = "B212"
                 self.timing_trace = None
+                self.transmitter = types.SimpleNamespace(pending=lambda: 0)
                 self.xoff_asserted = False
                 self._v22 = types.SimpleNamespace(v42_mode="lapm")
                 self.release_requested = False
@@ -1367,6 +1406,7 @@ class IfcDceIntegrationTests(unittest.TestCase):
                 self.connect_suffix = ""
                 self.modulation_name = "BELL 103"
                 self.timing_trace = None
+                self.transmitter = types.SimpleNamespace(pending=lambda: 0)
                 self.rtp_payload_type = 0
                 self.xoff_asserted = False
                 self._v22 = RecoveryEngine()
@@ -1934,7 +1974,7 @@ class Bell212FallbackSessionTests(unittest.TestCase):
 
         dce = AtDce()
         dce.connect_speed, dce.connect_suffix = 36000, "/LAPM"
-        self.assertEqual(dce.connect_result_text(), "CONNECT 36000/LAPM")
+        self.assertEqual(dce.connect_result_text(), "CONNECT 36000/ARQ/LAPM")
 
     def test_bell103_fallback_reports_300_and_does_not_start_lapm(self):
         from v22 import V22Modem
@@ -2049,6 +2089,44 @@ class AtDceTests(unittest.TestCase):
         self.assertIn(b"&G2", dce.feed(b"AT&V\r"))
         self.assertTrue(dce.feed(b"AT&G3\r").endswith(b"ERROR\r\n"))
         self.assertEqual(dce.guard_tone, 2)
+
+    def test_dsr_mode_s0_s1_drives_dsr_and_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            dce = AtDce()
+            dce.load_profiles(str(Path(directory) / "profiles.json"))
+            self.assertEqual(dce.dsr_mode, 0)
+            self.assertTrue(dce.dsr_ready(), "&S0: DSR on while idle")
+            self.assertTrue(dce.feed(b"AT&S1\r").endswith(b"OK\r\n"))
+            self.assertIn(b"&S1", dce.feed(b"AT&V\r"))
+            self.assertFalse(dce.dsr_ready(), "&S1: DSR off while idle")
+            dce.outgoing_pending = True
+            self.assertTrue(dce.dsr_ready(), "&S1: DSR on during call setup")
+            dce.outgoing_pending = False
+            dce.online = True
+            self.assertTrue(dce.dsr_ready(), "&S1: DSR on while connected")
+            dce.online = False
+            self.assertFalse(dce.dsr_ready(), "&S1: DSR off after the call")
+            self.assertTrue(dce.feed(b"AT&S2\r").endswith(b"ERROR\r\n"))
+            self.assertTrue(dce.feed(b"AT&W0\r").endswith(b"OK\r\n"))
+            self.assertTrue(dce.feed(b"AT&F\r").endswith(b"OK\r\n"))
+            self.assertEqual(dce.dsr_mode, 0)
+            self.assertTrue(dce.feed(b"ATZ0\r").endswith(b"OK\r\n"))
+            self.assertEqual(dce.dsr_mode, 1, "&S not restored from the stored profile")
+
+    def test_ring_indicator_follows_each_ring_burst(self) -> None:
+        dce = AtDce()
+        self.assertFalse(dce.ring_indicator())
+        dce.begin_incoming_call({"number": "5551212"})
+        self.assertFalse(dce.ring_indicator(), "RI before the first ring")
+        dce.notify_incoming_ring()
+        now = time.monotonic()
+        self.assertTrue(dce.ring_indicator(now))
+        self.assertFalse(dce.ring_indicator(now + dce.RING_BURST_S + 0.1),
+                         "RI must drop between rings, not stay on for the whole call")
+        dce.notify_incoming_ring()
+        self.assertTrue(dce.ring_indicator())
+        dce.incoming_ringing = False
+        self.assertFalse(dce.ring_indicator(), "RI after ringing stopped")
 
     def test_bell212_leased_line_setting_is_explicit_and_persistent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2199,6 +2277,79 @@ class AtDceTests(unittest.TestCase):
         self.assertIn(b"NMBR=RESTRICTED\r\nNAME=RESTRICTED", "\r\n".join(dce._ati(15)).encode())
         dce.notify_incoming_ring()
         self.assertIn(b'+CLIP: "",128,,,"",1', dce.take_notifications())
+
+    def test_ath1_busies_out_until_ath0_or_reset(self) -> None:
+        dce = AtDce()
+        dce.feed(b"ATE0\r")
+        self.assertFalse(dce.busy_out)
+        dce.feed(b"ATH1\r")
+        self.assertTrue(dce.busy_out)
+        dce.feed(b"ATH0\r")
+        self.assertFalse(dce.busy_out)
+        dce.feed(b"ATH1\r")
+        dce.feed(b"ATZ\r")
+        self.assertFalse(dce.busy_out)
+
+    def test_usr_cid_formatted_after_the_first_ring_only(self) -> None:
+        dce = AtDce()
+        dce.feed(b"ATE0\r")
+        self.assertEqual(dce.cid_mode, 0, "USR ships with caller ID off")
+        self.assertEqual(dce.feed(b"AT#CID=?\r"), b"\r\n(0-3)\r\nOK\r\n")
+        self.assertEqual(dce.feed(b"AT#CID=1\r"), b"\r\nOK\r\n")
+        self.assertEqual(dce.feed(b"AT#CID?\r"), b"\r\n1\r\nOK\r\n")
+        dce.begin_incoming_call({"number": "8475550001", "name": "U.S. Robotics", "presentation": "allowed"})
+        dce.caller_id["wall"] = time.mktime((2026, 10, 15, 20, 38, 0, 0, 0, -1))
+        dce.notify_incoming_ring()
+        self.assertEqual(dce.take_notifications(),
+                         b"\r\nRING\r\n\r\nDATE = 1015\r\nTIME = 2038\r\nNMBR = 8475550001\r\n"
+                         b"NAME = U.S. Robotics\r\n")
+        dce.notify_incoming_ring()
+        self.assertEqual(dce.take_notifications(), b"\r\nRING\r\n", "caller ID only between the first and second RING")
+        self.assertEqual(dce.feed(b"AT#CID=4\r"), b"\r\nERROR\r\n")
+
+    def test_usr_cid_private_out_of_area_and_no_name(self) -> None:
+        dce = AtDce()
+        dce.feed(b"ATE0#CID=1\r")
+        dce.begin_incoming_call({"number": "5551234", "name": "Secret", "presentation": "restricted"})
+        dce.notify_incoming_ring()
+        report = dce.take_notifications()
+        self.assertIn(b"NMBR = PRIVATE", report)
+        self.assertIn(b"NAME = PRIVATE", report)
+        dce.begin_incoming_call({})
+        dce.notify_incoming_ring()
+        report = dce.take_notifications()
+        self.assertIn(b"NMBR = OUT OF AREA", report)
+        self.assertIn(b"NAME = OUT OF AREA", report)
+        dce.feed(b"AT#CID=3\r")
+        dce.begin_incoming_call({"number": "8475550001", "name": "U.S. Robotics"})
+        dce.notify_incoming_ring()
+        report = dce.take_notifications()
+        self.assertIn(b"NMBR = 8475550001", report)
+        self.assertNotIn(b"NAME", report)
+
+    def test_usr_cid_unformatted_is_a_checksummed_mdmf_message(self) -> None:
+        dce = AtDce()
+        dce.feed(b"ATE0#CID=2\r")
+        dce.begin_incoming_call({"number": "8475550001", "name": "USR"})
+        dce.caller_id["wall"] = time.mktime((2026, 10, 15, 20, 38, 0, 0, 0, -1))
+        dce.notify_incoming_ring()
+        line = dce.take_notifications().split(b"\r\n")[3]
+        self.assertTrue(line.startswith(b"MESG = "))
+        message = bytes.fromhex(line[len(b"MESG = "):].decode())
+        self.assertEqual(message[0], 0x80)
+        self.assertEqual(message[1], len(message) - 3)
+        self.assertEqual(sum(message) & 0xFF, 0, "the checksum makes the message sum to zero")
+        self.assertIn(b"\x01\x0810152038", message)
+        self.assertIn(b"\x02\x0a8475550001", message)
+        self.assertIn(b"\x07\x03USR", message)
+
+    def test_usr_cid_setting_is_saved_and_shown(self) -> None:
+        dce = AtDce()
+        dce.feed(b"AT#CID=1&W\r")
+        dce.feed(b"AT#CID=0\r")
+        dce.feed(b"ATZ\r")
+        self.assertEqual(dce.cid_mode, 1)
+        self.assertIn(b"#CID=1", dce.feed(b"AT&V\r"))
 
     def test_oversized_command_is_rejected(self) -> None:
         dce = AtDce()
@@ -2629,11 +2780,11 @@ class AtiScreenTests(unittest.TestCase):
 
     def test_identification_screens(self) -> None:
         dce = AtDce()
-        self.assertEqual(self.ati(dce, 0), "ATI0\r\r\n0050\r\n\r\nOK\r\n")        # code, blank line, OK like a Courier
+        self.assertEqual(self.ati(dce, 0), "ATI0\r\r\n0060\r\n\r\nOK\r\n")        # code, blank line, OK like a Courier
         self.assertRegex(self.ati(dce, 1), r"\r\n[0-9A-F]{4}\r\n\r\nOK\r\n$")
         self.assertIn("\r\nOK\r\nOK\r\n", self.ati(dce, 2))                    # self-test OK, then the command's own OK
         out = self.ati(dce, 3)
-        for text in ("El-Modem Software Modem", "Build date:", "Revision: 0.5.0-rc1", "https://github.com/donfanning/el-modem"):
+        for text in ("El-Modem Software Modem", "Build date:", "Revision: 0.6.0-rc1", "https://github.com/donfanning/el-modem"):
             self.assertIn(text, out)
         for n in (7, 8, 9, 10, 11, 12, 15, 16, 17):
             self.assertTrue(self.ati(dce, n).endswith("OK\r\n"), n)
@@ -6379,13 +6530,13 @@ class ConnectMessageTests(unittest.TestCase):
         for level in (1, 2, 3, 4):
             dce = self._dce()
             dce.feed(f"ATX{level}\r".encode())
-            self.assertEqual(dce._result("CONNECT"), b"\r\nCONNECT 2400/LAPM\r\n", level)
+            self.assertEqual(dce._result("CONNECT"), b"\r\nCONNECT 2400/ARQ/LAPM\r\n", level)
         dce = self._dce()
         dce.feed(b"ATX0\r")
         self.assertEqual(dce._result("CONNECT"), b"\r\nCONNECT\r\n")
 
     def test_default_x_level_shows_lapm_and_no_suffix_without_error_control(self) -> None:
-        self.assertEqual(self._dce()._result("CONNECT"), b"\r\nCONNECT 2400/LAPM\r\n")
+        self.assertEqual(self._dce()._result("CONNECT"), b"\r\nCONNECT 2400/ARQ/LAPM\r\n")
         self.assertEqual(self._dce(suffix="")._result("CONNECT"), b"\r\nCONNECT 2400\r\n")
         self.assertEqual(self._dce(suffix="", speed=1200)._result("CONNECT"),
                          b"\r\nCONNECT 1200\r\n")
@@ -6395,7 +6546,45 @@ class ConnectMessageTests(unittest.TestCase):
         # originate and the answer paths go through this).
         dce = self._dce()
         dce.notify_call_progress("CONNECT")
-        self.assertEqual(dce.take_notifications(), b"\r\nCONNECT 2400/LAPM\r\n")
+        self.assertEqual(dce.take_notifications(), b"\r\nCONNECT 2400/ARQ/LAPM\r\n")
+
+    def test_usr_arq_result_levels(self) -> None:
+        # USR &A: how much CONNECT says. &A3 is the USR default.
+        cases = {0: "CONNECT 26400", 1: "CONNECT 26400/ARQ", 2: "CONNECT 26400/ARQ/V34",
+                 3: "CONNECT 26400/ARQ/V34/LAPM"}
+        for level, text in cases.items():
+            dce = self._dce(speed=26400)
+            dce.connect_modulation = "V.34"
+            self.assertTrue(dce.feed(f"AT&A{level}\r".encode()).endswith(b"\r\nOK\r\n"))
+            self.assertEqual(dce.connect_result_text(), text, level)
+        self.assertTrue(self._dce().feed(b"AT&A4\r").endswith(b"\r\nERROR\r\n"))
+        self.assertEqual(AtDce().arq_results, 3)
+
+    def test_usr_modulation_tokens(self) -> None:
+        for modulation, speed, text in (("V.32BIS", 14400, "CONNECT 14400/ARQ/V32/LAPM"),
+                                        ("V.32", 9600, "CONNECT 9600/ARQ/V32/LAPM"),
+                                        ("V.22BIS", 2400, "CONNECT 2400/ARQ/LAPM"),
+                                        ("V90ANALOGUECALLERENGINE", 48000, "CONNECT 48000/ARQ/V90/LAPM"),
+                                        ("V.92", 50666, "CONNECT 50666/ARQ/V92/LAPM")):
+            dce = self._dce(speed=speed)
+            dce.connect_modulation = modulation
+            self.assertEqual(dce.connect_result_text(), text, modulation)
+        dce = self._dce(suffix="/LAPM/V42BIS", speed=26400)
+        dce.connect_modulation = "V.34"
+        self.assertEqual(dce.connect_result_text(), "CONNECT 26400/ARQ/V34/LAPM/V42BIS")
+        dce = self._dce(suffix="", speed=26400)
+        dce.connect_modulation = "V.34"
+        self.assertEqual(dce.connect_result_text(), "CONNECT 26400/V34", "no /ARQ without error control")
+        dce = self._dce(suffix="/SW-LOOP", speed=1200)
+        self.assertEqual(dce.connect_result_text(), "CONNECT 1200/SW-LOOP", "a non-USR link keeps its own suffix")
+
+    def test_usr_arq_setting_is_saved_and_shown(self) -> None:
+        dce = AtDce()
+        dce.feed(b"AT&A1&W\r")
+        dce.feed(b"AT&A3\r")
+        dce.feed(b"ATZ\r")
+        self.assertEqual(dce.arq_results, 1)
+        self.assertIn(b"&A1", dce.feed(b"AT&V\r"))
 
     def test_numeric_result_codes_follow_the_speed(self) -> None:
         for speed, code in ((300, "1"), (1200, "5"), (2400, "10")):
@@ -6866,6 +7055,84 @@ class V22bisRateChangeRtpTests(unittest.TestCase):
             a.stop()
             o_sock.close()
             a_sock.close()
+
+
+class LocalDigitalLoopBackpressureTests(unittest.TestCase):
+    def test_local_loop_holds_echo_a_bounded_backend_cannot_take_yet(self) -> None:
+        """&T3 with a terminal that sends 256 KiB before reading any of it back: a backend with a bounded
+        write queue (the Windows pipe raises BufferError past 64 KiB) must not crash the DCE, and every byte
+        must come back in order once the terminal reads."""
+        payload = os.urandom(256 * 1024)
+        state = {"sent": None}
+
+        class BoundedSerial:
+            LIMIT = 65536
+
+            def __init__(self):
+                self.modem, self.dte = socket.socketpair()
+                self.modem.setblocking(False)
+                self.name = "bounded-pipe-like"
+                self.supports_modem_control = False
+                self.pending = bytearray()
+                self.output = bytearray()
+                self.started = time.monotonic()
+                self.closed = False
+                self.dte.sendall(b"ATE0\rAT&T3\r")
+
+            def fds(self):
+                return [self.modem.fileno()]
+
+            def write_fds(self):
+                return []
+
+            def output_pending(self):
+                return len(self.pending)
+
+            def write(self, data):
+                if len(self.pending) + len(data) > self.LIMIT:
+                    raise BufferError("serial receive queue exhausted")
+                self.pending.extend(data)
+
+            def _terminal_reads(self):
+                # Before the payload the terminal reads at once; while it is sending, it reads nothing.
+                if state["sent"] is None or time.monotonic() > state["sent"] + 0.3:
+                    self.output.extend(self.pending)
+                    self.pending.clear()
+
+            def service(self, readable, writable=()):
+                self._terminal_reads()
+                if state["sent"] is None and b"CONNECT" in self.output:
+                    state["sent"] = float("inf")
+
+                    def send():
+                        self.dte.sendall(payload)
+                        state["sent"] = time.monotonic()
+                    threading.Thread(target=send, daemon=True).start()
+                echoed = self.output.split(b"CONNECT 300\r\n", 1)[-1]
+                if len(echoed) >= len(payload):
+                    raise KeyboardInterrupt
+                if time.monotonic() - self.started > 30:
+                    raise AssertionError("echo incomplete: %d of %d bytes" % (len(echoed), len(payload)))
+                data = b""
+                if self.modem.fileno() in readable:
+                    try:
+                        data = self.modem.recv(65536)
+                    except BlockingIOError:
+                        pass
+                return data, False
+
+            def close(self):
+                self.closed = True
+                self.modem.close()
+
+        serial = BoundedSerial()
+        try:
+            run_pty(None, negotiate=False, serial_backend=serial)
+        finally:
+            serial.dte.close()
+        echoed = bytes(serial.output.split(b"CONNECT 300\r\n", 1)[-1])
+        self.assertEqual(len(echoed), len(payload))
+        self.assertEqual(echoed, payload)
 
 
 @unittest.skipUnless(_spandsp_available(), "libspandsp not installed")
@@ -8403,6 +8670,54 @@ class GapConcealmentTests(unittest.TestCase):
         self.assertEqual(context['sequence'], 7)
         self.assertEqual(context['timestamp'], 1120)
 
+    def _paced_send_loop(self, work, frames):
+        """Run _send_loop on a simulated clock; ``work(n)`` is how long frame n takes to make and send. Returns the
+        send times."""
+        import modem_dce
+        session, _ = self._session()
+        session._stop = threading.Event()
+
+        class Clock:
+            t = 100.0
+            def now(self):
+                return self.t
+            def raw_delay(self, delay):
+                return delay
+        clock = Clock()
+        sent = []
+
+        class Sock:
+            def sendto(self, packet, _address):
+                sent.append(clock.t)
+                clock.t += work(len(sent))
+                if len(sent) == frames:
+                    session._stop.set()
+
+        def wait(seconds):
+            clock.t += seconds
+            return session._stop.is_set()
+        session._stop.wait = wait
+        session._sock = Sock()
+        with mock.patch.object(modem_dce.media_time, 'CLOCK', clock):
+            session._send_loop()
+        return sent
+
+    def test_sender_catches_up_late_frames(self):
+        """Ten frames that take 25 ms each, then quick ones: the sender falls 50 ms behind, sends back to back until it
+        is on schedule again, and over the whole run keeps exactly 20 ms per frame."""
+        sent = self._paced_send_loop(lambda n: .025 if n <= 10 else .001, frames=40)
+        self.assertAlmostEqual(sent[-1] - sent[0], 39 * .020, places=9)
+        self.assertAlmostEqual(sent[-1] - sent[-2], .020, places=9)
+
+    def test_sender_restarts_its_schedule_after_a_long_stall(self):
+        """A stall longer than TX_CATCH_UP_SECONDS is not made up with a burst: the schedule starts afresh after it."""
+        import modem_dce
+        stall = modem_dce.TX_CATCH_UP_SECONDS + .3
+        sent = self._paced_send_loop(lambda n: stall if n == 5 else .001, frames=12)
+        gaps = [b - a for a, b in zip(sent, sent[1:])]
+        self.assertAlmostEqual(gaps[4], stall, places=9)
+        self.assertTrue(all(abs(g - .020) < 1e-9 for g in gaps[5:]), gaps)
+
     def test_rtp_capture_records_tx_only_after_successful_send(self):
         session, _ = self._session()
         capture = mock.Mock()
@@ -8806,6 +9121,140 @@ class RtpJitterByLineModeTests(unittest.TestCase):
         s._rtp_jitter_samples = 320
         self.assertEqual(s._rtp_jitter_samples, 320)
 
+
+
+class PreConnectLapmDataTests(unittest.TestCase):
+    """LAPM payload decoded while CONNECT is held reaches the DTE right after CONNECT (live circuit 2026-12-02)."""
+
+    def run_call(self, v42_mode):
+        shared = {"out": bytearray(), "deadline": time.monotonic() + 5.0, "drains": 0}
+
+        class FakeSerial:
+            def __init__(self):
+                self.modem, self.dte = socket.socketpair()
+                self.modem.setblocking(False)
+                self.name = "test-socketpair"
+                self.supports_modem_control = False
+
+            def fds(self):
+                return [self.modem.fileno()]
+
+            def write_fds(self):
+                return []
+
+            def write(self, data):
+                shared["out"].extend(data)
+
+            def service(self, readable, writable=()):
+                if b"login: " in shared["out"] or time.monotonic() > shared["deadline"]:
+                    raise KeyboardInterrupt
+                data = b""
+                if self.modem.fileno() in readable:
+                    try:
+                        data = self.modem.recv(4096)
+                    except BlockingIOError:
+                        pass
+                return data, False
+
+            def close(self):
+                self.modem.close()
+
+        class FakeSipServer:
+            negotiated_codec = "pcmu"
+            def __init__(self, *args, **kwargs):
+                self.on_incoming = kwargs["on_incoming"]
+                self.on_ring = kwargs["on_ring"]
+                self.last_caller = {"number": "test", "technology": "SIP"}
+
+            def start(self):
+                self.on_incoming()
+                self.on_ring()
+
+            def answer(self):
+                return True
+
+            def remote_rtp(self):
+                return ("127.0.0.1", 40000)
+
+            def hangup(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeOnlineSession:
+            def __init__(self, *args, **kwargs):
+                self.failed = self.link_lost = False
+                self.line_speed = 7200
+                self.connect_suffix = "/LAPM"
+                self.modulation_name = "V32B"
+                self.timing_trace = None
+                self.transmitter = types.SimpleNamespace(pending=lambda: 0)
+                self.xoff_asserted = False
+                self._v22 = types.SimpleNamespace(v42_mode=v42_mode)
+
+            @property
+            def negotiation_complete(self):
+                return shared["drains"] >= 2
+
+            def start(self):
+                pass
+
+            def poll(self, now):
+                pass
+
+            def poll_automatic_rate(self, **kwargs):
+                return None
+
+            def rtp_deadline_delay(self, now):
+                return None
+
+            def drain_rtp_deadline(self, now):
+                shared["drains"] += 1
+                # the far end's banner, decoded on the pass before CONNECT is released
+                return b"login: " if shared["drains"] == 1 else b""
+
+            def set_dte_receive_busy(self, busy):
+                pass
+
+            def read_v42_break_events(self):
+                return []
+
+            def request_v42_break(self):
+                return False
+
+            def request_v42_release(self):
+                return False
+
+            def link_stats(self):
+                return {}
+
+            def stop(self):
+                pass
+
+        serial = FakeSerial()
+        serial.dte.sendall(b"ATA\r")
+        try:
+            # product defaults (\N3: V.42 with fallback), as shipped; the lab-only ARQ layer frames its own data
+            with mock.patch.dict(os.environ, {"EL_MODEM_FACTORY_NATIVE": "1"}), \
+                    mock.patch("modem_dce.SipIncomingCallServer", FakeSipServer), \
+                    mock.patch("modem_dce.OnlineAudioSession", FakeOnlineSession):
+                run_pty(None, sip_host="127.0.0.1", media_host="127.0.0.1", media_port=0,
+                        line_mode="bell103", negotiate=True, serial_backend=serial)
+        finally:
+            serial.dte.close()
+        return bytes(shared["out"])
+
+    def test_lapm_data_before_connect_follows_the_connect_result(self):
+        out = self.run_call("lapm")
+        self.assertIn(b"CONNECT", out)
+        self.assertIn(b"login: ", out)
+        self.assertLess(out.index(b"CONNECT"), out.index(b"login: "))
+
+    def test_raw_bytes_before_connect_are_still_discarded(self):
+        out = self.run_call("off")
+        self.assertIn(b"CONNECT", out)
+        self.assertNotIn(b"login: ", out)
 
 if __name__ == "__main__":
     unittest.main()

@@ -331,11 +331,11 @@ class V8Chain:
             if calling:
                 from v32_stream import V32Modem  # noqa: PLC0415
 
-                self.engine = V32Modem(fs=8000, my_rates=self.v32_rates, debug=self.debug, use_v8=False, echo=False)
+                self.engine = V32Modem(fs=8000, my_rates=self.v32_rates, debug=self.debug, use_v8=False, echo=True)
             else:
                 from v32_answer import V32Answerer  # noqa: PLC0415
 
-                self.engine = V32Answerer(fs=8000, my_rates=self.v32_rates, debug=self.debug, use_v8=False, echo=False)
+                self.engine = V32Answerer(fs=8000, my_rates=self.v32_rates, debug=self.debug, use_v8=False, echo=True)
                 self.engine.state, self.engine._lead_left = "gap", 0          # V.8 has just finished
         elif kind == "b103":
             from bell103_engine import Bell103Engine  # noqa: PLC0415

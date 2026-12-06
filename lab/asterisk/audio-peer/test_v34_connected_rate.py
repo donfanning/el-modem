@@ -2,6 +2,7 @@
 
 Local functional tests, not independent-peer or realtime qualification.
 """
+import re
 import random
 import hashlib
 import struct
@@ -145,7 +146,8 @@ class ConnectedRateTests(unittest.TestCase):
                 result=controls[initiator].poll()
                 self.assertEqual(result['status'],'rate-exchanged')
                 dces[initiator].finish_online_control(rate,'/LAPM')
-                self.assertIn(f'CONNECT {rate}/LAPM'.encode(),dces[initiator].take_notifications())
+                # USR result codes (&A3): CONNECT 31200/ARQ/V34/LAPM.
+                self.assertRegex(dces[initiator].take_notifications(),rf'CONNECT {rate}(?:/ARQ)?(?:/V\d+)?/LAPM'.encode())
                 self.assertFalse(dces[initiator].online_return_pending)
             if epoch == 1:
                 self.assertGreater(c.pending_bits() + a.pending_bits(), 0)

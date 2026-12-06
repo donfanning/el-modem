@@ -417,3 +417,40 @@ class TruncatedCjTests(unittest.TestCase):
 
     def test_one_zero_octet_is_not_cj(self):
         self.assertFalse(self.received(v8._octet_bits(0) + [0] * 9))
+
+
+class CjAfterCmTests(unittest.TestCase):
+    """JM can arrive at any point of the CM cycle; the caller then ends CM and sends CJ. Every cut point must leave
+    three zero octets that a plain asynchronous receiver frames (desk circuit 2026-12-03: JM landed inside CM's
+    synchronisation word, its zeros ran into CJ and the answerer kept sending JM)."""
+
+    @staticmethod
+    def frames(bits):
+        """Characters an asynchronous receiver frames from a bit stream that starts idle: (octet, stop bit good)."""
+        out, i = [], 0
+        while i < len(bits):
+            if bits[i] == 1:
+                i += 1
+                continue
+            if i + 10 > len(bits):
+                break
+            out.append((sum(bits[i + 1 + j] << j for j in range(8)), bits[i + 9] == 1))
+            i += 10
+        return out
+
+    def test_every_cut_point_ends_in_three_framed_zero_octets(self):
+        jm = [0xC1, 0x05, 0x10, 0x2A]
+        for pos in range(len(v8.build_message(v8.V8_CALL_V_SERIES, v8.V8_MOD_V32))):
+            with self.subTest(pos=pos):
+                call = v8.V8Negotiator(True, modulations=v8.V8_MOD_V32)
+                src = v8._Fsk(v8.V21_L, 2500.0)
+                msg = v8.build_message(call.cf, call.mods, call.protocols)
+                src.bits = msg * 3
+                sent = [1] * 10 + msg                               # a whole CM, then this one up to the cut
+                for _ in range(pos):
+                    sent.append(src.bits.pop(0))
+                    src.consumed += 1
+                call._tx = src
+                call._on_jm(jm)
+                stream = sent + src.bits + [1]                      # the carrier's end reads as a mark
+                self.assertEqual(self.frames(stream)[-3:], [(0, True)] * 3)

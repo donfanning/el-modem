@@ -18,7 +18,9 @@ PAGES = {
     ], 'ATE0V1; ATI3'),
     '&': ('AMPERSAND COMMANDS', [
         ('&Gn', 'V.22 guard tone: 0 off, 1 550 Hz, 2 1800 Hz; high-channel answer only.'),
+        ('&An', 'CONNECT detail (USR): 0 rate, 1 +/ARQ, 2 +modulation, 3 +protocol (default).'),
         ('&Cn', 'Carrier detect: 0 forced on, 1 follows carrier.'),
+        ('#CIDn', 'Caller ID after the first RING (USR): 0 off, 1 formatted, 2 hex, 3 no name.'),
         ('&Dn', 'DTR drop: 0 ignore, 1 command mode, 2 hang up, 3 reset.'),
         ('&T0 / &T1', 'Stop a test / start the profile-specific software audio-loop test.'),
         ('&T3', 'Local DTE byte loopback test; not a remote or analog V.54 loop.'),

@@ -121,6 +121,29 @@ class PartsTests(unittest.TestCase):
         lag, ratio = find_echo_delay(tx[:1400], rx, 400)
         self.assertEqual(lag, 230)
 
+    def test_far_echo_found_out_to_the_measured_round_trip(self):
+        import random
+        from v32_stream import V32Modem, _find_delay_gen
+        m = V32Modem(use_v8=False, echo=True)
+        self.assertEqual(m._echo_search_lags(), 1500)                # no round trip measured: the near search
+        m._round_trip_samples = lambda: 8000                         # a 1 s round trip
+        lags = m._echo_search_lags()
+        self.assertGreaterEqual(lags, 4800)
+        self.assertLess(lags, 5400)
+        rnd = random.Random(5)
+        tx = [complex(rnd.gauss(0, 1), rnd.gauss(0, 1)) for _ in range(1400)]
+        rx = [0j] * 4500 + [0.1 * v for v in tx] + [0j] * (lags - 4500)
+        rx = [a + complex(rnd.gauss(0, 0.1), rnd.gauss(0, 0.1)) for a in rx]
+        gen = _find_delay_gen(tx, rx, lags)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as done:
+                lag, ratio = done.value
+                break
+        self.assertEqual(lag, 4500)
+        self.assertGreater(ratio, 6)
+
     def test_equaliser_step_on_a_near_silent_window_is_bounded(self):
         # a window over a lost frame: the plain normalised step divided by ~1e-6 and blew the taps up
         from v32_rx import Equalizer

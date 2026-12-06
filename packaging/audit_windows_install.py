@@ -1,8 +1,10 @@
-"""Compare an installed Windows payload to its exact reviewed ZIP and driver.
+"""Compare an installed Windows payload to exactly what was reviewed.
 
-No installer execution or publication. Reject untracked files, changed bytes,
-symlinks, and missing package contents before a build is retained. Inno's two
-generated uninstall files are the only automatic exclusions.
+The reviewed source is either the El-Modem ZIP (one package root) or a directory,
+such as the El-Modem Virtual COM Driver bundle from build_driver.ps1, which is
+installed file for file. No installer execution or publication. Reject untracked
+files, changed bytes, symlinks, and missing package contents before a build is
+retained. Inno's two generated uninstall files are the only automatic exclusions.
 """
 import argparse
 import hashlib
@@ -10,12 +12,19 @@ import json
 from pathlib import Path, PurePosixPath
 import zipfile
 
-DRIVER_FILES = ('virtualserial2um.inf', 'VirtualSerial2um.dll', 'wudf.cat',
-                'ElModemTestSigning.cer')
-DRIVER_SCRIPTS = ('install_driver.ps1', 'uninstall_driver.ps1')
 
 
-def audit(archive, installed, driver=None, scripts=None):
+def expected_from_directory(source):
+    expected = {}
+    for path in source.rglob('*'):
+        if path.is_symlink():
+            raise ValueError('Symlink in reviewed directory')
+        if path.is_file():
+            expected[path.relative_to(source).as_posix().casefold()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return expected
+
+
+def expected_from_zip(archive):
     expected = {}
     with zipfile.ZipFile(archive) as package:
         roots = set()
@@ -32,11 +41,11 @@ def audit(archive, installed, driver=None, scripts=None):
             expected[key] = hashlib.sha256(package.read(item)).hexdigest()
         if len(roots) != 1:
             raise ValueError('Expected exactly one package root')
-    if driver is not None:
-        for name in DRIVER_FILES:
-            expected['driver/'+name.casefold()] = hashlib.sha256((driver/name).read_bytes()).hexdigest()
-        for name in DRIVER_SCRIPTS:
-            expected['driver/'+name] = hashlib.sha256((scripts/name).read_bytes()).hexdigest()
+    return expected
+
+
+def audit(source, installed):
+    expected = expected_from_directory(source) if source.is_dir() else expected_from_zip(source)
     actual = {}
     for path in installed.rglob('*'):
         if path.is_symlink():
@@ -58,12 +67,10 @@ def audit(archive, installed, driver=None, scripts=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('archive',type=Path)
+    parser.add_argument('source',type=Path,help='the reviewed ZIP, or a directory installed file for file')
     parser.add_argument('installed',type=Path)
-    parser.add_argument('--driver-package',type=Path)
-    parser.add_argument('--scripts',type=Path,default=Path(__file__).parent/'windows')
     args = parser.parse_args()
-    report = audit(args.archive,args.installed,args.driver_package,args.scripts)
+    report = audit(args.source,args.installed)
     print(json.dumps(report,indent=2))
     if not report['valid']:
         raise SystemExit(1)

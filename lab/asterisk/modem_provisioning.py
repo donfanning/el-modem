@@ -64,6 +64,17 @@ def read_saved_network_profile(config_path: Path, modem_id: str) -> dict[str, st
     """
     if not isinstance(modem_id,str) or not re.fullmatch(r'modem-[1-9][0-9]*',modem_id):
         raise ValueError('invalid modem ID')
+    toml=Path(config_path).expanduser().resolve()
+    toml=toml if toml.suffix=='.toml' else toml.with_name('el-modem.toml')
+    if toml.exists():
+        # el-modem.toml: profile 0's network registers, passwords resolved from the secret store.
+        import config_file
+        from secret_store import open_store
+        config=config_file.load(toml)
+        modem=next((m for m in config.modems if m.id==modem_id and not m.removed),None)
+        if modem is None:raise ValueError(f'{modem_id} is not in {toml.name}')
+        snapshot=config_file.profile_snapshot(config,modem,0,open_store(toml.parent))
+        return {str(key):str(value) for key,value in snapshot.get('net',{}).items()}
     config_dir=Path(config_path).expanduser().resolve().parent
     instances_dir=config_dir/'instances'
     instance_dir=instances_dir/modem_id

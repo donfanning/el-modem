@@ -44,52 +44,31 @@ That verifies its byte path and ownership behavior; it is not a qualification
 of every physical adapter or platform-specific control-line behavior. Ensure
 the user running El-Modem has permission to open the selected device.
 
-## Windows: optional virtual-COM driver and pipe backend
+## Windows: El-Modem Virtual COM Driver and the pipe backend
 
-`--serial-backend pipe` requires a separately supplied compatible driver.
-No driver binary is distributed in this checkout or the current Windows ZIP.
-The [MS-PL source overlay](../packaging/windows-driver/README.md) reconstructs
-the modified project from pinned Microsoft sources. A fresh driver build and
-installation remain unqualified. TCP and the com0com route below remain available.
-Ownership is inverted
-relative to the `com` backend: the driver *is* the COM port, so the program that
-wants the port opens the presented COM port directly and El-Modem never opens it.
-The driver brokers between that port and a named pipe, creating the pipe is
-El-Modem's job:
+`--serial-backend pipe` works with the El-Modem Virtual COM Driver, a separate installer
+(`el-modem-driver-<version>-windows-x86_64-setup.exe`). It presents real COM ports; the program that wants
+a modem opens the COM port and El-Modem never does. The driver connects each port to El-Modem through a
+named pipe, which El-Modem creates:
 
 ```text
 el-modem --serial-backend pipe --modems 1
 ```
 
-Terminals then connect to `COM3` (or whichever port the driver presents). No
-`--serial-device` is needed; the default pipe is `\\.\pipe\ElModemSerial`. A
-second port names its own pipe in the registry and is then passed to El-Modem as
-`--serial-device <name>`; see
-[running more than one port](WINDOWS_DRIVER.md#running-more-than-one-port).
+Terminals then open the port the driver presents (`COM3`, say). No `--serial-device` is needed: the first
+port's pipe is `\\.\pipe\ElModemSerial`, further ports use `ElModemSerial2`, `ElModemSerial3`, ..., and
+`--modems N` gives modem *n* the *n*-th pipe. `--serial-device ElModemSerial2` names one explicitly. The modem runs unprivileged and never installs
+or configures the driver.
 
-Once the compatible driver is installed, this backend needs no TCP redirector
-or peer COM port. See
-[installing the El-Modem virtual COM driver](WINDOWS_DRIVER.md) for build,
-certificate and install steps. The modem itself runs unprivileged and never
-installs or configures the driver.
+The pipe carries the full RS-232 interface, not just bytes: DTR, RTS, BREAK and the line settings reach
+El-Modem, and DCD, DSR, CTS, RI and BREAK reach the terminal. `&D`, `&C`, `&S` and `&K3` therefore behave as
+on a hardware external modem, and `RING` also pulses RI. With no El-Modem running, the port reads DCD, DSR,
+CTS and RI low and nothing answers. The dashboard ASCII terminal cannot attach to a pipe; open a terminal
+program on the COM port instead.
 
-Because the pipe carries bytes only, `&K1`/`&K3` have no effect here and
-`update_lines` is a no-op — RTS/CTS report as unknown rather than as a
-fabricated `False` the DCE would misread. Terminals see a modem that is always
-present (CTS, DSR and DCD asserted, RI idle). The dashboard ASCII terminal
-cannot attach to a pipe; open a terminal program on the COM port instead.
-
-**Current distribution status:** the separate driver is UMDF2 and test-signed,
-so it installs only where the WDK test certificate is trusted. Full
-installation instructions, including how to trust that certificate and how to
-remove it again afterwards, are in
-[WINDOWS_DRIVER.md](WINDOWS_DRIVER.md). A public signature is what removes the
-need for that step.
-
-Each modem needs an exclusive pipe endpoint. The supervisor rejects duplicate
-names after normalization (Windows pipe names are case insensitive). Changing
-the Python endpoint with `--serial-device OtherModem` also requires a driver
-configured for that same pipe. Multiple driver/modem pairs are not qualified.
+Each modem needs an exclusive pipe endpoint. The supervisor rejects duplicate names after normalization
+(Windows pipe names are case insensitive). Installing, several ports, uninstalling, how the driver is
+signed and what that means for the computer: [WINDOWS_DRIVER.md](WINDOWS_DRIVER.md).
 
 ## Windows: native COM backend
 

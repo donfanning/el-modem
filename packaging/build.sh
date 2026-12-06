@@ -17,7 +17,7 @@ if [ "${1:-}" = docker ]; then
       apt-get install -y -qq binutils curl ca-certificates build-essential >/dev/null 2>&1
       export CARGO_HOME=/tmp/cargo RUSTUP_HOME=/tmp/rustup PATH=/tmp/cargo/bin:$PATH
       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-      pip install -q numpy numba pyinstaller textual==0.89.1 maturin==1.9.4
+      pip install -q numpy numba pyinstaller textual==0.89.1 tomlkit==0.13.2 maturin==1.9.4
       CARGO_TARGET_DIR=/tmp/el-modem-iax-target maturin build --release --manifest-path native/iax/Cargo.toml --interpreter python -o /tmp/iax-wheel
       pip install -q --no-deps /tmp/iax-wheel/*.whl
       pyinstaller --noconfirm --distpath /out --workpath /tmp/el-modem-build packaging/el_modem.spec
@@ -44,7 +44,7 @@ elif [ "${1:-}" = docker-bookworm ] || [ "${1:-}" = docker-bookworm-optimized ] 
       /opt/el-modem-build/bin/python -m PyInstaller --noconfirm --distpath /out --workpath /tmp/el-modem-build packaging/el_modem.spec
     '
 else
-  python -m pip install numpy numba pyinstaller textual==0.89.1 maturin==1.9.4
+  python -m pip install numpy numba pyinstaller textual==0.89.1 tomlkit==0.13.2 maturin==1.9.4
   mkdir -p /tmp/el-modem-iax-wheel
   maturin build --release --manifest-path native/iax/Cargo.toml --interpreter "$(command -v python)" --out /tmp/el-modem-iax-wheel
   python -m pip install --no-deps /tmp/el-modem-iax-wheel/*.whl

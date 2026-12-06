@@ -75,6 +75,17 @@ class SipIncomingCallTests(unittest.TestCase):
             f"Content-Length: {len(sdp.encode())}\r\n\r\n{sdp}"
         ).encode()
 
+    def test_busied_out_modem_answers_busy_and_never_rings(self) -> None:
+        self.dce.feed(b"ATH1\r")
+        self.assertTrue(self.dce.busy_out)
+        self.server.busy = lambda: self.dce.busy_out
+        self.client.sendto(self._invite(), self.target)
+        _, start = self._recv()
+        self.assertTrue(start.startswith("SIP/2.0 486"), start)
+        self.assertFalse(self.dce.incoming_ringing)
+        self.dce.feed(b"ATH0\r")
+        self.assertFalse(self.dce.busy_out)
+
     def test_pcma_offer_is_answered_with_pcma_payload_type(self) -> None:
         self.client.sendto(self._invite("pcma"), self.target)
         while True:

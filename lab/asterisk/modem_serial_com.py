@@ -470,8 +470,12 @@ class ComSerial:
                     RTS=bool(status & MS_CTS_ON),
                     CTS=self._rts_asserted)
 
-    def update_lines(self, carrier, ring, ready, hardware, backlog=0, *, rts_flow=None, cts_flow=None):
+    def update_lines(self, carrier, ring, ready, hardware, backlog=0, *, rts_flow=None, cts_flow=None,
+                     dsr=None):
         """Drive DTR=carrier (peer DCD) and RTS=flow state (peer CTS).
+
+        ``dsr`` (``&S``) is accepted but has no pin here: the pair's DSR is
+        wired always-on at setup. The virtual COM driver drives it.
 
         ``ring`` is recorded for a future DCE-capable presenting driver;
         com0com static wiring has no independent RI pin, so there is no

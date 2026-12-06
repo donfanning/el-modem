@@ -110,6 +110,8 @@ class SipRegistration:
                 sock = _SharedSocket(shared_with, self)
             else:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                from udp_reset import no_udp_reset
+                no_udp_reset(sock)
                 sock.settimeout(0.5)
             try:
                 if shared_with is None:

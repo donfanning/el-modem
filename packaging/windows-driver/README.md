@@ -24,32 +24,54 @@ not copied. The resulting standalone project uses the existing WDK solution.
 The full MS-PL license is retained in `LICENSE` and copied to output.
 This component must not be described as part of the GPL-owned DSP core or
 covered by proprietary incorporation rights over Microsoft's code. It remains
-a separate driver communicating with the modem over a byte pipe.
+a separate driver communicating with the modem over a named pipe.
 
-Each port owns one pipe. With no override a port uses `\\.\pipe\ElModemSerial`,
-as it always has; a port can name its own pipe instead with a `REG_SZ` value
-`ElModemPipeName` in its own `Device Parameters` key, which is how more than one
-port reaches its own modem. A port that attaches to nothing does not simply
-fail: the stock sample's AT responder stays armed, so it answers `ATD` with
-`CONNECT` and no modem behind it. Every line the driver writes to its log in
-`Users/Public` names the pipe and the port, and a port sharing another port's
-name logs `CreateFile failed error=231` (`ERROR_PIPE_BUSY`).
+Each port owns one pipe. With no override a port uses `\\.\pipe\ElModemSerial`;
+a port can name its own pipe with a `REG_SZ` value `ElModemPipeName` in its own
+`Device Parameters` key, which is how more than one port reaches its own modem.
+`packaging/windows/drvinst` writes it before the port first starts.
 
-The driver also has local AT fallback when disconnected: AT responses alone
-cannot prove the Python modem was reached. Live probes have exchanged exact
-arbitrary binary vectors both ways through the real Python pipe backend, most
-recently two ports at once on separate names, byte-exact in both directions and
-with no bytes crossing between them. No modem call was involved.
+The pipe speaks protocol version 2 ([PROTOCOL.md](PROTOCOL.md)): a message-mode
+pipe that carries data and the full RS-232 interface of an external modem.
+DTR, RTS, BREAK, the line settings and port open/close go to El-Modem; DCD,
+DSR, CTS, RI and BREAK come back. The driver implements what a UART driver does
+with them:
 
-Further driver review is needed before a binary distribution: synchronous pipe
-writes and close paths, ring-buffer concurrency, shutdown after the two-second
-thread wait are not qualified by that byte probe. Constant modem-signal behavior
-is no longer on that list: a separate probe against the installed driver measured
-it - CTS/DSR/RLSD asserted and RI idle by design, DTR/RTS answered truthfully by
-`IOCTL_SERIAL_GET_DTRRTS`, and a DTR cycle or a break does not disturb the byte
-path. That is one host, and the pipe protocol still carries no signal lines.
-The diagnostic log in Users/Public contains event codes/byte counts;
-it is not a substitute for bounded structured diagnostics.
+- `GET_MODEMSTATUS` reports El-Modem's lines;
+- `WAIT_ON_MASK` completes on `EV_RLSD`, `EV_RING`, `EV_CTS`, `EV_DSR`,
+  `EV_BREAK`, `EV_RXCHAR`, `EV_RXFLAG` and `EV_TXEMPTY`;
+- `SET_HANDFLOW` is honoured: CTS/DSR/DCD output flow control holds writes,
+  RTS/DTR handshake drops the line when the receive buffer fills, XON/XOFF
+  auto-transmit and auto-receive work;
+- reads follow `SERIAL_TIMEOUTS` exactly (total, interval, and both
+  immediate-return forms);
+- `GET_COMMSTATUS` reports real queue sizes, hold reasons and errors;
+- the port is exclusive, and every port has its own state, buffer and timers.
+
+The receive buffer is never overrun. The pipe is read only while a whole
+message fits, so a slow application stalls El-Modem's writes instead of losing
+bytes.
+
+With no El-Modem on the pipe the port is a COM port with nothing on its cable:
+DCD, DSR, CTS and RI read low, and written bytes go nowhere unless output flow
+control holds them. The sample's built-in AT responder is gone, so nothing
+answers `ATD` with `CONNECT` when no modem is there.
+
+Diagnostics go to ETW (TraceLogging), not to a file. The provider is
+`ElModem.VirtualCom`, `{cd605cb3-abe3-51ce-aac9-7b5287b434b3}`; the GUID is
+derived from the name, so tools that take a provider name find it. Every event
+names its port and pipe. Nothing is recorded unless a trace session is started:
+
+```text
+logman start vcom -p {cd605cb3-abe3-51ce-aac9-7b5287b434b3} -o vcom.etl -ets
+logman stop vcom -ets
+tracerpt vcom.etl -of CSV
+```
+
+To change the driver, edit a tree produced by `prepare_source.py`, then run
+`python packaging/windows-driver/make_overlay.py <tree>`. It rewrites
+`overlay.patch` and the manifest's result hashes, and proves the round trip
+by reconstructing into a fresh directory and comparing every file.
 
 ## Build and signing
 
@@ -58,24 +80,27 @@ installed. Network access fetches only the pinned baseline files. The destinatio
 must not already exist. Every baseline and resulting source file is hash-checked;
 a partial or failed reconstruction does not report PASS.
 
-On Windows, install Visual Studio 2022 and the matching Windows SDK/WDK, then
-run from a developer shell in the reconstructed directory:
+To build the whole unsigned bundle (driver, `elmodem-drvinst.exe`, licenses, `SHA256SUMS`):
 
 ```powershell
-msbuild VirtualSerial.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64
+packaging\windows-driver\build_driver.ps1 -Out build\windows-driver
 ```
 
-CI verifies source reconstruction, not a WDK compile or driver installation.
-The current overlay has also been manually reconstructed, built with the EWDK,
-test-signed, installed and exercised on one Windows 11 x64 host; the installed
-DLL matched the signed build, and one- and two-port byte routing passed. This
-does not qualify other hosts or Windows builds, a publicly signed package,
-three or more ports, or broader driver concurrency and shutdown behavior. See
-[Windows driver instructions](../../docs/WINDOWS_DRIVER.md) for the measured
-scope. A rebuild is not expected to be byte-identical to anyone else's: two
-builds of byte-identical source were measured to differ in the PE timestamp and
-debug-directory regions, so compare sources rather than binary hashes.
-Use your own local development test certificate; no project private key or
-certificate is published here. Test-signed packages require explicit machine
-trust and applicable Windows test policy. See [Windows driver instructions](../../docs/WINDOWS_DRIVER.md)
-for installation helpers and the remaining qualification limits.
+It needs Visual Studio 2022 17.11+ (or Build Tools) with the C++ x64 tools and the Windows Driver Kit
+component, Python 3 and Git. The WDK and SDK themselves come from NuGet, pinned in
+`nuget/packages.config` (10.0.26100.6584, the kit the driver was qualified with), and `nuget.exe` is
+pinned by SHA-256. The script fails if any installed Windows Kit reaches the compiler's include path, and
+if the bundle contains a catalog, certificate or key. The `windows-driver` workflow runs it on
+`windows-2025`, which has no standalone WDK, and checks that `overlay.patch` regenerates to exactly
+itself.
+
+CI builds the bundle; it does not install the driver. `build_driver_installer.ps1 -Bundle <bundle>
+-Version <v> -Out <dir>` checks the bundle against its `SHA256SUMS` and compiles the separate installer,
+`el-modem-driver.iss`, which runs `elmodem-drvinst install --ports N` and, on uninstall,
+`elmodem-drvinst remove`. Installation is qualified in clean VMs (`lab/windows-installer/clean-vm`):
+Windows 11 24H2 and Windows 10 22H2, Secure Boot on, test signing off, Memory Integrity on, including
+under UMDF Verifier. A rebuild is not expected to be byte-identical to anyone else's: two builds of
+byte-identical source were measured to differ in the PE timestamp and debug-directory regions, so compare
+sources rather than binary hashes. No project certificate or signing key exists: the bundle is signed on
+the machine that installs it, by a certificate whose key is deleted straight after
+([how, and what it costs](../../docs/WINDOWS_DRIVER.md#how-the-driver-is-signed-and-what-that-means-for-this-computer)).
