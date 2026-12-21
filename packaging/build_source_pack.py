@@ -15,6 +15,7 @@ Inputs:
   --apt-uris FILE      `apt-get --print-uris source --download-only PKG=VERSION` output from a matching Ubuntu
 """
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -120,6 +121,8 @@ class Pack:
         self.records = []
 
     def write(self, name, data, **record):
+        if any(r['file'] == name for r in self.records):
+            raise ValueError('written twice: ' + name)
         path = self.out / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -323,21 +326,32 @@ def add_rust_standard_library(pack, version, commit):
 def add_driver_baseline(pack, tagged):
     """The pinned Microsoft sample the Windows driver's overlay applies to."""
     manifest = json.loads(tagged['packaging/windows-driver/source-manifest.json'])
+    file = f'upstream/windows-driver-samples/VirtualSerial2-{manifest["revision"][:8]}.tar.gz'
+    members = {}
+    names = {f'{manifest["subdirectory"]}/{n}': h for n, h in manifest['upstream_files'].items()}
+    for name, expected in {**names, 'LICENSE': None}.items():
+        data = fetch(f'https://raw.githubusercontent.com/microsoft/Windows-driver-samples/{manifest["revision"]}/{name}')
+        if expected:
+            text = data.decode('utf-16' if data[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig')
+            text = text.replace('\r\n', '\n')                          # as prepare_source.normalized()
+            normal = (text if text.endswith('\n') else text + '\n').encode()
+            if digest(normal) != expected:
+                raise ValueError('Microsoft sample differs from the pinned manifest: ' + name)
+        members[f'Windows-driver-samples-{manifest["revision"][:8]}/{name}'] = data
+    carried = next((r for r in pack.records if r['file'] == file), None)
+    if carried is not None:                                 # reused from the previous pack: must hold the same files
+        with tarfile.open(pack.out / file) as bundle:
+            held = {m.name: bundle.extractfile(m).read() for m in bundle if m.isfile()}
+        if held != members:
+            raise ValueError('the previous pack\'s driver baseline differs from the pinned manifest: ' + file)
+        return
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w:gz') as bundle:
-        names = {f'{manifest["subdirectory"]}/{n}': h for n, h in manifest['upstream_files'].items()}
-        for name, expected in {**names, 'LICENSE': None}.items():
-            data = fetch(f'https://raw.githubusercontent.com/microsoft/Windows-driver-samples/{manifest["revision"]}/{name}')
-            if expected:
-                text = data.decode('utf-16' if data[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig')
-                text = text.replace('\r\n', '\n')                      # as prepare_source.normalized()
-                normal = (text if text.endswith('\n') else text + '\n').encode()
-                if digest(normal) != expected:
-                    raise ValueError('Microsoft sample differs from the pinned manifest: ' + name)
-            info = tarfile.TarInfo(f'Windows-driver-samples-{manifest["revision"][:8]}/{name}')
+    with gzip.GzipFile(fileobj=buffer, mode='wb', mtime=0) as packed, tarfile.open(fileobj=packed, mode='w') as bundle:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
             info.size = len(data)
             bundle.addfile(info, io.BytesIO(data))
-    pack.write(f'upstream/windows-driver-samples/VirtualSerial2-{manifest["revision"][:8]}.tar.gz', buffer.getvalue(),
+    pack.write(file, buffer.getvalue(),
                package='windows-driver-samples', version=manifest['revision'], targets=['windows-driver'],
                url=f'https://github.com/microsoft/Windows-driver-samples/tree/{manifest["revision"]}',
                verification="files match the release tag's source manifest", status='CHECKSUM_VERIFIED')
