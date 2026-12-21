@@ -96,7 +96,7 @@ def needed(release):
         add(('cpython', 'cpython', inv['python'].split()[0]), target)
         for package in inv['system_packages'].values():
             _binary, source, version = package['version_and_source'].split()
-            add(('ubuntu', source, version), target)
+            add(('rpm' if package.get('format') == 'rpm' else 'ubuntu', source, version), target)
         for crate in (rust or {}).get('packages', ()):
             add(('crate', crate['name'], crate['version']), target)
     return need
@@ -224,6 +224,47 @@ def add_ubuntu(pack, name, version, targets, uris):
             raise ValueError('source descriptor mismatch: ' + file)
 
 
+def add_rpm(pack, name, version, targets, verified):
+    """A source RPM fetched by fetch_rpm_sources.py inside the build distribution, whose signature rpm -K checked."""
+    file = f'{name}-{version}.src.rpm'
+    if pack.reuse(f'rpm/{file}', targets):
+        return
+    record = verified.get(file)
+    if record is None:
+        raise ValueError(f'{file} is not among the signature-checked source RPMs (run fetch_rpm_sources.py)')
+    data = (verified['__dir__'] / file).read_bytes()
+    if digest(data) != record['sha256']:
+        raise ValueError('source RPM changed after its signature check: ' + file)
+    pack.write(f'rpm/{file}', data, package=name, version=version, targets=sorted(targets), url=record.get('url'),
+               verification=record['verification'], status='SIGNATURE_VERIFIED')
+
+
+def read_rpm_sources(directory, release=None, sums=None):
+    """{file: record} from fetch_rpm_sources.py's VERIFIED.json, which the Linux CI job wrote beside the build it
+    checked; empty without a directory. With the release, the file must belong to the Linux archive in it."""
+    if directory is None:
+        return {}
+    verified = json.loads((directory / 'VERIFIED.json').read_text())
+    binding, sources = verified['binding'], verified['sources']
+    if release is not None:
+        manifest = release['linux-x86_64'][3]
+        if binding.get('executable_sha256') != manifest.get('artifact_sha256'):
+            raise ValueError('source RPMs were checked for a different Linux executable')
+        if binding.get('revision') is None or binding.get('revision') != manifest.get('source_revision'):
+            raise ValueError('source RPMs were checked for a different revision')
+        archives = [name for name in sums if name.endswith('-linux-x86_64.zip')]
+        if len(archives) != 1 or binding.get('archive') != archives[0] or not binding.get('archive_sha256') \
+                or binding['archive_sha256'] != sums[archives[0]]:
+            raise ValueError('source RPMs are not bound to the released Linux archive')
+        inventory = manifest.get('files', {}).get('third-party/inventory.json', {}).get('sha256')
+        if inventory is None or binding.get('inventory_sha256') != inventory:
+            raise ValueError('source RPMs were checked against a different inventory')
+    for file in sources:
+        if PurePosixPath(file).name != file or not file.endswith('.src.rpm'):
+            raise ValueError('unsafe source RPM name: ' + file)
+    return dict(sources, __dir__=directory)
+
+
 def add_application(pack, repo, tag, release):
     """The tagged source in Git's LF form and, for Windows, the CRLF form its builder checked out."""
     def git(*a):
@@ -313,14 +354,33 @@ def notices_from(path):
                     yield str(name), bundle.extractfile(member).read()
 
 
+def system_notices(directory, sums):
+    """{target: {path: bytes}}: the system package licence files each released archive carries."""
+    out = {}
+    for name in sums:
+        name = name.lstrip('*')
+        target = next((t for t in ALL if name.endswith(t + '.zip')), None)
+        if target is None:
+            continue
+        with zipfile.ZipFile(directory / name) as z:
+            for member in z.namelist():
+                parts = member.split('/')
+                if parts[1:4] == ['third-party', 'licenses', 'system-packages'] and not member.endswith('/'):
+                    out.setdefault(target, {})['/'.join(parts[4:])] = z.read(member)
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ('release', 'previous', 'previous-notices', 'previous-release', 'repo', 'apt-uris', 'readme', 'out'):
+    for name in ('release', 'previous', 'previous-notices', 'previous-release', 'repo', 'readme', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--apt-uris', type=Path, help='`apt-get --print-uris source` output (needed for Ubuntu packages)')
     parser.add_argument('--tag', required=True)
     parser.add_argument('--rust', nargs=2, metavar=('VERSION', 'COMMIT'), required=True,
                         help='from `strings` on the extension: "rustc version ..." and the /rustc/<commit> paths')
     parser.add_argument('--version', required=True)
+    parser.add_argument('--rpm-sources', type=Path,
+                        help='source RPMs from fetch_rpm_sources.py (needed when a build ran on an RPM distribution)')
     args = parser.parse_args()
     root = args.out / 'source'
     if root.exists():
@@ -328,8 +388,10 @@ def main():
     release, sums = read_release(args.release)
     check_numeric_unchanged(release, read_release(args.previous_release)[0])
     uris = [(m[1], m[2], m[3], m[4], m[5]) for m in
-            re.finditer(r"^'([^']+)' (\S+) (\d+) (SHA256|SHA512):([0-9a-f]+)$", args.apt_uris.read_text(), re.M)]
+            re.finditer(r"^'([^']+)' (\S+) (\d+) (SHA256|SHA512):([0-9a-f]+)$",
+                        args.apt_uris.read_text() if args.apt_uris else '', re.M)]
     pack = Pack(root, args.previous)
+    rpm_sources = read_rpm_sources(args.rpm_sources, release, {k.lstrip('*'): v for k, v in sums.items()})
     revision, bindings, tagged = add_application(pack, args.repo, args.tag, release)
     lock = {(p['name'], p['version']): p['checksum'] for p in
             tomllib.loads(tagged['native/iax/Cargo.lock'].decode())['package'] if 'checksum' in p}
@@ -342,6 +404,8 @@ def main():
             add_cpython(pack, version, targets)
         elif kind == 'ubuntu':
             add_ubuntu(pack, name, version, targets, uris)
+        elif kind == 'rpm':
+            add_rpm(pack, name, version, targets, rpm_sources)
         else:
             add_crate(pack, name, version, targets, lock)
     for name, record in pack.old.items():
@@ -369,6 +433,9 @@ def main():
         if parts[0] == 'component-notices' and canon(parts[1]) + '/' + parts[2] not in kept:
             continue                                                  # a component version this release does not use
         files[name] = path.read_bytes()
+    for target, files_in in system_notices(args.release, sums).items():   # source RPMs are not unpacked
+        for name, data in files_in.items():
+            files[f'system-notices/{target}/{name}'] = data
     for record in pack.records:
         if record['file'] in pack.old or record['file'].startswith('application/'):
             continue

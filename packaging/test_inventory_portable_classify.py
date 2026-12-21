@@ -1,5 +1,5 @@
 import unittest
-from inventory_portable import is_native, is_notice, project_license_notice
+from inventory_portable import is_native, is_notice, parse_source_rpm, project_license_notice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -35,6 +35,14 @@ class Classify(unittest.TestCase):
             self.assertIsNone(project_license_notice('el-modem-iax', 'MIT', root))
             license_file.unlink()
             self.assertIsNone(project_license_notice('el-modem-iax', 'AGPL-3.0-or-later', root))
+
+
+    def test_source_rpm_names(self):
+        self.assertEqual(parse_source_rpm('bzip2-1.0.6-26.el8.src.rpm'), ('bzip2', '1.0.6-26.el8'))
+        self.assertEqual(parse_source_rpm('python3.11-3.11.13-2.el8_10.src.rpm'), ('python3.11', '3.11.13-2.el8_10'))
+        self.assertEqual(parse_source_rpm('util-linux-2.32.1-46.el8.src.rpm'), ('util-linux', '2.32.1-46.el8'))
+        for name in ('(none)', 'bzip2-1.0.6-26.el8.x86_64.rpm', 'bzip2.src.rpm', '-1-2.src.rpm'):
+            self.assertIsNone(parse_source_rpm(name), name)
 
 
 if __name__ == '__main__':

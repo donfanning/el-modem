@@ -35,6 +35,57 @@ class SourcePackTests(unittest.TestCase):
             ('pypi', 'pyinstaller-hooks-contrib', '2026.10'), ('ubuntu', 'zlib', '1:1.3-2')])
         self.assertTrue(all(len(t) == 4 for t in need.values()))
 
+    def test_rpm_system_packages_need_their_source_rpm(self):
+        rel = release()
+        for target in tool.ALL:
+            rel[target][0]['system_packages'] = {'bzip2-libs': dict(
+                format='rpm', version_and_source='1.0.6-26.el8 bzip2 1.0.6-26.el8', source_rpm='bzip2-1.0.6-26.el8.src.rpm')}
+        need = tool.needed(rel)
+        self.assertIn(('rpm', 'bzip2', '1.0.6-26.el8'), need)
+        self.assertNotIn(('ubuntu', 'bzip2', '1.0.6-26.el8'), need)
+
+    def test_a_source_rpm_must_be_signature_checked_and_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            (temp / 'prev').mkdir()
+            (temp / 'prev' / 'source-status.json').write_text('{"sources": []}')
+            (temp / 'rpms').mkdir()
+            data = b'source rpm bytes'
+            (temp / 'rpms' / 'bzip2-1.0.6-26.el8.src.rpm').write_bytes(data)
+            good = dict(executable_sha256='e' * 64, revision='a' * 40, inventory_sha256='c' * 64,
+                        archive='el-modem-1.0.0-linux-x86_64.zip', archive_sha256='f' * 64)
+            sources = {'bzip2-1.0.6-26.el8.src.rpm': dict(
+                sha256=hashlib.sha256(data).hexdigest(), verification='rpm -K OK', url=None)}
+
+            def bound(**change):
+                binding = {k: v for k, v in dict(good, **change).items() if v is not None}
+                (temp / 'rpms' / 'VERIFIED.json').write_text(json.dumps(dict(binding=binding, sources=sources)))
+                return temp / 'rpms'
+            manifest = dict(artifact_sha256='e' * 64, source_revision='a' * 40,
+                            files={'third-party/inventory.json': dict(sha256='c' * 64)})
+            linux = {t: ({}, None, '', manifest) for t in tool.ALL}
+            sums = {'el-modem-1.0.0-linux-x86_64.zip': 'f' * 64, 'el-modem-1.0.0-windows-x86_64.zip': 'b' * 64}
+            for change, error in ((dict(executable_sha256='0' * 64), 'different Linux executable'),
+                                  (dict(revision='0' * 40), 'different revision'),
+                                  (dict(revision=None), 'different revision'),
+                                  (dict(archive='el-modem-1.0.0-windows-x86_64.zip', archive_sha256='b' * 64), 'Linux archive'),
+                                  (dict(archive=None, archive_sha256=None), 'Linux archive'),
+                                  (dict(archive_sha256='0' * 64), 'Linux archive'),
+                                  (dict(inventory_sha256='0' * 64), 'different inventory'),
+                                  (dict(inventory_sha256=None), 'different inventory')):
+                with self.assertRaisesRegex(ValueError, error, msg=str(change)):
+                    tool.read_rpm_sources(bound(**change), linux, sums)
+            verified = tool.read_rpm_sources(bound(), linux, sums)
+            pack = tool.Pack(temp / 'out', temp / 'prev')
+            with self.assertRaisesRegex(ValueError, 'signature-checked'):
+                tool.add_rpm(pack, 'zlib', '1.2.11-25.el8', {'linux-x86_64'}, verified)
+            tool.add_rpm(pack, 'bzip2', '1.0.6-26.el8', {'linux-x86_64'}, verified)
+            self.assertEqual(pack.records[0]['status'], 'SIGNATURE_VERIFIED')
+            self.assertEqual((temp / 'out' / 'rpm' / 'bzip2-1.0.6-26.el8.src.rpm').read_bytes(), data)
+            (temp / 'rpms' / 'bzip2-1.0.6-26.el8.src.rpm').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'changed after'):
+                tool.add_rpm(tool.Pack(temp / 'out2', temp / 'prev'), 'bzip2', '1.0.6-26.el8', {'linux-x86_64'}, verified)
+
     def test_an_unpinned_build_tool_is_an_error(self):
         with self.assertRaisesRegex(ValueError, 'maturin'):
             tool.needed(release(pins='pyinstaller==6.16.0\npyinstaller-hooks-contrib==2026.10\n'))

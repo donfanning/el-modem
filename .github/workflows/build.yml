@@ -117,7 +117,7 @@ jobs:
       - name: Build tools and Python 3.11 in the AlmaLinux 8 container
         if: matrix.container != ''
         run: |
-          dnf install -y -q python3.11 python3.11-devel python3.11-pip gcc gcc-c++ make binutils git curl findutils which
+          dnf install -y -q python3.11 python3.11-devel python3.11-pip gcc gcc-c++ make binutils git curl findutils which dnf-plugins-core gnupg2
           python3.11 -m venv /opt/el-modem-python
           echo /opt/el-modem-python/bin >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
@@ -221,6 +221,17 @@ jobs:
           python packaging/inventory_rust.py native/iax/Cargo.toml candidate-notices/rust
           python packaging/package_native_candidate.py "$exe" "build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip" --target "$CANDIDATE_TARGET" --version "$CANDIDATE_VERSION" --revision "$CANDIDATE_REVISION"
           python packaging/candidate_transport.py "build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip" "encrypted-candidates/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip.age"
+      - name: Source RPMs of the bundled AlmaLinux libraries (fetched now, while the repositories carry them)
+        if: inputs.candidate_recipient != '' && matrix.container != ''
+        env:
+          CANDIDATE_RECIPIENT: ${{ inputs.candidate_recipient }}
+          CANDIDATE_REVISION: ${{ github.sha }}
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+        run: |
+          zip="build/el-modem-${CANDIDATE_VERSION}-linux-x86_64.zip"
+          python packaging/fetch_rpm_sources.py candidate-notices/inventory.json build/rpm-sources --revision "$CANDIDATE_REVISION" --archive "$zip"
+          tar -C build -cf "build/el-modem-${CANDIDATE_VERSION}-linux-x86_64-rpm-sources.tar" rpm-sources
+          python packaging/candidate_transport.py "build/el-modem-${CANDIDATE_VERSION}-linux-x86_64-rpm-sources.tar" "encrypted-candidates/el-modem-${CANDIDATE_VERSION}-linux-x86_64-rpm-sources.tar.age"
       - name: Windows installer (downloads the Microsoft runtime at install time)
         if: inputs.candidate_recipient != '' && runner.os == 'Windows'
         shell: pwsh

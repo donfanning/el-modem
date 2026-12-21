@@ -40,19 +40,11 @@ El-Modem is a modem made entirely of software, for Linux, Windows and macOS. It 
 
 ## Quick start
 
-### 1. Say hello, no phone required
+### 1. Get an OK
 
-[Download and unpack the build for your OS](https://github.com/donfanning/el-modem/releases), then run the offline check from the folder you unpacked. It sends test data through the modem locally, with no network, serial port or phone account.
+[Download and unpack the build for your OS](https://github.com/donfanning/el-modem/releases), then work from the folder you unpacked.
 
-```sh
-./el-modem --self-test-payload
-```
-
-Look for `"status": "PASS"` near the top of the report. That means the local checks passed. A live call is a separate test.
-
-Every command in this Quick start is written for Linux and macOS as `./el-modem`. In Windows PowerShell, run `.\el-modem.exe` instead, for example `.\el-modem.exe --self-test-payload`.
-
-### 2. Get an OK
+Every command in this Quick start is written for Linux and macOS as `./el-modem`. In Windows PowerShell, run `.\el-modem.exe` instead, for example `.\el-modem.exe setup`.
 
 **Windows users** can use TCP without a driver. If you want a COM port, install the optional El-Modem Virtual COM Driver from the same release before setup. The installer signs the driver locally. Read [how driver signing works](docs/WINDOWS_DRIVER.md#how-the-driver-is-signed-and-what-that-means-for-this-computer) before installing.
 
@@ -85,14 +77,14 @@ OK
 
 Congratulations. You have a modem. Try `ATI3` for the version or `ATI4` for the current settings. The built-in terminal shows plain ASCII, so for ANSI art, CP437 characters and file transfers use a terminal program such as SyncTERM.
 
-### 3. Call a BBS
+### 2. Call a BBS
 
 Connect your terminal program to El-Modem's serial port, then dial.
 
 <details>
 <summary>SyncTERM over TCP (tested on Linux)</summary>
 
-Set the modem's port type to `tcp` (see step 2). In SyncTERM, create a **Raw** connection to `127.0.0.1`, port `9100` for the first modem. Leave flow control at **RTS/CTS**.
+Set the modem's port type to `tcp` (see step 1). In SyncTERM, create a **Raw** connection to `127.0.0.1`, port `9100` for the first modem. Leave flow control at **RTS/CTS**.
 
 </details>
 

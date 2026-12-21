@@ -39,6 +39,13 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(data.read('el-modem-0.1.0-rc1-linux-x86_64/docs/REDISTRIBUTION.md'),b'original documentation')
                     self.assertNotIn('not cleared for public binary redistribution',readme)
                     self.assertNotIn('IAX calling\nis not implemented',readme)
+                    self.assertIn('El-Modem Virtual COM Driver',readme)
+                release=root/'release.zip'
+                assemble(exe,root,reports,notices,release,'linux-x86_64','1.0.0','a'*40)
+                with zipfile.ZipFile(release) as data:
+                    readme=data.read('el-modem-1.0.0-linux-x86_64/README.txt').decode()
+                    self.assertIn('Release build.',readme)
+                    self.assertNotIn('pre-release',readme)
                 with self.assertRaises(ValueError):pack(archive)
                 with self.assertRaises(ValueError):pack(root/'wrong.zip','windows-x86_64')
                 exe.write_bytes(b'different executable')

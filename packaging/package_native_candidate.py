@@ -46,17 +46,19 @@ def assemble(executable,root,reports,notices,output,target,version,revision):
         if path.is_file():add('third-party/'+str(path.relative_to(notices)).replace('\\','/'),path)
     windows_note=('REQUIRES the free Microsoft Visual C++ Redistributable 2015-2022 (x64); Microsoft\n'
         'runtime DLLs are deliberately not bundled.\n') if target.startswith('windows') else ''
-    files['README.txt']=(f'El-Modem {version} for {target}\n\n'+windows_note+
-        'Experimental pre-release build; not a stable release.\n'
+    status=('Experimental pre-release build; not a stable release.\n' if re.search(r'-rc\d+$',version) else
+            'Release build.\n')
+    files['README.txt']=(f'El-Modem {version} for {target}\n\n'+windows_note+status+
         'Source provenance and redistribution limits remain documented in\n'
         'docs/REDISTRIBUTION.md; no stable or commercial clearance is implied.\n'
         'Run el-modem (el-modem.exe on Windows) in a terminal for the dashboard.\n'
         'Linux defaults to the separately installed serialsim driver; use\n'
         '--serial-backend pty or tcp if that driver is unavailable. macOS\n'
-        'defaults to PTY; Windows defaults to TCP, with an optional native\n'
-        'COM backend (--serial-backend com) against a separately installed\n'
-        'com0com pair, or a virtual COM/TCP bridge for COM applications.\n'
-        'No virtual COM driver is bundled.\n'
+        'defaults to PTY; Windows defaults to TCP. For real COM ports on\n'
+        'Windows, install the separate El-Modem Virtual COM Driver\n'
+        '(el-modem-driver-VERSION-windows-x86_64-setup.exe from the same\n'
+        'release); el-modem setup then gives each modem a COM port (pipe\n'
+        'backend). --serial-backend com against a com0com pair also works.\n'
         'Configure SIP in the dashboard/Hayes settings; no accounts supplied.\n'
         'LAPM is enabled, compression/echo cancellation disabled. IAX2 calling\n'
         'uses UDP and G.711 u-law; local Asterisk is qualified, but external\n'

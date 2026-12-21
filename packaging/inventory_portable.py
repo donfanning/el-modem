@@ -44,6 +44,62 @@ def project_license_notice(name, license_expression, project_root):
     return None
 
 
+def parse_source_rpm(source_rpm):
+    """('bzip2', '1.0.6-26.el8') from 'bzip2-1.0.6-26.el8.src.rpm'; None if it is not a source RPM name."""
+    if not source_rpm.endswith('.src.rpm'):return None
+    parts=source_rpm[:-len('.src.rpm')].rsplit('-',2)
+    if len(parts)!=3 or not all(parts):return None
+    return parts[0],parts[1]+'-'+parts[2]
+
+
+def rpm_owners(path):
+    """[(package, version-release, source rpm, license)] of the RPM packages that own path; [] without rpm."""
+    if not shutil.which('rpm'):return []
+    query=subprocess.run(['rpm','-qf','--qf','%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{LICENSE}\n',str(path)],
+                         capture_output=True,text=True)
+    if query.returncode!=0:return []
+    owners=[]
+    for line in query.stdout.splitlines():
+        fields=line.split('\t')
+        if len(fields)==4 and parse_source_rpm(fields[2]):owners.append(tuple(fields))
+    return owners
+
+
+# Packages that ship no licence file of their own, and the reviewed sibling (built from the same source RPM) whose
+# files cover them, with the files that must be there. libstdc++ and libgomp are GPLv3 with the GCC Runtime
+# Library Exception (https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html); ncurses is MIT-style.
+REVIEWED_NOTICE_SIBLINGS={
+    'libstdc++':('libgcc',{'COPYING3','COPYING.RUNTIME'}),
+    'libgomp':('libgcc',{'COPYING3','COPYING.RUNTIME'}),
+    'ncurses-libs':('ncurses-base',{'COPYING'}),
+}
+
+
+def rpm_package_files(name,option):
+    query=subprocess.run(['rpm',option,name],capture_output=True,text=True)
+    found=[Path(line) for line in query.stdout.splitlines() if line.startswith('/')]
+    if option=='-qd':found=[f for f in found if is_notice(f.name)]
+    return [f for f in found if f.is_file()]
+
+
+def rpm_license_files(package,source_rpm=None):
+    """(files, provider, reason): the package's %license files (rpm -qL), else its COPYING/LICENSE documentation
+    files, else, for a package in REVIEWED_NOTICE_SIBLINGS only, its reviewed sibling's %license files when that
+    sibling is installed from the same source RPM and has every required file. ([], None, reason) otherwise."""
+    for option,reason in (('-qL','own %license files'),('-qd','own licence-named documentation')):
+        files=rpm_package_files(package,option)
+        if files:return files,package,reason
+    if package not in REVIEWED_NOTICE_SIBLINGS:return [],None,'no licence file in the package'
+    sibling,required=REVIEWED_NOTICE_SIBLINGS[package]
+    query=subprocess.run(['rpm','-q','--qf','%{SOURCERPM}',sibling],capture_output=True,text=True)
+    if query.returncode!=0 or query.stdout.strip()!=source_rpm:
+        return [],None,f'reviewed sibling {sibling} not installed from {source_rpm}'
+    files=rpm_package_files(sibling,'-qL')
+    missing=required-{f.name for f in files}
+    if missing:return [],None,f'reviewed sibling {sibling} lacks '+', '.join(sorted(missing))
+    return files,sibling,f'reviewed same-source sibling {sibling} ({", ".join(sorted(required))} required)'
+
+
 def inventory(executable,output,lineage=None):
     from PyInstaller.archive.readers import CArchiveReader
 
@@ -143,6 +199,23 @@ def inventory(executable,output,lineage=None):
                                 relative=Path('system-packages')/package.replace(':','_')/'copyright'
                                 notice(notice_path,owner,relative)
                                 system_packages[package]=dict(version_and_source=version.stdout.strip(),notice=str(Path('licenses')/relative) if notice_path.is_file() else None)
+            # RPM systems (the Linux build runs on AlmaLinux 8 for its older glibc): the same record from rpm.
+            for input_path in dict.fromkeys((source,source.resolve())):
+                for package,version,source_rpm,license_name in rpm_owners(input_path):
+                    owner='RPM '+package
+                    if owner not in owners:owners.append(owner)
+                    if package not in system_packages:
+                        source_name,source_version=parse_source_rpm(source_rpm)
+                        paths=[];provenance=[]
+                        files,provider,reason=rpm_license_files(package,source_rpm)
+                        for file in files:
+                            relative=Path('system-packages')/package/file.name
+                            notice(file,owner,relative);paths.append(str(Path('licenses')/relative))
+                            provenance.append(dict(path=str(Path('licenses')/relative),source_file=str(file),
+                                                   sha256=sha(file.read_bytes())))
+                        system_packages[package]=dict(format='rpm',version_and_source=f'{version} {source_name} {source_version}',
+                            source_rpm=source_rpm,license=license_name,notice=paths[0] if paths else None,notices=paths,
+                            notice_provider=provider,notice_reason=reason,notice_files=provenance)
             processed.append(dict(source_file=str(source),source_sha256=record['source_sha256'],processed_sha256=digest,
                 providers=sorted(set(owners)),transformed=record['source_sha256']!=digest,
                 evidence='recorded actual PyInstaller processing result matches extracted bytes; builder input unchanged'))
@@ -158,6 +231,7 @@ def inventory(executable,output,lineage=None):
     gaps+=['unattributed Python root: '+root for root in unattributed]
     gaps+=['native attribution unresolved: '+row['name'] for row in libraries if not row['exact_builder_matches'] and not any(item['providers'] for item in row['processing_lineage'])]
     gaps+=['installed notice missing: '+row['name'] for row in records if not row['notices']]
+    gaps+=['system package notice missing: '+name for name,row in system_packages.items() if not row.get('notice')]
     if not any(row['component']=='CPython' for row in notices):gaps.append('CPython license not located in builder')
     report=dict(schema=1,status='REVIEW_REQUIRED',artifact_sha256=sha(executable.read_bytes()),system=platform.system(),machine=platform.machine(),python=sys.version,
         build_manifest=manifest,system_packages=system_packages,python_distributions=records,native_libraries=libraries,data_files=data_files,notices=notices,review_gaps=gaps,
@@ -166,7 +240,12 @@ def inventory(executable,output,lineage=None):
                 'Wheel/compiler static dependencies and host libraries require separate review.',
                 'Processing lineage identifies builder package providers, not copyright ownership or permission.'])
     (output/'inventory.json').write_text(json.dumps(report,indent=2)+'\n')
-    (output/'THIRD_PARTY_NOTICES.md').write_text('# Candidate third-party notices\n\nReview required; this is not redistribution clearance.\n\n'+''.join(f"- {row['name']} {row['version']}: "+', '.join('['+Path(path).name+']('+path+')' for path in row['notices'])+'\n' for row in records))
+    system_rows=''.join(f"- {name} {row['version_and_source'].split()[0]} ({row.get('license') or 'licence in notices'}"
+        +(f"; notices from {row['notice_provider']}" if row.get('notice_provider') not in (None,name) else '')+'): '
+        +', '.join('['+Path(path).name+']('+path+')' for path in row.get('notices') or [row['notice']] if path)+'\n'
+        for name,row in sorted(system_packages.items()))
+    (output/'THIRD_PARTY_NOTICES.md').write_text('# Candidate third-party notices\n\nReview required; this is not redistribution clearance.\n\n'+''.join(f"- {row['name']} {row['version']}: "+', '.join('['+Path(path).name+']('+path+')' for path in row['notices'])+'\n' for row in records)
+        +('\n## System libraries\n\n'+system_rows if system_rows else ''))
     return report
 
 

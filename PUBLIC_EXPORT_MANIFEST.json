@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "baseline_private_source_commit": "35f7635b4adc2aec030d6304c0fc69b37a9aa299",
-  "public_base_revision": "c98b4a3132bfc3aecdbd446d1953b873e17393c0",
+  "public_base_revision": "fd3610e1b17641355d30f8d499b23e80eff7da9f",
   "scope": "Current regular tracked public files; manifest itself excluded. Base revisions are historical anchors, not claims that changed files were built at those revisions.",
   "files": {
     ".gitattributes": {
@@ -9,7 +9,7 @@
       "mode": "100644"
     },
     ".github/workflows/build.yml": {
-      "sha256": "3e2a8e608de0d481f5e3ce5bc9fd8f38db4e86fd306124853f972e0566e132e4",
+      "sha256": "8102427589409f7de6023c1b9f70ac2bd064372f34df9de370ec960f528e55eb",
       "mode": "100644"
     },
     ".github/workflows/macos-pty.yml": {
@@ -41,7 +41,7 @@
       "mode": "100644"
     },
     "README.md": {
-      "sha256": "59e5cea430b1d59598770f4c55ee1d56138337fd67b6d33e36b2b1f471e7f2f8",
+      "sha256": "369adb8a4dea32454290796ae460676032228c2067007aad65b98cad2528989f",
       "mode": "100644"
     },
     "docs/ASTERISK_NAT.md": {
@@ -2597,7 +2597,7 @@
       "mode": "100755"
     },
     "packaging/build_source_pack.py": {
-      "sha256": "f61948fb9ef9d70e2543ec85b4d5966b3776d96626cf81372691c0e7756f403c",
+      "sha256": "86d21c5272bedd7c345a55fc75442d458951590c1eb778c6497d6702bf07f115",
       "mode": "100644"
     },
     "packaging/build_with_lineage.py": {
@@ -2628,12 +2628,16 @@
       "sha256": "dffdeb06221bae76a4de585ff345c52b957b0210340add89fb5f97cd1bf6f4d8",
       "mode": "100644"
     },
+    "packaging/fetch_rpm_sources.py": {
+      "sha256": "63dcacd1e0545aaaec9f1098cef084786bea87113ce766d2f666ca8c6dd7204c",
+      "mode": "100644"
+    },
     "packaging/inventory_binary.py": {
       "sha256": "d09b563aee488c49e5b28e5afaabc93ecc4c14c9d37522192fd167a19bd1de8e",
       "mode": "100644"
     },
     "packaging/inventory_portable.py": {
-      "sha256": "28be8bcb27fc8e24aaff3bbdcdbf308fd99d3110856bd2b04833c16439d5ae13",
+      "sha256": "2b648f65d83b08ba30c295df6f27540309167810cbe70c46a7f40355f419840a",
       "mode": "100644"
     },
     "packaging/inventory_rust.py": {
@@ -2645,7 +2649,7 @@
       "mode": "100644"
     },
     "packaging/package_native_candidate.py": {
-      "sha256": "14fae7d5e459c5287f4e0dc3c0fcb68386e2e1891a5cbf4784da9b246a2deb28",
+      "sha256": "c471d5fade16f5ae3ecabb2f14085820f5d2c4d753b25224d8481805615054bd",
       "mode": "100644"
     },
     "packaging/public_manifest.py": {
@@ -2709,7 +2713,7 @@
       "mode": "100644"
     },
     "packaging/test_build_source_pack.py": {
-      "sha256": "cd8a111b4805763bd85baad1d0ac946ff26d186239645d294a1e3343f7a9ec87",
+      "sha256": "2adc996fde9fe84649a21e34f038fe66de3b3daea686020617a270887a5f353d",
       "mode": "100644"
     },
     "packaging/test_build_with_lineage.py": {
@@ -2721,7 +2725,7 @@
       "mode": "100644"
     },
     "packaging/test_inventory_portable_classify.py": {
-      "sha256": "177bba9d41efd841ff2d78afeefa23a16e74835c1835f1cc13ca8e16c17ceb12",
+      "sha256": "1f9cc7d81d7d42be9c55f9e52b870a2498d8c8885d23d15b76a5fb9777e89f8c",
       "mode": "100644"
     },
     "packaging/test_inventory_rust.py": {
@@ -2733,7 +2737,7 @@
       "mode": "100644"
     },
     "packaging/test_package_native_candidate.py": {
-      "sha256": "9402dd1d0da3ce0a4aaf0020b632d0b2b373ae46d1e1abca95d0a7e8f9874aa0",
+      "sha256": "6ddc9ac3f43c0e6e2bec8d583a990d84147cd3d4a4e6ab5589196656193b6bcc",
       "mode": "100644"
     },
     "packaging/test_public_manifest.py": {
@@ -2746,6 +2750,10 @@
     },
     "packaging/test_qualify_pty_terminal.py": {
       "sha256": "03dc30cad395d5316518a53336f7aeedada5fb8f705d57b358d10ce1b4060f9c",
+      "mode": "100644"
+    },
+    "packaging/test_rpm_sources.py": {
+      "sha256": "2455895853506832278689e0c0b46f1dc1145fb200cdea6635c3b68840672608",
       "mode": "100644"
     },
     "packaging/test_runtime_requirements.py": {
