@@ -86,6 +86,16 @@ class SourcePackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed after'):
                 tool.add_rpm(tool.Pack(temp / 'out2', temp / 'prev'), 'bzip2', '1.0.6-26.el8', {'linux-x86_64'}, verified)
 
+    def test_a_pack_file_is_written_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            (temp / 'prev').mkdir()
+            (temp / 'prev' / 'source-status.json').write_text('{"sources": []}')
+            pack = tool.Pack(temp / 'out', temp / 'prev')
+            pack.write('upstream/a.tar.gz', b'one', package='a', version='1')
+            with self.assertRaisesRegex(ValueError, 'written twice'):
+                pack.write('upstream/a.tar.gz', b'two', package='a', version='1')
+
     def test_an_unpinned_build_tool_is_an_error(self):
         with self.assertRaisesRegex(ValueError, 'maturin'):
             tool.needed(release(pins='pyinstaller==6.16.0\npyinstaller-hooks-contrib==2026.10\n'))

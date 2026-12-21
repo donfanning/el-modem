@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "baseline_private_source_commit": "35f7635b4adc2aec030d6304c0fc69b37a9aa299",
-  "public_base_revision": "fd3610e1b17641355d30f8d499b23e80eff7da9f",
+  "public_base_revision": "0f1b8dab85586ff3aff4e13ee21f57e46abf94df",
   "scope": "Current regular tracked public files; manifest itself excluded. Base revisions are historical anchors, not claims that changed files were built at those revisions.",
   "files": {
     ".gitattributes": {
@@ -2381,7 +2381,7 @@
       "mode": "100644"
     },
     "lab/asterisk/test_modem_desktop.py": {
-      "sha256": "ad7fe9cb81ff314572bbd3566beff3f3969e3346f3d2295c5d65ce3af00c61ef",
+      "sha256": "4e66b7549fde20271cbf9c67b5d3b1472399ce2ae39628846938b56af3d7a208",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_information.py": {
@@ -2597,7 +2597,7 @@
       "mode": "100755"
     },
     "packaging/build_source_pack.py": {
-      "sha256": "86d21c5272bedd7c345a55fc75442d458951590c1eb778c6497d6702bf07f115",
+      "sha256": "83c22f2a862810ae8334a727da7fcaadc541115583c432685d711509dbc28622",
       "mode": "100644"
     },
     "packaging/build_with_lineage.py": {
@@ -2713,7 +2713,7 @@
       "mode": "100644"
     },
     "packaging/test_build_source_pack.py": {
-      "sha256": "2adc996fde9fe84649a21e34f038fe66de3b3daea686020617a270887a5f353d",
+      "sha256": "9c7b8329f1cb02c9c5251eca0315ab5c384f7bc460feeb83ab3178a2bdc5c763",
       "mode": "100644"
     },
     "packaging/test_build_with_lineage.py": {

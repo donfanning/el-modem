@@ -656,7 +656,9 @@ class TerminalUITests(unittest.IsolatedAsyncioTestCase):
             app=ModemApp(s)
             async with app.run_test(size=(120,40)) as pilot:
                 app.action_terminal();await pilot.pause(.2)
-                await until(pilot,lambda:isinstance(app.screen,TerminalScreen) and app.focused is not None)
+                # Focus may rest on the output pane for a tick before the screen moves it to the input.
+                await until(pilot,lambda:isinstance(app.screen,TerminalScreen)
+                            and app.focused is app.screen.query_one('#term-input'))
                 self.assertIsInstance(app.screen,TerminalScreen)
                 self.assertIs(app.focused,app.screen.query_one('#term-input'))
                 await pilot.press('a','t','q');await pilot.pause(.1)
