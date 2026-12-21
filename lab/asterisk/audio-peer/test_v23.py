@@ -252,6 +252,56 @@ class V23Tests(unittest.TestCase):
         self.assertIn(forward, answerer_rx)
         self.assertIn(backward, caller_rx)
 
+    def _listening_exchange(self, host):
+        """A listening caller (V.25 already complete) against `host`; returns the caller and both receive buffers."""
+        caller = V23Modem(True, forward_baud=1200, switched_call_setup=True, listen_for_channel=True)
+        caller.stop_calling_tone()
+        caller.release_call_sequence()
+        caller_rx, host_rx = bytearray(), bytearray()
+        for _ in range(30):                        # the caller stays silent while it listens
+            self.assertEqual(set(caller.tx_samples(80)), {0})
+            caller.feed_pcm(struct.pack("<80h", *[0] * 80))
+        for _ in range(200):                       # channel choice, then carrier on both sides
+            host.feed_pcm(struct.pack("<80h", *caller.tx_samples(80)))
+            caller.feed_pcm(struct.pack("<80h", *host.tx_samples(80)))
+            if caller.is_settled() and host.is_settled():
+                break
+        self.assertTrue(caller.is_settled() and host.is_settled())
+        caller.feed_bytes(b"typed early")
+        host.feed_bytes(b"host banner")
+        for _ in range(2000):
+            host_rx.extend(host.feed_pcm(struct.pack("<80h", *caller.tx_samples(80))))
+            caller_rx.extend(caller.feed_pcm(struct.pack("<80h", *host.tx_samples(80))))
+            if b"typed early" in host_rx and b"host banner" in caller_rx:
+                break
+        return caller, caller_rx, host_rx
+
+    def test_listening_caller_takes_backward_channel_from_a_forward_channel_host(self):
+        """A videotex host sends the 1200-baud forward channel; the caller answers on the 75-baud channel."""
+        caller, caller_rx, host_rx = self._listening_exchange(V23Modem(True, forward_baud=1200))
+        self.assertIn(("V23_TAKES_BACKWARD_CHANNEL", 0), caller.events)
+        self.assertEqual((caller.tx_baud, caller.rx_baud), (75, 1200))
+        self.assertIn(b"host banner", caller_rx)
+        self.assertIn(b"typed early", host_rx)
+
+    def test_listening_caller_takes_forward_channel_from_a_backward_channel_answerer(self):
+        caller, caller_rx, host_rx = self._listening_exchange(V23Modem(False, forward_baud=1200))
+        self.assertIn(("V23_TAKES_FORWARD_CHANNEL", 0), caller.events)
+        self.assertEqual((caller.tx_baud, caller.rx_baud), (1200, 75))
+        self.assertIn(b"host banner", caller_rx)
+        self.assertIn(b"typed early", host_rx)
+
+    def test_listening_caller_ignores_other_answer_tones(self):
+        """V.22 USB1, V.32 AC, V.21 mark and ANS from a multi-standard answer cycle never pick a channel."""
+        caller = V23Modem(True, forward_baud=1200, listen_for_channel=True)
+        start = 0
+        for hz in (2100.0, 2250.0, 3000.0, 600.0, 1650.0, 2225.0):
+            for _ in range(100):
+                caller.feed_pcm(self.tone_block(hz, start, 80))
+                start += 80
+        self.assertTrue(caller.listening)
+        self.assertEqual(set(caller.tx_samples(80)), {0})
+
     def test_carrier_loss_discards_partial_frame_and_reacquires_both_channels(self):
         """Neither FSK receive direction may join a pre-loss UART character to recovered data."""
         scenarios = (

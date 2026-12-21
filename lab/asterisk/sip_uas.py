@@ -40,6 +40,27 @@ def parse_caller(from_header: str, *, privacy: str = "") -> dict:
     return {"number": number, "name": display, "presentation": "allowed", "technology": "SIP"}
 
 
+def header_tag(value: str) -> str:
+    """The tag parameter of a From/To header value, or "".
+
+    The parameter name is case-insensitive and may have whitespace around
+    "=" (RFC 3261 7.3.1, 25.1); the tag value itself is compared exactly.
+    """
+    value = value or ""
+    if "<" in value and ">" in value:
+        value = value[value.index(">", value.index("<")) + 1:]   # header parameters follow the <URI>
+    match = re.search(r";\s*tag\s*=\s*([^;>\s,]+)", value, re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
+def parse_cseq(value: str) -> tuple[str, str]:
+    """(sequence number, METHOD) of a CSeq header; ("", "") if malformed."""
+    parts = (value or "").split()
+    if len(parts) != 2 or not parts[0].isdigit():
+        return "", ""
+    return str(int(parts[0])), parts[1].upper()
+
+
 @dataclass
 class SipInvite:
     source: tuple[str, int]
@@ -249,7 +270,13 @@ class SipIncomingCallServer:
             "a=sendrecv\r\n"
         )
 
-    def answer(self, timeout: float = 8.0) -> bool:
+    # How long a 200 OK waits for its ACK, and its first retransmission
+    # interval (RFC 3261 13.3.1.4: T1, doubling, capped at T2).
+    ack_timeout_s = 8.0
+    ack_retransmit_s = 0.5
+    ack_retransmit_cap_s = 4.0
+
+    def answer(self, timeout: float | None = None) -> bool:
         with self._lock:
             invite = self._invite
             if invite is None or invite.cancelled or invite.answered:
@@ -265,14 +292,48 @@ class SipIncomingCallServer:
                 self._invite = None
                 return False
             invite.answered = True
-            self._send_response(invite, "200 OK", self._answer_sdp(invite.negotiated_codec))
-        if not invite.acked.wait(timeout):
-            _sip_trace("ack_timeout", source=f"{invite.source[0]}:{invite.source[1]}")
-            logger.warning("SIP ACK timed out for incoming modem call")
+            sdp = self._answer_sdp(invite.negotiated_codec)
+            self._send_logged(invite, "200 OK", sdp)
+        # Retransmit the 200 OK until the ACK arrives (RFC 3261 13.3.1.4, T1
+        # doubling to T2), so one lost datagram does not lose the call. The
+        # bound stays at 8 s rather than 64*T1: ATA waits here, and the DTE
+        # should not be frozen for half a minute by a caller that has gone.
+        deadline = time.monotonic() + (self.ack_timeout_s if timeout is None else timeout)
+        interval = self.ack_retransmit_s
+        while True:
+            invite.acked.wait(max(0.0, min(interval, deadline - time.monotonic())))
             with self._lock:
-                invite.answered = False
-            return False
-        return True
+                # Success and expiry are decided here, under the lock _handle_ack
+                # sets the event under. A BYE that already ended the call (even
+                # right after its ACK) wins: the slot is no longer ours.
+                if self._invite is not invite:
+                    return False
+                if invite.acked.is_set():
+                    return True
+                if time.monotonic() >= deadline:
+                    # The dialog exists once a 2xx is sent: end it with BYE and
+                    # forget the call. Keeping it made auto-answer answer it again
+                    # on every ring, forever, and the modem was busy for everyone.
+                    self._invite = None
+                    try:
+                        self._send_in_dialog(invite, "BYE", 2)
+                    except OSError as exc:
+                        logger.warning("SIP BYE after ACK timeout not sent: %s", exc)
+                    break
+                self._send_logged(invite, "200 OK", sdp)
+            interval = min(interval * 2, self.ack_retransmit_cap_s)
+        _sip_trace("ack_timeout", source=f"{invite.source[0]}:{invite.source[1]}")
+        logger.warning("SIP ACK timed out for incoming modem call; ended it")
+        self.on_hangup()
+        return False
+
+    def _send_logged(self, invite: SipInvite, status: str, body: str) -> None:
+        """Send a response; a failed send is logged, and retransmission or the
+        ACK timeout then decides the call, never a stuck slot."""
+        try:
+            self._send_response(invite, status, body)
+        except OSError as exc:
+            logger.warning("SIP %s not sent: %s", status, exc)
 
     def remote_rtp(self) -> tuple[str, int] | None:
         """RTP address the current/last answered caller advertised in its
@@ -410,10 +471,23 @@ class SipIncomingCallServer:
             return invite
 
     def _handle_ack(self, headers: dict[str, str]) -> None:
-        invite = self._find_invite(headers)
-        if invite is not None:
+        with self._lock:
+            invite = self._find_invite(headers)
+            if invite is None:
+                return
+            # The ACK for our 2xx: same dialog (both tags) and the INVITE's
+            # CSeq number. A stray ACK with only a reused Call-ID is not it.
+            number, method = parse_cseq(headers.get("cseq", ""))
+            invite_number, invite_method = parse_cseq(invite.headers.get("cseq", ""))
+            if (not invite.answered
+                    or header_tag(headers.get("to", "")) != invite.to_tag
+                    or header_tag(headers.get("from", "")) != header_tag(invite.headers.get("from", ""))
+                    or method != "ACK" or invite_method != "INVITE" or not number
+                    or number != invite_number):
+                _sip_trace("ack_ignored", reason="dialog_mismatch")
+                return
             invite.acked.set()
-            _sip_trace("ack_matched")
+        _sip_trace("ack_matched")
 
     def _handle_cancel(self, headers: dict[str, str], source: tuple[str, int]) -> None:
         invite = self._find_invite(headers)

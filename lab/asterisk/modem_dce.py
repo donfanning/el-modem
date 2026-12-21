@@ -34,7 +34,8 @@ import media_time  # noqa: E402  network-rate media clock (see media_time.py)
 
 from bell103 import Bell103Receiver, Bell103StreamTransmitter  # noqa: E402
 from bell212 import Bell212Receiver, Bell212StreamTransmitter  # noqa: E402
-from call_progress import OutgoingCallProgressMonitor  # noqa: E402
+from call_progress import AnsweredCallVoiceWatch, OutgoingCallProgressMonitor  # noqa: E402
+from pcm_slip import delay_steps  # noqa: E402
 from g711 import (  # noqa: E402
     alaw_to_linear,
     linear_to_alaw,
@@ -158,6 +159,27 @@ class TerminationGuard:
 CALL_SUMMARY_KEYS = ("call_end", "tx_rate", "rx_rate", "error_control", "v42_mode", "call_measurements")
 
 
+def _per_call_capture_paths(capture) -> str | None:
+    """Point this call's diagnostic captures at the call's own PCM stem.
+
+    ``--dsp-capture`` and ``--metrics-file`` name one prefix for the whole worker run, so every call overwrote the
+    previous call's DSP capture (``.dsp.npz``/``.dsp.json``/TRN dumps) and metrics: only the last call of a run kept
+    them (TODO "Fix first" item 16). The V.34 engine reads ``EL_MODEM_DSP_CAPTURE`` when it attaches during the call,
+    so setting it per call here, before the engine exists, gives each call ``<stem>.dsp*`` next to its
+    ``<stem>.rx.raw``. A worker runs one call at a time, so the process-wide variable is safe. The run-level prefix
+    is kept in ``EL_MODEM_DSP_CAPTURE_RUN`` (its ``.armed.json``/``.ready.json`` markers stay there). Returns the
+    call stem, or None when this call records no PCM."""
+    if capture is None:
+        return None
+    run_prefix = os.environ.get('EL_MODEM_DSP_CAPTURE_RUN')
+    if run_prefix is None and os.environ.get('EL_MODEM_DSP_CAPTURE'):
+        run_prefix = os.environ['EL_MODEM_DSP_CAPTURE']
+        os.environ['EL_MODEM_DSP_CAPTURE_RUN'] = run_prefix
+    if run_prefix:
+        os.environ['EL_MODEM_DSP_CAPTURE'] = capture.stem + '.dsp'
+    return capture.stem
+
+
 def _metrics_json_default(value):
     """Encode non-JSON telemetry values without failing DCE teardown."""
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -170,8 +192,8 @@ def _metrics_json_default(value):
         return item()
     raise TypeError(f"metrics value {type(value).__name__} is not JSON serializable")
 PRODUCT = "EL-MODEM"
-VERSION = "0.6.0-rc1"
-PRODUCT_CODE = "0060"          # four digits: major, minor, patch (V0.6.0)
+VERSION = "1.0.0"
+PRODUCT_CODE = "0100"          # four digits: major, minor, patch (V1.0.0)
 STORED_NUMBER_SLOTS = 4        # phone-number slots 0-3 (AT&Zn=, ATDSn)
 PNP_ID = "ELM0001"            # three-letter vendor tag + number; not registered with any PnP authority
 PROJECT_URL = "https://github.com/donfanning/el-modem"
@@ -202,6 +224,30 @@ def dte_read_fds(ser, *, online, flow_control, backlog_bits):
             and backlog_bits() >= DTE_BACKLOG_BITS):
         return []
     return list(ser.fds())
+
+
+def v42_release_blocks_dte_data(session) -> bool:
+    """Whether an established LAPM stream has released to an undecoded mode.
+
+    V.42 startup is allowed to fall back to raw asynchronous data when the
+    peer never establishes LAPM. After LAPM was established, however, a DISC
+    or failed link must not expose the raw demodulator's post-release noise to
+    the terminal. Compression recovery remains eligible to re-establish LAPM.
+    """
+    if session is None:
+        return False
+    auto = getattr(session, "_auto", None)
+    engine = getattr(auto, "engine", None) if auto is not None else None
+    if engine is None:
+        engine = getattr(session, "_v22", None)
+    engine = getattr(engine, "engine", None) or engine
+    if engine is None:
+        return False
+    mode = getattr(engine, "v42_mode", None)
+    established = getattr(engine, "v42_ever_established", None)
+    if established is None:
+        established = getattr(engine, "_v42_ever_established", False)
+    return bool(established) and mode not in ("lapm", "recovering")
 
 
 def _configure_runtime_clock(*, platform=None, monotonic_info=None, perf_counter_info=None):
@@ -600,6 +646,70 @@ def dial_abort_applies(active_outbound, online_session, online, connect_pending,
     return online_session is not None and bool(connect_pending)
 
 
+def v8_menu_names(menu: int | None) -> list[str]:
+    """V.8 modulation bits as names, for the log and the call record."""
+    from v8 import V8_MOD_V21, V8_MOD_V22, V8_MOD_V32, V8_MOD_V34  # noqa: PLC0415
+    names = ((V8_MOD_V34, "V.34"), (V8_MOD_V32, "V.32bis"), (V8_MOD_V22, "V.22bis"), (V8_MOD_V21, "V.21"))
+    return [name for bit, name in names if int(menu or 0) & bit]
+
+
+# The RTP identities one call may have retired when the next is dialled (Codex review 1297). A call produces one or
+# two (its stream, an SSRC restart, early media); the cap only stops an arbitrary datagram source from growing the
+# set without bound. Past it the call is marked as overflowed: not all of it can be retired, so the next dial is
+# refused once (NO CARRIER, no INVITE) instead of being exposed to an old stream (Codex reviews 1304/1306).
+CALL_STREAMS_MAX = 64
+STREAMS_OVERFLOW = ("overflow", None)
+
+
+class PreAnswerCapture:
+    """With --capture (MODEM_CAPTURE), the far end's audio of each outgoing call before it answers, as raw G.711
+    mu-law: the call-progress classifier decides BUSY/VOICE on it, and nothing else kept it (a VOICE result on an
+    automode fallback, 2026-12-13, could not be identified). One file per dial, bounded like the PCM capture."""
+
+    def __init__(self) -> None:
+        self.prefix = os.environ.get("MODEM_CAPTURE") or None
+        try:
+            self.limit = int(float(os.environ.get("MODEM_CAPTURE_SECONDS", "120")) * 8000)
+        except ValueError:
+            self.limit = 120 * 8000
+        self._file = None
+        self._written = 0
+        self.path: str | None = None
+
+    def start(self, label: str) -> None:
+        self.stop()
+        if not self.prefix:
+            return
+        self.path = f"{self.prefix}.preanswer.{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}.{label}.ulaw"
+        try:
+            self._file = open(self.path, "wb")
+        except OSError as exc:
+            print(f"[capture] pre-answer audio not recorded: {exc}", file=sys.stderr, flush=True)
+            self._file, self.path = None, None
+        self._written = 0
+
+    def write(self, payload: bytes) -> None:
+        if self._file is None or self._written >= self.limit:
+            return
+        chunk = payload[: self.limit - self._written]
+        try:
+            self._file.write(chunk)
+        except OSError:
+            self.stop()
+            return
+        self._written += len(chunk)
+
+    def stop(self) -> None:
+        if self._file is not None:
+            try:
+                self._file.close()
+            except OSError:
+                pass
+            print(f"[capture] pre-answer audio: {self.path} ({self._written / 8000:.2f} s)", file=sys.stderr,
+                  flush=True)
+        self._file = None
+
+
 class EscapeHold:
     """Holds received line bytes while the DCE sits in online command mode
     (after "+++" or &D1), instead of scrolling them over the OK prompt and
@@ -637,11 +747,13 @@ class EscapeHold:
 
 
 V22_CONNECT_TIMEOUT_SECONDS = 45.0
-# The connect deadline restarts whenever the engine restarts training (a retrain or a rate renegotiation it reports
-# through ``training_restarts``), so a peer that retrains late in the call is not cut off mid-handshake (2026-11-22:
-# Astound's renegotiation after our retry was killed 2.4 s in, just as its CPd arrived). Restarts past this many no
-# longer extend it, so the call always ends.
-V22_CONNECT_MAX_RESTARTS = 4
+# The connect watchdog is a no-progress bound, not a handshake timer. It counts from the handshake's latest progress:
+# a new stage in the chain or the engine it selected, or a training restart (a retrain or a rate renegotiation the
+# engine reports through ``training_restarts``). The engines' own protocol timers, which follow the measured round
+# trip, pace the handshake; this bound only ends a call that stopped moving. A peer that retrains late is not cut off
+# mid-handshake (2026-11-22: Astound's renegotiation after our retry was killed 2.4 s in, just as its CPd arrived),
+# and an engine that cycles without learning anything ends itself (V.34: v34_cycles.TrainingCycles). The whole
+# attempt is bounded by S7, the DTE's wait-for-carrier time, as on a Hayes modem.
 # Lost-packet concealment for the V.22 modes: a gap of up to this many frames
 # (100 ms) is filled by repeating the last received frame; longer gaps are
 # filled with silence. See OnlineAudioSession.handle_rtp_packet.
@@ -838,6 +950,9 @@ class OnlineAudioSession:
     versa for the side that answered the call.
     """
 
+    # An outgoing call's AnsweredCallVoiceWatch, set by the DCE from the answer (None otherwise).
+    answered_voice_watch = None
+
     def __init__(
         self,
         sock: socket.socket,
@@ -871,6 +986,7 @@ class OnlineAudioSession:
         v34_rate: int | None = None,
         v34_min_rate: int = 2400,
         g711_codec: str = "pcmu",
+        wait_for_carrier: float | None = None,
     ):
         if g711_codec not in ("pcmu", "pcma"):
             raise ValueError("g711_codec must be 'pcmu' or 'pcma'")
@@ -907,6 +1023,7 @@ class OnlineAudioSession:
         # Both directions of the linear audio, whatever engine we end up loading: the only way
         # to tell after the fact why a real-PSTN call failed (pcm_capture.py).
         self._capture = capture_from_env(f"{tx_role}-{line_mode}", f"peer={remote_addr}")
+        self._call_stem = _per_call_capture_paths(self._capture)
         self._last_pcm = b""  # most recent received frame, for concealment
         self._last_rx_payload_samples: int | None = None
         self._v23_detector_transitions: list[dict] = []
@@ -968,6 +1085,10 @@ class OnlineAudioSession:
         self._created = time.monotonic()
         self._training_restarts_seen = 0
         self._training_restart_at = None
+        self._progress_marker = None    # the handshake position last seen (see _handshake_marker)
+        self._progress_at = None        # monotonic time it last changed
+        self._wait_for_carrier = wait_for_carrier
+        self._connect_timeout_why = None
         self.debug = _env_enabled("MODEM_DEBUG")
         self._auto = None
         # What this call has measured (dynamic adaptation step 2): one object for the whole call, shared by its engines.
@@ -1003,6 +1124,7 @@ class OnlineAudioSession:
             self._v8_local_protocols = int(chain_options["protocols"])
             self._v22 = V8Chain(tx_role == "originate", debug=self.debug, measurements=self.call_measurements,
                                 **chain_options)
+            self._install_v34_evidence()
             self.transmitter = _V22Transmitter(self._v22)
             self.receiver = _V22Receiver(self._v22)
             self._dsp_capture_pending = _env_enabled('EL_MODEM_DSP_CAPTURE')
@@ -1045,6 +1167,7 @@ class OnlineAudioSession:
                 engine = V34AnswerModem
             self._v22 = engine(fs=8000, data_rate=v34_rate, min_data_rate=v34_min_rate,
                                debug=self.debug, v8_protocols=v8_protocols)
+            self._install_v34_evidence()
             from v34_diagnostic import configured as diagnostic_capture
             self._dsp_capture = diagnostic_capture(self._v22)
             self.transmitter = _V22Transmitter(self._v22)
@@ -1092,6 +1215,8 @@ class OnlineAudioSession:
                 calling_party=(tx_role == "originate"), forward_baud=v23_rate,
                 backward_channel=v23_backward_channel,
                 switched_call_setup=v23_switched_call_setup,
+                # On a dialled call the caller takes whichever channel the answerer leaves free.
+                listen_for_channel=(v23_switched_call_setup and tx_role == "originate"),
             )
             if v23_switched_call_setup and tx_role == "originate":
                 from v25 import V25CallerProcedure  # noqa: PLC0415
@@ -1412,6 +1537,35 @@ class OnlineAudioSession:
             return CONNECT_LAPM_SUFFIX + (CONNECT_V42BIS_SUFFIX if self._v22.v42_compression else "")
         return ""
 
+    def fallback_menu(self, remote_hangup: bool = False) -> int | None:
+        """The V.8 modulation menu a fallback call may offer after this attempt, or None for no fallback (TODO 15).
+
+        Only when V.8 completed, the chain ran V.34 (no PCM role was negotiated), and the V.34 start-up ended before
+        data mode for a typed training reason (V34Modem.training_failed). The menu is what the far end's JM offered
+        in common with ours, within the user's AT+MS mask, without V.34: measured, never wider than configured, and
+        empty (None) when the far end offered nothing else."""
+        chain = self._v22
+        if chain is None or getattr(chain, "kind", None) != "v34" or self.negotiation_complete:
+            return None
+        result = getattr(chain, "v8_result", None) or {}
+        if result.get("status") != 2 or result.get("pcm_negotiated"):
+            return None
+        engine = getattr(chain, "engine", None)
+        # The session's no-progress watchdog (V22_CONNECT_TIMEOUT_SECONDS) can end a V.34 start-up that stalled
+        # silently before the engine's own SETUP_TIMEOUT types it (Codex review 1284). After a completed V.8, a V.34
+        # core still in its start-up phases (not V.8, not data, not failed for some other reason) that made no
+        # progress is the same evidence. S7 is the DTE's own limit and never counts.
+        in_start_up = getattr(engine, "_phase", None) == "p2" and not getattr(engine, "reached_data", False)
+        stalled = getattr(self, "_connect_timeout_kind", None) == "no-progress" and in_start_up
+        # The far end hanging up while our start-up recovers from a Phase-4 stall it caused (no MP after its TRN)
+        # has itself given up on V.34 with us (Neo-Vintage, 2026-12-13).
+        abandoned = remote_hangup and in_start_up and bool(getattr(engine, "p4_stall_seen", False))
+        if not (getattr(engine, "training_failed", False) or stalled or abandoned):
+            return None
+        from v8 import V8_MOD_V34  # noqa: PLC0415
+        menu = int(result.get("modulations", 0)) & int(getattr(chain, "allow", 0)) & ~V8_MOD_V34
+        return menu or None
+
     def failure_cause(self) -> str:
         """Which rule made ``failed`` true, for the call metrics (2026-11-21: metrics never said)."""
         if self._v22 is not None and getattr(self._v22, "state", "") == "failed":
@@ -1425,8 +1579,7 @@ class OnlineAudioSession:
         if v25_caller is not None and v25_caller.state == "failed":
             return "V.25 calling sequence failed"
         if self._v22 is not None and not self.negotiation_complete and self._connect_timed_out():
-            return (f"connect timeout: no negotiation within {V22_CONNECT_TIMEOUT_SECONDS} s"
-                    + (f" of training restart {self._training_restarts_seen}" if self._training_restarts_seen else ""))
+            return f"connect timeout: {getattr(self, '_connect_timeout_why', None) or 'no negotiation'}"
         return "unknown"
 
     @property
@@ -1450,18 +1603,73 @@ class OnlineAudioSession:
         )
 
     def _connect_timed_out(self) -> bool:
-        """The connect deadline, counted from the start of the call or the engine's latest training restart."""
+        """The connect watchdog: no handshake progress for V22_CONNECT_TIMEOUT_SECONDS, or S7 (wait for carrier) used
+        up since the call started without the carrier coming up. Progress is any change of _handshake_marker."""
         now = time.monotonic()
         try:
-            restarts = int(getattr(self._v22, "training_restarts", 0) or 0)
+            restarts = self._engine_training_restarts()
         except Exception:                                   # the deadline must never fail open on a diagnostic
             restarts = self._training_restarts_seen
         if restarts > self._training_restarts_seen:
             self._training_restarts_seen = restarts
-            if restarts <= V22_CONNECT_MAX_RESTARTS:
-                self._training_restart_at = now
-        start = self._training_restart_at if self._training_restart_at is not None else self._created
-        return now - start > V22_CONNECT_TIMEOUT_SECONDS
+            self._training_restart_at = now
+        try:
+            marker = self._handshake_marker()
+        except Exception:
+            marker = None
+        previous = getattr(self, "_progress_marker", None)
+        if marker is not None and marker != previous:
+            self._progress_marker = marker
+            if previous is not None:                        # the first look is where it started, not progress
+                self._progress_at = now
+        moved = max(t for t in (self._created, self._training_restart_at, getattr(self, "_progress_at", None))
+                    if t is not None)
+        if now - moved > V22_CONNECT_TIMEOUT_SECONDS:
+            self._connect_timeout_kind = "no-progress"
+            self._connect_timeout_why = (f"no handshake progress for {V22_CONNECT_TIMEOUT_SECONDS:g} s"
+                                         + (f" (after {self._training_restarts_seen} training restarts)"
+                                            if self._training_restarts_seen else ""))
+            return True
+        if not getattr(self, "_carrier_seen", False):
+            try:
+                self._carrier_seen = bool(self._line_up())
+            except Exception:
+                self._carrier_seen = False
+        wait = getattr(self, "_wait_for_carrier", None)
+        # S7 is the wait for carrier: once the carrier has come up it no longer applies (Hayes). Retrains and the
+        # V.42 negotiation after it are bounded by the no-progress watchdog and the engines' own recovery. Heights
+        # and Party Bowl BBS (2026-12-09) had data mode at 16 s and 21 s and were cut off by S7 at 60 s while V.42
+        # was starting after the far end's retrains.
+        if wait and not self._carrier_seen and now - self._created > wait:
+            self._connect_timeout_kind = "s7"
+            self._connect_timeout_why = f"no carrier within S7 = {wait:g} s"
+            return True
+        return False
+
+    def _handshake_marker(self) -> tuple:
+        """Where the handshake is: the chain's selected kind and V.8 stage, and the selected engine's state and its
+        core's stage. Any change counts as progress for the connect watchdog."""
+        parts = [self._training_restarts_seen]
+        for obj in (self._v22, getattr(self._v22, "engine", None)):
+            if obj is None:
+                parts.append(None)
+                continue
+            core = getattr(obj, "caller", None) or getattr(obj, "answerer", None)
+            for value in (getattr(obj, "kind", None), getattr(obj, "state", None), getattr(obj, "_phase", None),
+                          getattr(getattr(obj, "_v8", None), "_stage", None), getattr(core, "stage", None)):
+                parts.append(value if isinstance(value, str) else None)
+        return tuple(parts)
+
+    def _engine_training_restarts(self) -> int:
+        """Training restarts reported by the engine. In the default automode the session engine is the V.8 chain,
+        which has no count of its own: the count lives on the engine it selected (V.32, V.34, V.90), so read it
+        there. Reading only the chain meant no retrain ever restarted the connect deadline in automode (Particles
+        BBS, 2026-12-08: data mode at 42.6 s after two V.34 retrains, cut off by the 45 s deadline at 45.0 s)."""
+        for engine in (self._v22, getattr(self._v22, "engine", None)):
+            value = getattr(engine, "training_restarts", None) if engine is not None else None
+            if value is not None:
+                return int(value or 0)
+        return 0
 
     def _strict_xid_failed(self) -> bool:
         link = getattr(self._v22, "_v42", None) if self._v22 is not None else None
@@ -1501,6 +1709,10 @@ class OnlineAudioSession:
             return {"v22": "V.22", "v22bis": "V.22BIS", "bell212a": "BELL 212A"}.get(
                 profile, "V.22BIS" if eng.bit_rate >= 2400 else "V.22"
             )
+        if ("V90" in name.upper() or "V92" in name.upper()) and getattr(eng, "_v34_fallback_engine", None) is not None:
+            # V.90 9.2.2.1.9: INFO1a chose V.34 (no V.90 rate, or V.90's startup failed on this line); the call is V.34
+            # (Neo-Vintage BBS, 2026-12-20, showed CONNECT 28800/ARQ/V90/LAPM for a V.34 fallback).
+            return "V.34"
         if "V90" in name.upper() or "V92" in name.upper():
             # A PCM call: V.92 when it was negotiated (the digital side's report; the analogue caller's selection of
             # V.92 Phase 3), V.90 otherwise. CONNECT's USR token (/V92, /V90) follows from this.
@@ -1717,6 +1929,7 @@ class OnlineAudioSession:
                 }),
                 "phase4_error": (None if phase3 is None else
                                  getattr(phase3, "phase4_error", None)),
+                "upstream_delay_steps": delay_steps(phase3),
                 "phase4_rx_diagnostics": (None if phase3 is None else {
                     "cpt_acquired": bool(getattr(
                         phase3, "_phase4_cpt_acquired", False)),
@@ -2432,11 +2645,13 @@ class OnlineAudioSession:
         # requalification is complete, then release them in order.
         if not self._tx_switched or not self._dte_transmit_ready():
             return
+        # Hand the held bytes over under the lock new writes take, so a write
+        # racing this flush cannot reach the transmitter ahead of them.
         with self._held_lock:
             held = bytes(self._held)
             self._held.clear()
-        if held:
-            self.transmitter.feed_bytes(held)
+            if held:
+                self.transmitter.feed_bytes(held)
 
     def set_raw_g711_transmitter(self, transmitter) -> None:
         """Select an opt-in transmitter that emits exact negotiated G.711 octets.
@@ -2713,6 +2928,9 @@ class OnlineAudioSession:
                 self._capture = None
                 if capture is not None:
                     timed("pcm_capture", close_pcm_capture)
+                writer = getattr(self, '_write_v34_evidence', None)     # absent on test stand-ins for a session
+                if writer is not None:
+                    timed("v34_events", writer)
                 if self._timer_resolution_request is not None:
                     self._timer_resolution_request.close()
                 try:
@@ -2726,11 +2944,60 @@ class OnlineAudioSession:
                 timed("gc", self._gc_pause_end)  # the DCE outlives the call: never leave collection switched off
             if metrics_path and failure is None:
                 timed("report_final", lambda: self._write_call_report(metrics_path, final=True))
+            call_stem = getattr(self, '_call_stem', None)
+            if metrics_path and failure is None and call_stem:
+                # The run-level file above is rewritten by every call; keep this call's own copy beside its PCM.
+                try:
+                    timed("report_call", lambda: self._write_call_report(call_stem + '.metrics.json', final=True))
+                except Exception:       # noqa: BLE001 -- a lost per-call copy must not fail the teardown
+                    pass
         finally:
             print("[teardown] " + " ".join(f"{name} {seconds:.2f}s" for name, seconds in steps),
                   file=sys.stderr, flush=True)
         if failure is not None:
             raise failure
+
+    V34_EVIDENCE_MAX_RECORDS = 200_000
+
+    def _install_v34_evidence(self) -> None:
+        """Keep the V.34 engine's per-call evidence records (audio-peer/V34_EVIDENCE.md) when this call is recorded.
+
+        The callback runs on the DSP thread, so it only appends to a bounded list with its arrival time; the records
+        are written to ``<call stem>.v34events.jsonl`` beside the call's PCM at teardown."""
+        self._v34_events: list | None = None
+        self._v34_events_dropped = 0
+        if not getattr(self, '_call_stem', None):
+            return
+        install = getattr(self._v22, 'set_v34_event_sink', None)
+        if install is None:
+            return
+        events: list = []
+        limit = self.V34_EVIDENCE_MAX_RECORDS
+
+        def sink(record, _events=events, _now=time.monotonic):
+            if len(_events) < limit:
+                _events.append((_now(), record))
+            else:
+                self._v34_events_dropped += 1
+
+        self._v34_events = events
+        install(sink)
+
+    def _write_v34_evidence(self) -> None:
+        events = getattr(self, '_v34_events', None)
+        stem = getattr(self, '_call_stem', None)
+        if not stem or events is None:
+            return
+        try:
+            with open(stem + '.v34events.jsonl', 'w') as fh:
+                for arrival, record in list(events):
+                    line = dict(record) if isinstance(record, dict) else {'record': record}
+                    line['arrival_monotonic'] = round(arrival, 6)
+                    fh.write(json.dumps(line, default=_metrics_json_default) + '\n')
+                if self._v34_events_dropped:
+                    fh.write(json.dumps({'event': 'capture-limit', 'dropped': self._v34_events_dropped}) + '\n')
+        except OSError as exc:      # evidence never fails a teardown
+            print(f"[capture] v34 events not written for {stem}: {exc}", file=sys.stderr, flush=True)
 
     def _write_call_report(self, metrics_path, *, final: bool, summary: bool = False) -> dict:
         """Build the call report; print its one-line summary to stderr and/or write it durably to the metrics
@@ -2821,10 +3088,11 @@ class OnlineAudioSession:
         if self._bell212_char_bits == 9:
             data = bytes(value & 0x7f for value in data)
         with self._held_lock:
-            if not self._tx_switched or not self._dte_transmit_ready():
+            # Anything still held goes first: a write while bytes are held joins them.
+            if self._held or not self._tx_switched or not self._dte_transmit_ready():
                 self._held.extend(data)
                 return
-        self.transmitter.feed_bytes(data)
+            self.transmitter.feed_bytes(data)
 
     def flow_control_signal(self, extra_pending_bits: int = 0) -> bytes | None:
         """Checks the queued-but-not-yet-transmitted bit count against the
@@ -2883,6 +3151,9 @@ class OnlineAudioSession:
             self._rx_pcm_sum_squares += sample * sample
         self._rx_pcm_samples += len(payload)
         self._last_pcm = pcm
+        watch = self.answered_voice_watch
+        if watch is not None:
+            watch.feed_pcm(pcm)
         if raw_output is not None:
             capture = self._capture
             if capture is not None:
@@ -3573,6 +3844,9 @@ class AtDce:
         self.link_stats: Callable[[], dict] | None = None
         self.config_lines: list[str] = []
         self.last_call: dict | None = None
+        # This call's V.34 start-up failed to train with a far end that offered other modulations (diagnostics only:
+        # nothing carries into the next call, which always negotiates from the full configured menu).
+        self.call_fallback: dict | None = None
         self.terminal_kind = "PTY"                      # shown by ATI4: PTY or TCP
         self.net_defaults: dict[int, str] = {}         # seeded from the command line / environment by run_pty
         self.on_network_change: Callable[[], None] | None = None
@@ -3604,6 +3878,7 @@ class AtDce:
         }
         self.online = False
         self.outgoing_pending = False
+        self.answered_voice_watch = None    # AnsweredCallVoiceWatch of the answered outgoing call, until its result
         self.calling_tone_once = False
         self.online_return_pending = False
         self.incoming_ringing = False
@@ -4045,6 +4320,15 @@ class AtDce:
             # ATX0-X2 are "blind dial" modes for BUSY (a real modem would not recognise the busy cadence and
             # would report NO CARRIER); NO DIALTONE needs X2 or X4.
             result = self.filter_call_result(result)
+            if result != "RING":
+                watch, self.answered_voice_watch = self.answered_voice_watch, None
+                if watch is not None:
+                    watch.stop()
+                    if result == "NO CARRIER" and watch.voice:
+                        # Answered by speech and no modem answer signal ever heard (AnsweredCallVoiceWatch).
+                        print("[modem] the far end answered with a voice, no modem answer signal: VOICE",
+                              file=sys.stderr, flush=True)
+                        result = "VOICE"
             self._notifications.put(self._result(result))
             if result == "RING":
                 return
@@ -4254,6 +4538,11 @@ class AtDce:
         if count > 0 and self._call is not None:
             self._call['dte_rx_dropped'] = self._call.get('dte_rx_dropped', 0) + int(count)
 
+    def note_call_fallback(self, **detail) -> None:
+        """This call's V.34 start-up failed to train; the far end also offered ``detail['far_end_also_offered']``."""
+        with self._lock:
+            self.call_fallback = dict(detail)
+
     def call_ended(self, reason: str, stats: dict | None = None) -> None:
         """Record the call that just ended (connected or not) for ATI6/ATI11. Safe to call more than once."""
         with self._lock:
@@ -4263,6 +4552,9 @@ class AtDce:
                 if self._direction == "originate" and self._number and reason not in ("RING", "ATH"):
                     self.last_call = {"direction": "originate", "number": self._number, "connected": False,
                                       "result": reason, "wall": time.time(), "duration": 0.0}
+                    if self.call_fallback:
+                        self.last_call["fallback"] = dict(self.call_fallback)
+                    self.call_fallback = None
                     self._number = ""
                 return
             self._call = None
@@ -4273,6 +4565,9 @@ class AtDce:
                     stats = None
             self.last_call = dict(call, connected=True, result=reason, duration=time.monotonic() - call["start"],
                                   stats=copy.deepcopy(stats or {}))
+            if self.call_fallback:
+                self.last_call["fallback"] = dict(self.call_fallback)
+            self.call_fallback = None
             self._direction = ""
 
     @staticmethod
@@ -4920,6 +5215,7 @@ class AtDce:
                 if self.calling_tone_once:
                     dial_string = dial_string.replace("^", "")
                 self._direction, self._number = "originate", normalize_dial_number(dial_string)
+                self.call_fallback = None                              # a new ATD starts its own record
                 dial_string = dial_string[:-1] if dial_string.endswith(";") else dial_string
                 if not dial_string:
                     result = "ERROR"
@@ -5673,6 +5969,11 @@ def run_pty(
     registration_key = None
     final_hangup: Callable[[], None] = lambda: None     # set once the SIP side exists; sends BYE on shutdown
     orderly_release = DeferredV42Release()
+    # Terminal input typed while LAPM's DISC/UA release drains after ATH or a
+    # DTR drop. It runs once the release ends, as on a modem that takes a moment
+    # to go on hook; it used to be answered with a bare ERROR and discarded
+    # (demo finding 8: AT&F right after ATH0).
+    held_during_release = bytearray()
     dce: AtDce
     if tcp_listen and not serial_tcp:
         # Serial port over TCP for terminal programs outside the container (see serial_bridge.py).
@@ -5772,6 +6073,9 @@ def run_pty(
             )
 
         active_outbound: SipOriginateCall | None = None
+        call_streams: set[tuple] = set()     # every (source, SSRC) heard since the current call was dialled
+        stale_streams: set[tuple] = set()    # the previous call's streams: dropped, never the next call's
+        preanswer = PreAnswerCapture()      # with --capture: each outgoing call's audio before answer
         iax_dial_pending = False
         iax_media_active = False
         iax_registered = False      # drives the MR lamp on the IAX path
@@ -5813,6 +6117,8 @@ def run_pty(
             nonlocal remote_break_deadline
             nonlocal remote_break_waiting, remote_break_post_data
             nonlocal break_transport_warning
+            if tx_role == "originate":
+                preanswer.stop()                  # answered: the call-progress audio of this dial ends here
             if online_session is not None:
                 dce.count_dte_rx_dropped(len(escaped) + len(ifc_output_hold)
                                          + len(remote_break_post_data))
@@ -5858,12 +6164,16 @@ def run_pty(
                     v42_default_parameters=v42_default_parameters_for(
                         tx_role, dce._number, v42_default_parameters_numbers),
                     mnp=(dce.error_control == 2),
+                    wait_for_carrier=float(dce.registers.get(7, 0) or 0) or None,
                 )
             except ValueError as exc:               # e.g. v32 cannot answer
                 print(f"[modem] {exc}", file=sys.stderr, flush=True)
                 online_session = None
                 dce.notify_call_progress("NO CARRIER")
                 return
+            # Outgoing: watch the answered call for a voice until a modem answer signal is heard.
+            dce.answered_voice_watch = AnsweredCallVoiceWatch() if tx_role == "originate" else None
+            online_session.answered_voice_watch = dce.answered_voice_watch
             online_session.start()
             escaped.clear()
             ifc_output_hold.clear()
@@ -6031,6 +6341,8 @@ def run_pty(
             # (Asterisk itself hasn't ended it yet), so tear it down here
             # rather than leaving it dangling until the far end times out.
             nonlocal active_outbound
+            if result in FINAL_CALL_RESULTS:
+                preanswer.stop()
             if result in ("BUSY", "VOICE") and active_outbound is not None:
                 call = active_outbound
                 active_outbound = None
@@ -6142,6 +6454,17 @@ def run_pty(
         dce.on_network_change = apply_network
         apply_network()
 
+        def remember_fallback(menu: int, cause: str) -> dict:
+            """Diagnostics only (TODO item 15): this call's V.34 start-up failed to train with a far end that also
+            offered other modulations. Nothing carries into the next call (Don, 2026-12-13): the gap between calls is
+            unknown, so every dial negotiates the best it can from the full configured menu, and the redial is the
+            terminal program's."""
+            names = v8_menu_names(menu)
+            dce.note_call_fallback(cause=cause, far_end_also_offered=names)
+            print(f"[modem] V.34 start-up {cause}; the far end also offered {'/'.join(names)}",
+                  file=sys.stderr, flush=True)
+            return {"fallback": {"far_end_also_offered": names}}
+
         if True:
 
             def dial_number(number: str) -> str | None:
@@ -6152,6 +6475,22 @@ def run_pty(
                     return
                 dce._call_progress_monitor = None
                 destination = normalize_dial_number(number)
+                # The previous call's streams may still be arriving (its far end keeps sending after our BYE, and a
+                # terminal can redial at once): retire them, so they are never this call's call progress or media.
+                if STREAMS_OVERFLOW in call_streams:
+                    # The previous call saw more RTP identities than can be retired: an unrecorded one, perhaps from
+                    # the very endpoint the next call would use, could reach that call's progress or receiver
+                    # (Codex reviews 1304/1306). Fail closed: refuse this one dial, no INVITE. The set is cleared, so
+                    # the dial after it proceeds normally.
+                    call_streams.clear()
+                    stale_streams.clear()
+                    print(f"[modem] dial refused: the last call saw more than {CALL_STREAMS_MAX} RTP streams, so its "
+                          "media could not be isolated from a new call", file=sys.stderr, flush=True)
+                    return "NO CARRIER"
+                stale_streams.clear()
+                stale_streams.update(call_streams)
+                call_streams.clear()                     # this call's own streams start here
+                preanswer.start("dial")
 
                 def _clear() -> None:
                     nonlocal active_outbound
@@ -6167,12 +6506,22 @@ def run_pty(
 
                 def _on_failed(reason: str) -> None:
                     _clear()
+                    preanswer.stop()
                     end_online_session()
                     dce.notify_call_progress(sip_failure_result(reason))
 
                 def _on_hangup() -> None:
                     _clear()
-                    _note_call_end(online_session, "remote-hangup")
+                    session = online_session
+                    # The far end hanging up while our V.34 start-up recovers from a Phase-4 stall (Neo-Vintage,
+                    # 2026-12-13: no MP after TRN, our retrain, its BYE) has given up on V.34 itself: the same
+                    # evidence as a typed training failure, if its JM offered anything else (TODO item 15).
+                    menu = (session.fallback_menu(remote_hangup=True)
+                            if session is not None and connect_pending and dce._direction == "originate" else None)
+                    detail = {}
+                    if menu:
+                        detail = remember_fallback(menu, "hung up during the V.34 start-up after a Phase-4 stall")
+                    _note_call_end(session, "remote-hangup", **detail)
                     end_online_session()
                     dce.notify_call_progress("NO CARRIER")
 
@@ -6217,7 +6566,9 @@ def run_pty(
                 )
                 active_outbound = call
                 threading.Thread(
-                    target=call.dial, args=(destination,), daemon=True
+                    target=call.dial, daemon=True,
+                    # S7 bounds the ringing; after the answer it bounds the wait for the carrier.
+                    args=(destination, float(dce.registers.get(7, 0) or 0) or None),
                 ).start()
 
             dce.attach_dial(dial_number)
@@ -6236,6 +6587,13 @@ def run_pty(
         # the SIP suite below only assigns them when SIP exists. Without this
         # the standalone daemon dies on the first keystroke (UnboundLocalError).
         active_outbound = None
+        def remember_fallback(menu: int, cause: str) -> dict:
+            names = v8_menu_names(menu)            # diagnostics only, as on the SIP path
+            dce.note_call_fallback(cause=cause, far_end_also_offered=names)
+            return {"fallback": {"far_end_also_offered": names}}
+        call_streams = set()
+        stale_streams = set()
+        preanswer = PreAnswerCapture()
         connect_pending = False
         escape_detector = EscapeSequenceDetector()
 
@@ -6331,6 +6689,13 @@ def run_pty(
     def deliver_received(decoded):
         # Timer and packet drains use the same DTE/ARQ delivery and prompt ACK.
         if not decoded:
+            return
+        if v42_release_blocks_dte_data(online_session):
+            # V.42 may have returned its receive function to the raw async
+            # demodulator after a post-connect DISC/failure. Once LAPM has
+            # ever carried this call, never turn that undecoded tail into
+            # terminal characters before NO CARRIER.
+            dce.count_dte_rx_dropped(len(decoded))
             return
         if connect_pending:
             # Before CONNECT only LAPM payload is kept: it is CRC-checked and already acknowledged to the peer, so
@@ -6547,7 +6912,8 @@ def run_pty(
             if control is not None:
 
                 control.poll(dce, ser, registration, online_session, iax_registered,
-                             iax_configured=iax_transport is not None)
+                             iax_configured=iax_transport is not None,
+                             releasing=orderly_release.pending)
                 ser.update_lines(dce.online or not dce.carrier_detect, dce.ring_indicator(), True,
 
                                  dce.flow_control in (1,3),
@@ -6712,9 +7078,14 @@ def run_pty(
                     unified_hangup()
                     dce.notify_call_progress("NO CARRIER")
                 elif connect_pending and online_session.failed:
-                    # The line never trained: give up like a real modem.
+                    # The line never trained: give up like a real modem. A V.34 start-up that failed to train with a
+                    # far end whose JM offered other modulations is recorded as such; the next call (the terminal
+                    # program's redial) still negotiates from the full configured menu.
                     connect_pending = False
-                    _note_call_end(online_session, "training-failed", cause=online_session.failure_cause())
+                    cause = online_session.failure_cause()
+                    menu = online_session.fallback_menu() if dce._direction == "originate" else None
+                    detail = remember_fallback(menu, f"ended without data mode ({cause})") if menu else {}
+                    _note_call_end(online_session, "training-failed", cause=cause, **detail)
                     unified_hangup()
                     dce.notify_call_progress("NO CARRIER")
             if orderly_release.pending:
@@ -6732,11 +7103,19 @@ def run_pty(
                 deliver_received(held)
             escape_detector.guard_time = max(0.02, dce.registers[12] / 50.0)      # S12 in 1/50 s
             escape_detector.plus_char = dce.registers[2]                          # S2
+            if held_during_release and not orderly_release.pending:
+                data = bytes(held_during_release) + (data or b"")
+                held_during_release.clear()
             if data:
                 if orderly_release.pending:
                     # Do not allow a new ATD/ATA to replace the still-active
-                    # media session while its orderly LAPM release is draining.
-                    term_write(dce._result("ERROR"))
+                    # media session while its orderly LAPM release is draining:
+                    # hold the input and run it when the release ends.
+                    if len(held_during_release) + len(data) <= MAX_COMMAND_BYTES * 4:
+                        held_during_release.extend(data)
+                    else:
+                        held_during_release.clear()
+                        term_write(dce._result("ERROR"))
                 elif dial_abort_applies(active_outbound, online_session, dce.online, connect_pending, iax_dial_pending):
                     # Break before connect: hang up everything in flight and
                     # report NO CARRIER, ready for the next command. Both legs
@@ -6761,6 +7140,7 @@ def run_pty(
                         iax_dial_pending = False
                         iax_media_active = False
                     dce.outgoing_pending = False
+                    preanswer.stop()
                     dce.notify_call_progress("NO CARRIER")
                 elif data_mode and (online_session is not None or software_loop is not None or local_digital_loop):
                     passthrough = escape_detector.feed(dce.filter_ifc_input(data), time.monotonic())
@@ -6877,7 +7257,19 @@ def run_pty(
                 if len(packet) >= 12 and packet[0] >> 6 == 2:
                     payload_type = packet[1] & 0x7F
                     payload = packet[12:]
-                    if (online_session is not None
+                    stream = (rtp_from, struct.unpack_from("!I", packet, 8)[0])
+                    if stream not in stale_streams and stream not in call_streams:
+                        if len(call_streams) < CALL_STREAMS_MAX:
+                            call_streams.add(stream)  # seen during this call, whether the receiver admits it or not
+                        else:
+                            call_streams.add(STREAMS_OVERFLOW)
+                    if stream in stale_streams:
+                        # The previous call still sending after our BYE: not the current call's call progress, media
+                        # clock or receiver. The boundary is the SIP call: a new call is a new RTP session, whose
+                        # SSRC is chosen at random (RFC 3550 8.1), so the same source and SSRC is the old call (a
+                        # collision is about 2**-32).
+                        pass
+                    elif (online_session is not None
                             and payload_type == online_session.rtp_payload_type):
                         # The far end's sample clock disciplines ours (media_time): learn from this arrival on the host
                         # clock, then hand the receive path its media-time stamp.
@@ -6888,6 +7280,9 @@ def run_pty(
                                                                      clock_context=clock_context)
                         deliver_received(decoded)
                     elif payload_type == 0 and dce.outgoing_pending:
+                        # Call progress of the call being placed, never the previous call's trailing packets (those
+                        # classified as VOICE and ended a call, 2026-12-13).
+                        preanswer.write(payload)
                         pcm = struct.pack(
                             f"<{len(payload)}h",
                             *(ulaw_to_linear(sample) for sample in payload),
@@ -6906,6 +7301,10 @@ def run_pty(
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            preanswer.stop()
+        except NameError:                       # the worker stopped before its call state existed
+            pass
         try:
             final_hangup()                      # never leave a call up at the far end (BYE / CANCEL)
         except Exception as exc:                # noqa: BLE001 -- shutting down regardless
@@ -6940,8 +7339,17 @@ def preimport_v34_modules() -> None:
                  # V.92 PCM: 86 ms of CPU on the RTP thread, the one >40 ms step in every V.92 digital
                  # split-gate run since 11-18 (51-79 ms, on the packet before digital codewords start;
                  # never on V.90). review-11-27.
-                 'v92_digital_session', 'v92_info'):
+                 'v92_digital_session', 'v92_info',
+                 # Connected-rate control attaches at the start of V.34 data mode, exactly while V.42 establishes
+                 # (2026-12-14: first-use work there put the receiver behind T401).
+                 'v34_rate_live', 'v34_rate_change', 'v34_power_table'):
         import_module(name)
+    # One-time tables every V.34 call builds on first use: the receive point tables (B1 qualification, on the RTP
+    # thread) and the far-echo canceller's notch kernels (45 ms on a 2015 i5, at the start of Phase 2).
+    from v34_datarx import prewarm_v34_receive_tables
+    prewarm_v34_receive_tables()
+    from v34_echo import _notch_kernels
+    _notch_kernels()
 
 
 def _prewarm_v34_receiver_tables_for_v90_profiles(args) -> None:
@@ -6949,6 +7357,70 @@ def _prewarm_v34_receiver_tables_for_v90_profiles(args) -> None:
     if args.v90_digital_answerer_profile or args.v90_analogue_caller_profile:
         from v34_datarx import prewarm_v34_receive_tables
         prewarm_v34_receive_tables()
+
+
+def _warm_before_media(args) -> None:
+    """Every import, table and native kernel a call would otherwise build on first use on the media threads.
+    main() runs it before opening DTE or media; the self-test real-time gate runs it before its stopwatch."""
+    from v34_equalizer_backend import warmup as warm_equalizer_backend
+    warm_equalizer_backend()  # Fail/prepare explicit opt-in before opening DTE or media.
+    if os.environ.get('V34_NATIVE_FEEDBACK')=='1':
+        from v34_feedback_native import warmup as warm_feedback
+        warm_feedback()
+    if os.environ.get('V34_NATIVE_DECISION_FEEDBACK')=='1':
+        import numpy as np
+        from v34_data import QUARTER
+        from v34_decision_feedback_native import warmup as warm_decision_feedback
+        warm_decision_feedback(np.asarray(QUARTER[:4],dtype=np.complex128))
+    if args.v90_digital_answerer_profile or args.v90_analogue_caller_profile:
+        # Precompute deterministic V.34 power estimates before media starts.
+        # The digital answerer needs them when CP selects an analogue rate;
+        # the analogue-caller profile can select a V.34 answerer fallback,
+        # whose first DataTx estimate would otherwise run inside Phase 4 on
+        # the RTP receive callback.
+        from v90_upstream_data import warmup_v90_receiver_power
+        warmup_v90_receiver_power()
+        # Both V.90 profiles can transition into a V.34/V.42 session. The
+        # answerer fallback otherwise imports LAPM and its detector on the
+        # first media callback that starts V.42, which can hold the RTP/DSP
+        # path for tens of milliseconds.
+        import v42_lapm  # noqa: F401
+    if args.v90_digital_answerer_profile:
+        # V.90 creates the LAPM adapter when a valid CP profile is accepted.
+        # Import it here so its V.42 module graph cannot pause the RTP receive
+        # loop at the live Phase 4 -> LAPM transition.
+        import v90_lapm  # noqa: F401
+    if args.v90_analogue_caller_profile:
+        # Import the caller adapter before SIP media starts, avoiding a
+        # first-use module import on the RTP callback during V.8 selection.
+        import v90_analogue_caller_engine  # noqa: F401
+    if args.v90_digital_answerer_profile or args.v90_analogue_caller_profile:
+        # B1 qualification creates the V.34 data receiver on the RTP thread.
+        # Its immutable point dictionaries can trigger a costly GC cycle after
+        # Phase 2/3 allocations, so build every supported mapper table before
+        # opening media. The cache is shared by all profiles using the same M/q.
+        _prewarm_v34_receiver_tables_for_v90_profiles(args)
+    if (os.environ.get('V34_TRN_GRADIENT') in ('1','auto')
+            or os.environ.get('V34_TRN_CLOCK_NATIVE')=='1'
+            or os.environ.get('V34_SYMBOL_INTERP_NATIVE')=='1'):
+        from v34_interp_native import warmup as warm_interpolation
+        warm_interpolation()
+    if os.environ.get('V34_NATIVE_TRELLIS')=='1':
+        from v34_trellis_native import warmup
+        warmup()
+    if os.environ.get('V34_B1_NOISE_PREDICTIVE')=='1':
+        from v34_noise_kernel import warmup
+        warmup()
+    if os.environ.get('V34_GAP_PRECODER_TRELLIS')=='1':
+        from v34_transport import per_survivor_precoder_erasure_enabled
+        if not per_survivor_precoder_erasure_enabled():
+            raise ValueError('V34_GAP_PRECODER_TRELLIS requires V34_GAP_RECOVERY=1')
+        from v34_noise_kernel import available, warmup
+        if not available() or not warmup():
+            raise RuntimeError('per-survivor precoder erasure requires Numba')
+        import v34_noise_stream  # noqa: F401 -- avoid first-use import in the media callback
+    if args.v34_preimport or os.environ.get("V34_PREIMPORT") == "1":     # V34_PREIMPORT=1 is the same switch for runners that cannot pass a flag
+        preimport_v34_modules()
 
 
 def main(serial_backend=None, control=None, nvram=None) -> None:
@@ -7069,7 +7541,8 @@ def main(serial_backend=None, control=None, nvram=None) -> None:
         from contextlib import redirect_stdout
         with redirect_stdout(sys.stderr):
             report = self_test(OnlineAudioSession, line_from_ms, AtDce,
-                               with_payload=args.self_test_payload)
+                               with_payload=args.self_test_payload,
+                               warm=lambda: _warm_before_media(args))
         print(json.dumps(report, indent=2))
         raise SystemExit(0 if report['status'] == 'PASS' else 1)
     if args.metrics_file:os.environ['EL_MODEM_METRICS_FILE']=args.metrics_file
@@ -7100,65 +7573,7 @@ def main(serial_backend=None, control=None, nvram=None) -> None:
     if os.environ.get('V34_DATA_TRACE'):
         from v34_data_trace import install as install_data_trace
         install_data_trace()
-    from v34_equalizer_backend import warmup as warm_equalizer_backend
-    warm_equalizer_backend()  # Fail/prepare explicit opt-in before opening DTE or media.
-    if os.environ.get('V34_NATIVE_FEEDBACK')=='1':
-        from v34_feedback_native import warmup as warm_feedback
-        warm_feedback()
-    if os.environ.get('V34_NATIVE_DECISION_FEEDBACK')=='1':
-        import numpy as np
-        from v34_data import QUARTER
-        from v34_decision_feedback_native import warmup as warm_decision_feedback
-        warm_decision_feedback(np.asarray(QUARTER[:4],dtype=np.complex128))
-    if args.v90_digital_answerer_profile or args.v90_analogue_caller_profile:
-        # Precompute deterministic V.34 power estimates before media starts.
-        # The digital answerer needs them when CP selects an analogue rate;
-        # the analogue-caller profile can select a V.34 answerer fallback,
-        # whose first DataTx estimate would otherwise run inside Phase 4 on
-        # the RTP receive callback.
-        from v90_upstream_data import warmup_v90_receiver_power
-        warmup_v90_receiver_power()
-        # Both V.90 profiles can transition into a V.34/V.42 session. The
-        # answerer fallback otherwise imports LAPM and its detector on the
-        # first media callback that starts V.42, which can hold the RTP/DSP
-        # path for tens of milliseconds.
-        import v42_lapm  # noqa: F401
-    if args.v90_digital_answerer_profile:
-        # V.90 creates the LAPM adapter when a valid CP profile is accepted.
-        # Import it here so its V.42 module graph cannot pause the RTP receive
-        # loop at the live Phase 4 -> LAPM transition.
-        import v90_lapm  # noqa: F401
-    if args.v90_analogue_caller_profile:
-        # Import the caller adapter before SIP media starts, avoiding a
-        # first-use module import on the RTP callback during V.8 selection.
-        import v90_analogue_caller_engine  # noqa: F401
-    if args.v90_digital_answerer_profile or args.v90_analogue_caller_profile:
-        # B1 qualification creates the V.34 data receiver on the RTP thread.
-        # Its immutable point dictionaries can trigger a costly GC cycle after
-        # Phase 2/3 allocations, so build every supported mapper table before
-        # opening media. The cache is shared by all profiles using the same M/q.
-        _prewarm_v34_receiver_tables_for_v90_profiles(args)
-    if (os.environ.get('V34_TRN_GRADIENT') in ('1','auto')
-            or os.environ.get('V34_TRN_CLOCK_NATIVE')=='1'
-            or os.environ.get('V34_SYMBOL_INTERP_NATIVE')=='1'):
-        from v34_interp_native import warmup as warm_interpolation
-        warm_interpolation()
-    if os.environ.get('V34_NATIVE_TRELLIS')=='1':
-        from v34_trellis_native import warmup
-        warmup()
-    if os.environ.get('V34_B1_NOISE_PREDICTIVE')=='1':
-        from v34_noise_kernel import warmup
-        warmup()
-    if os.environ.get('V34_GAP_PRECODER_TRELLIS')=='1':
-        from v34_transport import per_survivor_precoder_erasure_enabled
-        if not per_survivor_precoder_erasure_enabled():
-            raise ValueError('V34_GAP_PRECODER_TRELLIS requires V34_GAP_RECOVERY=1')
-        from v34_noise_kernel import available, warmup
-        if not available() or not warmup():
-            raise RuntimeError('per-survivor precoder erasure requires Numba')
-        import v34_noise_stream  # noqa: F401 -- avoid first-use import in the media callback
-    if args.v34_preimport or os.environ.get("V34_PREIMPORT") == "1":     # V34_PREIMPORT=1 is the same switch for runners that cannot pass a flag
-        preimport_v34_modules()
+    _warm_before_media(args)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, TerminationGuard.handle_sigterm)   # docker stop, kill: clean up (see the class)
     try:

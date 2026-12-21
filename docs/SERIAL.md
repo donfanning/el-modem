@@ -131,3 +131,47 @@ Use raw TCP, not Telnet. These tools are third-party dependencies and are not
 bundled. The bridge qualifies byte/AT communication; full RS232 modem-control
 signals and Windows 10/11 Secure Boot/HVCI deployment are not established by this
 result.
+
+## Using SyncTERM
+
+<!-- DRAFT, uncommitted. Tested 2026-12-21. Re-run the Windows route on the 1.0 exe once public CI builds it. -->
+
+SyncTERM draws ANSI colour and CP437 characters and does ZMODEM, so it suits BBSes. The dashboard's
+F5 terminal does not: it shows plain ASCII, and every other byte appears as hex. Two routes work.
+
+### Any OS: Raw over TCP (tested on Linux)
+
+Put the modem's serial port on TCP: start `el-modem --serial-backend tcp` when the modems are created
+(first run, or `--modems N`), or set `serial.backend = "tcp"` in that modem's `[[modem]]` table in
+`el-modem.toml`. Modem 1 listens on `127.0.0.1:9100`, modem 2 on `9101`, and so on; the dashboard
+shows the port in the rack, for example `:9100`.
+
+In SyncTERM, add an entry with connection type **Raw**, address `127.0.0.1` and the modem's port, then
+dial with `ATDT`. Tested on Linux: AT commands, a call to `CONNECT 33600/ARQ/V34/LAPM`, a 128 KB ZMODEM
+download (byte-exact), ANSI colours, cursor positioning and CP437 box-drawing, `+++` / `ATH0` to hang up,
+and `NO CARRIER` when the far end logs out. Raw over TCP does not depend on the operating system, but
+macOS was not tested.
+
+### Windows: Modem connection on the virtual COM port
+
+Installing the El-Modem Virtual COM Driver is not enough on its own: on Windows the modem's serial
+backend defaults to TCP, so the modem must be set to use the driver's port. `el-modem setup` creates
+one per modem once the driver is installed (for example `COM4 (pipe ElModemSerial2)`), or start with
+`--serial-backend pipe` when creating modems. Then add a SyncTERM entry with connection type **Modem**
+and the modem device set to that port (`COM3`, say). Tested: the port opens without a DTR
+error, SyncTERM's init and dial strings work and result codes come back, a call reached
+`CONNECT 2400/ARQ/LAPM`, ANSI and CP437 displayed correctly, and a 16 KB ZMODEM download was
+byte-exact. SyncTERM's **Serial** connection type was not tested separately.
+
+Without the driver, El-Modem on Windows already listens on TCP, so modem 1 is on `127.0.0.1:9100` and
+the Raw route above applies. That was not tested on Windows.
+
+### Flow control
+
+Leave SyncTERM's flow control at **RTS/CTS**, its default. With **None**, SyncTERM drops RTS, El-Modem
+holds its replies (the default `&K3` honours RTS), and SyncTERM reports "Modem Not Responding".
+
+### What does not work
+
+SyncTERM's **Serial** and **Modem** connection types on a Linux or macOS pseudo-terminal fail, because a
+PTY has no DTR line and SyncTERM reports "Cannot Raise DTR". Use Raw over TCP there.

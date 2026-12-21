@@ -75,6 +75,7 @@ class V90UpstreamDataReceiver:
         self._b1: list[complex] = []
         self._data_symbols: list[complex] = []
         self._mapper_points: list[complex] = []
+        self._trellis_states: list[int] = []
         self._descrambler_history: list[int] = []
         self._gain = 1 + 0j
         # The B1 fit is qualification-only in the curated default path. Keep
@@ -129,6 +130,12 @@ class V90UpstreamDataReceiver:
                 return self._fail("V.34 B1 receive qualification failed")
             self._b1.clear()
             self._descrambler_history = list(self.receiver.bits[-23:])
+            # Each interval is read with the state of the trellis path that was chosen for it. The bit decoder's own
+            # copy of the encoder state has feedback: after one burst of wrong symbols it stays wrong for the call.
+            vit = self.receiver.vit
+            vit.emit_states = True
+            vit.decided_states.clear()
+            vit.decided_states.extend([None] * len(vit.decided))
             self.state = self.DATA
             self.events.append(("b1-qualified", dict(self.receiver.diagnostics)))
             return []
@@ -144,11 +151,15 @@ class V90UpstreamDataReceiver:
         while self.receiver.vit.decided:
             pair = self.receiver.vit.decided.pop(0)
             self._mapper_points.extend(pair)
+            self._trellis_states.append(self.receiver.vit.decided_states.pop(0))
         output: list[int] = []
         while len(self._mapper_points) >= 8:
             points = self._mapper_points[:8]
             del self._mapper_points[:8]
-            scrambled, _ = self.receiver.drx.decode_frame(points)
+            states = self._trellis_states[:4]
+            del self._trellis_states[:4]
+            scrambled, _ = self.receiver.drx.decode_frame(
+                points, trellis_states=None if None in states else states)
             output.extend(v34_datarx.descramble_stream(
                 scrambled, self._descrambler_history, self.remote_role))
             self._descrambler_history = (self._descrambler_history + scrambled)[-23:]

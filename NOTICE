@@ -1,5 +1,10 @@
-El-Modem community source is offered under GNU GPL version 3 or, at your
-option, any later version (SPDX: GPL-3.0-or-later).
+El-Modem community source is offered under the GNU Affero General Public
+License version 3 or, at your option, any later version
+(SPDX: AGPL-3.0-or-later). If you modify El-Modem and let others use your
+version over a network, section 13 of the license requires you to offer those
+users its source code.
+
+Releases before 1.0 were published under GPL-3.0-or-later and stay under it.
 
 This license applies to original El-Modem code and documentation, except where
 a file carries a different license. Copyright remains with the respective
@@ -18,3 +23,7 @@ The separate Windows UMDF2 driver component in packaging/windows-driver is
 distributed under MS-PL, including its source overlay and reconstruction helper.
 See that directory's LICENSE and README. Microsoft notices are retained; the
 commercial licensing offer above does not grant rights over Microsoft code.
+
+Hayes, USR, Courier and other product, company and service names belong to
+their respective owners. They are used here only to describe compatibility and
+testing. El-Modem is not affiliated with, or endorsed by, any of them.

@@ -83,6 +83,14 @@ class MsPcmTests(unittest.TestCase):
         self.assertEqual([name_for(e) for e in (plain, v92_caller, digital_v90, digital_v92)],
                          ['V.90', 'V.92', 'V.90', 'V.92'])
         self.assertEqual(modem_dce.usr_modulation_token('V.92'), 'V92')
+        # V.90 9.2.2.1.9: INFO1a chose V.34, on either side; the call is V.34 (CONNECT .../V34/...).
+        fell_back, digital_fell_back = Caller(), Digital()
+        fell_back._v92_selected = True
+        fell_back._v34_fallback_engine = object()
+        digital_fell_back.v92_report = {'negotiated': False}
+        digital_fell_back._v34_fallback_engine = object()
+        self.assertEqual([name_for(e) for e in (fell_back, digital_fell_back)], ['V.34', 'V.34'])
+        self.assertEqual(modem_dce.usr_modulation_token('V.34'), 'V34')
 
     def test_v90_profile_has_no_v92_additions(self):
         v90 = builtin_pcm_caller_profile('V90')

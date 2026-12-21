@@ -19,6 +19,7 @@ SETUP_TIMEOUT = 90.0
 
 
 class V34AnswerModem(V42Layer):
+    v42_physical_establishment_recovery = True
     is_v32 = False
     is_v34 = True
 
@@ -77,10 +78,13 @@ class V34AnswerModem(V42Layer):
         self._rate_epoch_seen = 0
         previous = getattr(self, "answerer", None)
         answerer = V34Answerer(**self._answerer_args)
+        # The media path's measured packet gap, for the carrier watch's loss hold (v34_carrier).
+        answerer._path_max_gap = self._path_max_gap_samples
         # A retrain replaces the DSP core; what this call's phase 3 actually measured stays known to the next J choice.
         measured = getattr(previous, "_p3_mse_measured", None)
         if measured is not None:
             answerer._p3_mse_measured = measured
+        answerer._trn_measured.update(getattr(previous, "_trn_measured", {}))      # and what its TRNs measured
         # Lab-only control for reproducing asymmetric MP negotiation through
         # the real DCE/RTP path. AT+MS has one overall ceiling; this test hook
         # lowers only the answerer's answer-to-call transmit offer while
@@ -103,6 +107,8 @@ class V34AnswerModem(V42Layer):
         from v34_receive_dsp import configured
         self.receive_dsp = configured(answerer)
         self._ev_seen = 0
+        from v34_evidence import attach
+        attach(self, answerer, "answer")
         return answerer
 
     def begin_v90_v34_fallback(self, info1d: dict, symbol_rate_index: int, round_trip_samples: int | None = None) -> None:
@@ -184,6 +190,8 @@ class V34AnswerModem(V42Layer):
     def _b1_retrain(self, why: str) -> bool:
         """Our receiver could not qualify the caller's B1 (V.34 11.5.1.1): retrain, offering one step (2400 bit/s) less
         in our receive direction, instead of ending the call. False when the budget or the capabilities say no."""
+        from v34_evidence import emit
+        emit(getattr(self, "answerer", self), "recovery-decision", initiator="local", condition=why, action="_b1_retrain")
         info0c = getattr(self.answerer, "info0c", None)
         if info0c is None:
             return False
@@ -213,6 +221,12 @@ class V34AnswerModem(V42Layer):
         self.answerer = self._new_answerer()
         self.answerer.begin_retrain(info0c)
         return True
+
+    def _path_max_gap_samples(self):
+        """Longest packet-arrival gap the DCE has measured on this call's media path, in samples (None unmeasured)."""
+        m = getattr(self, 'call_measurements', None)
+        gap = getattr(m, 'max_gap', None) if m is not None else None
+        return None if not gap else gap * self.fs
 
     def request_retrain(self, reason='host requested full retrain'):
         """Bounded 11.5.2.1 initiation retaining LAPM and queued bytes."""
@@ -264,6 +278,15 @@ class V34AnswerModem(V42Layer):
     def feed_bytes(self, data: bytes) -> None:
         self.v42_feed_bytes(data)
 
+    @property
+    def v42_peer_left_renegotiation(self) -> bool:
+        """V.42 may ask for a connected rate exchange (11.6) only where this call runs them (V34_CONNECTED_RATE)."""
+        return bool(getattr(getattr(self, 'answerer', None), '_connected_rate_enabled', False))
+
+    def v42_rate_exchange_active(self) -> bool:
+        rate = getattr(getattr(self, 'answerer', None), '_connected_rate', None)
+        return getattr(rate, 'exchange', None) is not None
+
     def request_rate_change(self, cap=None, *, resync=False, rates=None):
         from v34_rate_live import request
         request(self.answerer, 'answer', cap, resync=resync, rates=rates)
@@ -290,8 +313,25 @@ class V34AnswerModem(V42Layer):
     def _bit_sink(self, bits) -> None:
         self._rx_plain += self.v42_rx_bits(bits)
 
+    @property
+    def training_restarts(self) -> int:
+        """Training restarts so far: this wrapper's retrains plus the current core's INFO1 retries (each a §11.5
+        retrain answered during startup). The DCE restarts its connect deadline when this rises, as it does for V.32
+        and V.90. Without it, a V.34 call that retrained twice was cut off by the 45 s deadline 2.4 s after reaching
+        data mode (Particles BBS, 2026-12-08). The core is replaced on each wrapper retrain, so the sum can fall back;
+        the DCE only acts on increases."""
+        core = getattr(self, "answerer", None)
+        return int(getattr(self, "_retrains", 0) or 0) + int(getattr(core, "_info1_retries", 0) or 0)
+
+    def set_v34_event_sink(self, sink):
+        """Install a per-call structured evidence callback, or None to disable."""
+        from v34_evidence import set_sink
+        set_sink(self, sink)
+
     def _ev(self, text: str) -> None:
         self.events.append((round(self._t / self.fs, 3), text))
+        from v34_evidence import semantic
+        semantic(getattr(self, "answerer", self), text)
 
     def _sync_events(self) -> None:
         while self._ev_seen < len(self.answerer.events):
@@ -373,16 +413,28 @@ class V34AnswerModem(V42Layer):
                 self._rate_epoch_seen = epoch
                 self.bit_rate, self.rx_bit_rate = self.answerer.data_rate, self.answerer.rx_rate
                 self.set_v42_rate(self.bit_rate)
+                self.v42_restart_establishment()
                 self._ev(f'connected rate changed: tx={self.bit_rate} rx={self.rx_bit_rate}')
             reason = getattr(self.answerer, '_rate_retrain_reason', None)
+            if reason and getattr(self.answerer, '_rate_cleardown', False):
+                self._fail('far end cleared down the connection (V.34 11.7): ' + reason)
+                return b''
             if reason and not self._retraining:
                 self.request_retrain('connected rate failed: ' + reason)
                 return b''
             if self.state == "data" and not self._retraining:
+                if self.v42_recover_peer_left():
+                    return b''
+                if self.v42_recover_establishment():
+                    return b''
                 lost = self.v42_receive_lost()
                 if lost:
                     self.request_retrain(lost)
                     return b""
+            if self.state == "data" and not self._retraining and getattr(self.answerer, "lost_too_long", False):
+                # The peer's signal is gone (v34_carrier): a budgeted retrain, else the call ends (request_retrain).
+                self.request_retrain('peer carrier lost')
+                return b""
             if getattr(self.answerer, "failed_reason", None):
                 if getattr(self.answerer, "b1_failed", False) and self._b1_retrain(self.answerer.failed_reason):
                     return b""
@@ -396,6 +448,7 @@ class V34AnswerModem(V42Layer):
                     self.bit_rate = self.answerer.data_rate
                     self.rx_bit_rate = self.answerer.rx_rate
                     self.set_v42_rate(self.bit_rate)
+                    self.v42_restart_establishment()
                     self._ev(f"retrain complete: data mode again at {self.bit_rate} bit/s")
                 elif (self._t-self._retrain_t0)/self.fs > self.RETRAIN_TIMEOUT:
                     self._fail(f"retrain did not reach data mode within {self.RETRAIN_TIMEOUT:g} s")
@@ -413,6 +466,8 @@ class V34AnswerModem(V42Layer):
         return out
 
     def _fail(self, why: str) -> None:
+        if self._v42_establishment_request is not None:
+            self.v42_mode = 'lost'
         self._ladder.clear_down(why, t=self._t / self.fs)
         if self._retraining:
             self._retrain_counts['failed'] += 1

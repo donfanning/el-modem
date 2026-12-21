@@ -13,9 +13,9 @@ on:
         type: string
         default: ''
       candidate_version:
-        description: Experimental candidate version (for example 0.6.0-rc1)
+        description: Candidate version (for example 1.0.0 or 1.0.1-rc1)
         type: string
-        default: '0.6.0-rc1'
+        default: '1.0.0'
 permissions:
   contents: read
 jobs:
@@ -78,8 +78,8 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           NATIVE: ${{ inputs.native_builds }}
         run: |
-          all='[{"os":"ubuntu-24.04","target":"linux-x86_64"},{"os":"windows-2022","target":"windows-x86_64"},{"os":"macos-15-intel","target":"macos-x86_64"},{"os":"macos-15","target":"macos-arm64"}]'
-          pr='[{"os":"ubuntu-24.04","target":"linux-x86_64"},{"os":"windows-2022","target":"windows-x86_64"}]'
+          all='[{"os":"ubuntu-24.04","target":"linux-x86_64","container":"almalinux:8"},{"os":"windows-2022","target":"windows-x86_64"},{"os":"macos-15-intel","target":"macos-x86_64"},{"os":"macos-15","target":"macos-arm64"}]'
+          pr='[{"os":"ubuntu-24.04","target":"linux-x86_64","container":"almalinux:8"},{"os":"windows-2022","target":"windows-x86_64"}]'
           targets='[]'
           case "$EVENT" in
             workflow_dispatch)
@@ -103,13 +103,26 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.native-plan.outputs.targets) }}
     runs-on: ${{ matrix.os }}
+    # Linux builds inside AlmaLinux 8 (glibc 2.28) so the bundled libpython, libstdc++, libgomp and libcrypto do not
+    # raise the executable's floor to the runner's glibc: built on ubuntu-24.04 it needed GLIBC_2.38 and would not
+    # start on Ubuntu 22.04 LTS (TODO "Fix first" item 5, Don 2026-12-08). AlmaLinux 8 is maintained until 2029;
+    # Debian 11 left LTS in 2026. Python 3.11 comes from AppStream, which ships the shared libpython PyInstaller
+    # bundles (the manylinux images' Pythons are static). Other targets run on the host.
+    container: ${{ matrix.container }}
     timeout-minutes: 45
     env:
       OPENBLAS_NUM_THREADS: '1'
       NUMBA_CACHE_DIR: ${{ github.workspace }}/build/numba-cache
     steps:
+      - name: Build tools and Python 3.11 in the AlmaLinux 8 container
+        if: matrix.container != ''
+        run: |
+          dnf install -y -q python3.11 python3.11-devel python3.11-pip gcc gcc-c++ make binutils git curl findutils which
+          python3.11 -m venv /opt/el-modem-python
+          echo /opt/el-modem-python/bin >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        if: matrix.container == ''
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@stable
@@ -198,8 +211,8 @@ jobs:
           CANDIDATE_REVISION: ${{ github.sha }}
           CANDIDATE_VERSION: ${{ inputs.candidate_version }}
         run: |
-          if [[ ! "$CANDIDATE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$ ]]; then
-            echo "Invalid experimental candidate version: $CANDIDATE_VERSION" >&2
+          if [[ ! "$CANDIDATE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "Invalid candidate version: $CANDIDATE_VERSION" >&2
             exit 2
           fi
           exe=dist/el-modem
@@ -215,7 +228,7 @@ jobs:
           CANDIDATE_RECIPIENT: ${{ inputs.candidate_recipient }}
           CANDIDATE_VERSION: ${{ inputs.candidate_version }}
         run: |
-          if ($env:CANDIDATE_VERSION -notmatch '^\d+\.\d+\.\d+-rc\d+$') { throw "Invalid experimental candidate version: $env:CANDIDATE_VERSION" }
+          if ($env:CANDIDATE_VERSION -notmatch '^\d+\.\d+\.\d+(-rc\d+)?$') { throw "Invalid candidate version: $env:CANDIDATE_VERSION" }
           ./packaging/windows/build_installer.ps1 -Archive "build/el-modem-$env:CANDIDATE_VERSION-windows-x86_64.zip" -Version $env:CANDIDATE_VERSION -Out build/installer
           $setup = (Get-ChildItem build/installer -Filter '*-setup.exe').FullName
           python packaging/candidate_transport.py $setup "encrypted-candidates/el-modem-$env:CANDIDATE_VERSION-windows-x86_64-setup.exe.age"

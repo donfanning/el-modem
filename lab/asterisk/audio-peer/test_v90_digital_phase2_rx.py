@@ -324,6 +324,57 @@ class DigitalPhase2SignalRxTests(unittest.TestCase):
                 self.assertLessEqual(l1_done.at - expected, fs // 200)
 
 
+    def test_info0a_inside_tone_a_is_not_a_reversal(self):
+        # A repeated INFO0a (V.90 9.2.2.2.1) between stretches of Tone A, from our caller's own transmitter:
+        # turns in its fill and body are data, at every sample alignment and through G.711.
+        from g711 import linear_to_ulaw, ulaw_to_linear
+        from v90_analogue_phase2_tx import AnaloguePhase2Action, V90AnaloguePhase2Transmitter
+        misses = []
+        for fields in ({}, {"rate3429": 1, "disallow3429": 1}, {"rate3429": 1, "disallow3429": 1, "v92": True}):
+            for ack in (0, 1):
+                tx = V90AnaloguePhase2Transmitter(
+                    info0a_fields=fields, info1a_builder=lambda mode: [0] * 70,
+                    probe_builder=lambda seconds, rms: np.zeros(int(seconds * 8000) + 1),
+                    nominal_peak=1000, probe_rms=300)
+                tx.submit([AnaloguePhase2Action(0, "tone_a"), AnaloguePhase2Action(3000, "info0a", ack),
+                           AnaloguePhase2Action(None, "tone_a", after="info0a-complete")])
+                line = tx.render(8000)
+                for shift in range(20):
+                    for coded in (False, True):
+                        y = np.pad(line, (shift, 0))[:len(line)]
+                        if coded:
+                            y = np.array([ulaw_to_linear(linear_to_ulaw(int(round(v)))) for v in y], float)
+                        rx = V90DigitalPhase2SignalRx()
+                        events = []
+                        for start in range(0, len(y), 160):
+                            events.extend(rx.feed(y[start:start + 160], expect="tone_a"))
+                        if any(e.kind == "tone_a_reversal" for e in events):
+                            misses.append((sorted(fields), ack, shift, coded))
+        self.assertEqual(misses, [])
+
+    def test_genuine_tone_a_reversal_is_reported_once_on_time(self):
+        # After its reversal the analogue modem keeps reversed Tone A, or sends L1 10 ms later (V.90 9.2.2.1.4).
+        t = np.arange(2600)
+        misses = []
+        for i in range(60):
+            k = 1200 + i % 20
+            f = 2400 + 3 * (i % 3 - 1)
+            y = 1000 * np.cos(2 * np.pi * f * t / 8000 + (i % 8) * .4) * np.where(t < k, 1.0, -1.0)
+            if i % 2:                                       # L1 after the 10 ms of reversed Tone A
+                l1 = probing_signal(.2, 600)
+                y[k + 80:] = l1[:len(y) - k - 80]
+            if i % 4 >= 2:
+                y = y + np.random.default_rng(100 + i).normal(0, 120, len(y))
+            rx = V90DigitalPhase2SignalRx()
+            events = []
+            for start in range(0, len(y), 160):
+                events.extend(rx.feed(y[start:start + 160], expect="tone_a"))
+            found = [e for e in events if e.kind == "tone_a_reversal"]
+            if len(found) != 1 or abs(found[0].at - k) > 3 or found[0].complete_at - k > 80:
+                misses.append((i, [(e.at, e.complete_at) for e in found]))
+        self.assertEqual(misses, [])
+
+
 class DigitalPhase2AdapterTests(unittest.TestCase):
     def test_unmatched_tone_a_releases_info0d_retry_after_frame_search_window(self):
         controller = V90DigitalPhase2Controller()

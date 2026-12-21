@@ -80,6 +80,7 @@ class DataQuality:
         self.total_cost = 0.0
         self._held_symbols = held_symbols
         self._decision = None              # equalizer decision-error totals at the last window edge
+        self.restores = 0                  # times the receiver was put back to an earlier state (v34_rollback)
 
     def _decision_delta(self, decision):
         """(decision NMSE, its ceiling) since the last window edge, in B1's held-out domain; move the edge.
@@ -96,6 +97,11 @@ class DataQuality:
             return None
         energy = (now[1] - last[1]) / (now[2] - last[2])
         return (now[0] - last[0]) / (now[1] - last[1]), (2.0 / 3.0) / energy
+
+    def receiver_restored(self, decision):
+        """The equalizer was put back to an earlier state: what is pending was measured before that."""
+        self.restores += 1
+        self.sample(suspended=True, decision=decision)
 
     def sample(self, *, suspended=False, held_symbols=None, decision=None):
         """Observe accumulated data cost. Holds discard the whole pending batch.
@@ -143,7 +149,7 @@ class DataQuality:
                     selection_enabled=False, profile=dict(self.profile),
                     symbols=self.symbols, windows=self.window_count,
                     discarded_symbols=self.discarded_symbols,
-                    invalid_batches=self.invalid_batches,
+                    invalid_batches=self.invalid_batches, receiver_restores=self.restores,
                     path_cost_per_symbol=(self.total_cost / self.symbols
                                           if self.symbols else None),
                     recent=[dict(row) for row in self.windows])
@@ -154,5 +160,7 @@ def observe(engine, state, eq):
     if monitor is not None:
         guard = getattr(eq, '_input_guard', None)
         from v34_transport import held_symbols
-        monitor.sample(suspended=bool(getattr(guard, 'holding', False)),
-                       held_symbols=held_symbols(eq), decision=getattr(eq, 'decision_stats', None))
+        row = monitor.sample(suspended=bool(getattr(guard, 'holding', False)),
+                             held_symbols=held_symbols(eq), decision=getattr(eq, 'decision_stats', None))
+        import v34_rollback
+        v34_rollback.observe(engine, state, eq, row)

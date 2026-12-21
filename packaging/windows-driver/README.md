@@ -4,7 +4,7 @@ This reviewed overlay reconstructs the modified Windows UMDF2 ComPort project.
 No binaries, build outputs, certificates, signing keys or machine credentials
 are included. This component (overlay, reconstruction helper and documentation)
 is distributed under the Microsoft Public License in [LICENSE](LICENSE),
-separately from the GPL modem runtime. Original Microsoft notices are retained.
+separately from the AGPL modem runtime. Original Microsoft notices are retained.
 
 Microsoft's baseline is Windows-driver-samples commit
 `2dc3fd3a0cc84a2933f2194e7ec0871584979071`, `serial/VirtualSerial2`.
@@ -22,7 +22,7 @@ python packaging/windows-driver/prepare_source.py /fresh/directory
 Only 14 pinned source files are fetched; the complete Microsoft repository is
 not copied. The resulting standalone project uses the existing WDK solution.
 The full MS-PL license is retained in `LICENSE` and copied to output.
-This component must not be described as part of the GPL-owned DSP core or
+This component must not be described as part of the AGPL-licensed DSP core or
 covered by proprietary incorporation rights over Microsoft's code. It remains
 a separate driver communicating with the modem over a named pipe.
 
@@ -83,18 +83,26 @@ a partial or failed reconstruction does not report PASS.
 To build the whole unsigned bundle (driver, `elmodem-drvinst.exe`, licenses, `SHA256SUMS`):
 
 ```powershell
-packaging\windows-driver\build_driver.ps1 -Out build\windows-driver
+packaging\windows-driver\build_driver.ps1 -Out build\windows-driver -Ewdk E:\
 ```
 
-It needs Visual Studio 2022 17.11+ (or Build Tools) with the C++ x64 tools and the Windows Driver Kit
-component, Python 3 and Git. The WDK and SDK themselves come from NuGet, pinned in
-`nuget/packages.config` (10.0.26100.6584, the kit the driver was qualified with), and `nuget.exe` is
-pinned by SHA-256. The script fails if any installed Windows Kit reaches the compiler's include path, and
+`-Ewdk` names a mounted or unpacked
+[Enterprise WDK](https://learn.microsoft.com/windows-hardware/drivers/download-the-wdk) (qualified with
+10.0.26100.6584), which brings its own compiler; Python 3 and Git are the only other needs. **Build
+anything you release this way:** the EWDK's license has Microsoft's regular terms, with a section on
+distributing the programs you develop.
+
+Without `-Ewdk` the script uses the WDK and SDK from NuGet, pinned in `nuget/packages.config` to the same
+version, with `nuget.exe` pinned by SHA-256. That needs Visual Studio 2022 17.11+ (or Build Tools) with the
+C++ x64 tools and the Windows Driver Kit component. It is for compile checks only: that NuGet WDK carries
+pre-release license terms, which do not mention distributing what is built with it.
+
+Either way the script fails if headers from any other Windows Kit reach the compiler's include path, and
 if the bundle contains a catalog, certificate or key. The `windows-driver` workflow runs it on
 `windows-2025`, which has no standalone WDK, and checks that `overlay.patch` regenerates to exactly
 itself.
 
-CI builds the bundle; it does not install the driver. `build_driver_installer.ps1 -Bundle <bundle>
+CI compiles the bundle and the installer as a check; it publishes neither and does not install the driver. `build_driver_installer.ps1 -Bundle <bundle>
 -Version <v> -Out <dir>` checks the bundle against its `SHA256SUMS` and compiles the separate installer,
 `el-modem-driver.iss`, which runs `elmodem-drvinst install --ports N` and, on uninstall,
 `elmodem-drvinst remove`. Installation is qualified in clean VMs (`lab/windows-installer/clean-vm`):

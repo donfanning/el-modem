@@ -24,7 +24,16 @@ class V90UpstreamDataTests(unittest.TestCase):
             for rate in range(4800, 33601, 2400)
             if v34_negotiation.supported(rate, baud, shaping=False))
         self.assertEqual(warmed, expected)
-        self.assertEqual(cached.cache_info().misses, len(expected))
+        # Profiles in the shipped power table (v34_power_table) need no
+        # simulation; the warm-up simulates each remaining one exactly once.
+        unshipped = [(baud, rate) for baud, rate in expected
+                     if v34_data._shipped_power(rate, baud, False, False, 1.0, 0,
+                                                v34_data._power_estimate_frames(rate, baud)) is None]
+        self.assertEqual(cached.cache_info().misses, len(unshipped))
+        # Media-time lookups after the warm-up never simulate.
+        for baud, rate in expected:
+            v34_data.DataTx._estimate_power(rate, baud, False, (0j, 0j, 0j))
+        self.assertEqual(cached.cache_info().misses, len(unshipped))
 
     def test_b1_qualification_then_streaming_v34_payload_bits(self):
         profile = v34_negotiation.DirectionParameters(9600, 2400, 1800.0)

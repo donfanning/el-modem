@@ -151,6 +151,52 @@ class PtySerialTests(unittest.TestCase):
         finally:
             ser.close()
 
+    def test_no_terminal_is_never_reported_as_a_dtr_drop(self):
+        """Demo finding 3: with no terminal on the PTY, a probe that came due between fds() and service()
+        read "master not readable" as a terminal opening the port, and the next probe's EIO became a DTR
+        drop that hung up a call dialled from the dashboard. Only a select that watched the master counts."""
+        import time
+
+        ser = PtySerial()
+        try:
+            # The probe falls due after fds() has left the master out of the select set.
+            ser._next_probe = time.monotonic() + 0.02
+            self.assertEqual(ser.fds(), [])
+            time.sleep(0.03)
+            self.assertEqual(ser.service([]), (b"", False))
+            self.assertFalse(ser._open)
+            # A busy loop that wakes for other sockets must never see a drop while nobody has the port open.
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                r, _w, _ = select.select(ser.fds(), [], [], 0.01)
+                _data, dropped = ser.service(r)
+                self.assertFalse(dropped)
+        finally:
+            ser.close()
+
+    def test_closing_the_terminal_is_still_a_dtr_drop(self):
+        import time
+
+        ser = PtySerial()
+        fd = os.open(ser.name, os.O_RDWR | os.O_NOCTTY)
+        try:
+            os.write(fd, b"AT\r")
+            r, _w, _ = select.select(ser.fds(), [], [], 1)
+            data, dropped = ser.service(r)
+            self.assertEqual((data, dropped), (b"AT\r", False))
+            os.close(fd)
+            fd = None
+            seen = False
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline and not seen:
+                r, _w, _ = select.select(ser.fds(), [], [], 0.01)
+                seen = ser.service(r)[1]
+            self.assertTrue(seen)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            ser.close()
+
     def test_sets_standard_dte_baud(self):
         ser = PtySerial()
         fd = os.open(ser.name, os.O_RDWR | os.O_NOCTTY)

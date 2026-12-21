@@ -511,6 +511,9 @@ class V92DigitalSession:
                 self._reneg = None
                 self._start_data_listeners(p4)
         if self.lapm is not None:
+            stream = getattr(getattr(p4.data_rx, "new_receiver", p4.data_rx), "rx", None)
+            if getattr(stream, "slip", None) is not None:
+                stream.slip.hdlc = getattr(self.lapm, "v42_mode", None) == "lapm"
             bits = p4.data_rx.take_bits()
             if bits:
                 self.lapm.feed_line_bits(bits)

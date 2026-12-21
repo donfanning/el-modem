@@ -180,6 +180,73 @@ class SelfTests(unittest.TestCase):
                         "answerer must remain silent for the first 200 ms")
         self.assertTrue(any(answer.tx(160)), "ANSam should begin after the 200 ms guard")
 
+    def _lose_caller_cj(self, *, answer_heard=True):
+        """Caller and answerer through 20 ms frames, the caller's CJ lost on the way (a network insertion broke it).
+        With answer_heard False the caller never hears JM, so it keeps sending CM. Returns (call, answer, CM end)."""
+        call = v8.V8Negotiator(True, modulations=v8.V8_MOD_V34)
+        answer = v8.V8Negotiator(False, modulations=v8.V8_MOD_V34)
+        cm_end = None
+        for _ in range(8 * 50):
+            caller_pcm, answer_pcm = call.tx(160), answer.tx(160)
+            if call._stage in ("cj_pending", "post_cj", "done"):
+                cm_end = answer.rx_t if cm_end is None else cm_end
+                caller_pcm = [0] * len(caller_pcm)
+            jm_lost = not answer_heard and answer._stage == "jm"
+            call.rx([0] * len(answer_pcm) if jm_lost else answer_pcm)
+            answer.rx(caller_pcm)
+            if call._stage == "done" and answer._stage == "done":
+                break
+        return call, answer, cm_end
+
+    @unittest.skipUnless(v8.available(), "numpy not installed: V.8 tones cannot be generated")
+    def test_answerer_ends_jm_when_cm_stops_without_cj(self):
+        # V.8 8.2.3: JM normally runs until CJ; if CJ is not received, the absence of CM may end it.
+        call, answer, cm_end = self._lose_caller_cj()
+        self.assertEqual(call.status, 2)
+        self.assertEqual(answer._stage, "done")
+        self.assertTrue(answer.cj_missed)
+        self.assertTrue(answer.result["cj_missed"])
+        self.assertEqual(answer.status, 2)
+        self.assertIsNotNone(cm_end)
+        self.assertLessEqual(answer.rx_t - cm_end, answer._cm_absent + v8.FS // 10)
+
+    @unittest.skipUnless(v8.available(), "numpy not installed: V.8 tones cannot be generated")
+    def test_answerer_keeps_jm_while_cm_continues(self):
+        call, answer, _ = self._lose_caller_cj(answer_heard=False)
+        self.assertEqual(answer._stage, "jm")
+        self.assertFalse(answer.cj_missed)
+
+    @unittest.skipUnless(v8.available(), "numpy not installed: V.8 tones cannot be generated")
+    def test_upstream_dropout_while_cm_continues_does_not_end_jm(self):
+        # A caller that has not yet heard JM keeps sending CM; a 40 or 80 ms gap in it must not
+        # pass for CM having stopped. Both CM lengths: LAPM alone, and with PCM availability.
+        profiles = (
+            ({}, {}),
+            ({"pcm_availability": v8.V8_PCM_ANALOG}, {"pcm_availability": v8.V8_PCM_DIGITAL}),
+        )
+        for call_kw, answer_kw in profiles:
+            for width in (320, 640):
+                for start in range(0, 30 * 160, 160):
+                    with self.subTest(pcm=bool(call_kw), width=width, start=start):
+                        call = v8.V8Negotiator(True, modulations=v8.V8_MOD_V34, protocols=1, **call_kw)
+                        answer = v8.V8Negotiator(False, modulations=v8.V8_MOD_V34, protocols=1, **answer_kw)
+                        for _ in range(8 * 50):
+                            c, a = call.tx(160), answer.tx(160)
+                            call.rx(a)
+                            answer.rx(c)
+                            if answer._stage == "jm":
+                                break
+                        self.assertEqual(answer._stage, "jm")
+                        for j in range(0, 3 * 8000, 160):
+                            c = call.tx(160)
+                            answer.tx(160)
+                            call.rx([0] * 160)
+                            erased = start <= j < start + width
+                            answer.rx([0] * 160 if erased else c)
+                        self.assertEqual(call._stage, "cm")
+                        self.assertEqual(answer._stage, "jm")
+                        self.assertFalse(answer.cj_missed)
+
     @unittest.skipUnless(v8.available(), "numpy not installed: V.8 tones cannot be generated")
     def test_caller_sends_required_silence_after_cj_before_v21(self):
         call = v8.V8Negotiator(True, modulations=v8.V8_MOD_V21)

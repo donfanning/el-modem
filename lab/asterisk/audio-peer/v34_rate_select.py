@@ -296,3 +296,69 @@ def rate_after_b1(nmse: float | None, baud: float | None, failed_rate: int,
         best = min(best, max(measured))
     best = max(best, min_rate(baud))
     return best if best < failed_rate else None
+
+
+def project_steps(probe: dict | None, allowed=None):
+    """Cooperatively prepare the same projection, yielding measured checkpoints.
+
+    A checkpoint's blocks advertise only symbol rates whose carrier predictions
+    have completed. Missing slots are zero, not guessed from a policy default.
+    The synchronous project() remains unchanged for existing callers.
+    """
+    if not (probe or {}).get('tone_response') or not (probe or {}).get('tone_snr_db'):
+        return project(probe, allowed)
+    from v34_call import predicted_equalizer_mse_steps
+    import v34_rx
+    # Finite per-preparation scope, shared only by synthetic hypotheses.
+    # No received-data or line-specific result is retained across calls.
+    reference_cache = {}
+    key = (id(probe['tone_response']), id(probe['tone_snr_db']))
+    cache = _EQ_CAP_CACHE.get(key)
+    if cache is None:
+        if len(_EQ_CAP_CACHE) > 8:
+            _EQ_CAP_CACHE.clear()
+        cache = _EQ_CAP_CACHE[key] = {'probe': probe}
+
+    tones = probe['tone_snr_db']
+    # Structural upper bound: unique, uncached carrier predictions that this
+    # algorithm can request, including the widest-channel floor check. It is
+    # not a step count fitted to a recording; early exits can shorten the plan.
+    widest = v34_tx.SYMBOL_RATES[len(NOMINAL) - 1]
+    pairs = {(round(widest,3),round(v34_tx.CARRIERS[NOMINAL[-1]][1],3))}
+    for i,nominal in enumerate(NOMINAL):
+        if allowed is None or nominal in allowed:
+            baud = v34_tx.SYMBOL_RATES[i]
+            for fc in v34_tx.CARRIERS[nominal]:
+                if sum(fc-baud/2 <= float(f) <= fc+baud/2 for f in tones) >= MIN_TONES:
+                    pairs.add((round(baud,3),round(fc,3)))
+    yield dict(step='projection-plan',prediction_count=sum(pair not in cache for pair in pairs))
+
+    def prediction(baud, fc):
+        pair = (round(baud, 3), round(fc, 3))
+        if pair not in cache:
+            yield dict(step='prediction-start',prediction_started=True)
+            got = yield from predicted_equalizer_mse_steps(
+                probe, baud, fc, 'call', span=v34_rx.phase4_equalizer_span(),
+                reference_cache=reference_cache)
+            cache[pair] = None if got is None else got[0]
+            yield dict(step='prediction-finished',prediction_finished=True)
+        return cache[pair]
+
+    floor = yield from prediction(widest, v34_tx.CARRIERS[NOMINAL[-1]][1])
+    if floor is None or floor <= TRN_FLOOR_NMSE:
+        return project(probe, allowed)
+    completed = []
+    for i, nominal in enumerate(NOMINAL):
+        if allowed is not None and nominal not in allowed:
+            continue
+        baud = v34_tx.SYMBOL_RATES[i]
+        for hi in (0, 1):
+            fc = v34_tx.CARRIERS[nominal][hi]
+            if sum(fc-baud/2 <= float(f) <= fc+baud/2 for f in tones) >= MIN_TONES:
+                yield from prediction(baud, fc)
+        completed.append(nominal)
+        # Widest and every enabled slot in completed are cached: project
+        # cannot start an unfinished prediction while making this checkpoint.
+        blocks = project(probe, completed)
+        yield dict(step='projection-complete-rate', nominal=nominal, blocks=blocks)
+    return project(probe, allowed)

@@ -738,7 +738,7 @@ class WizardState:
             'line': 'SIP', 'server': '', 'port': '', 'user': '', 'password': '',
             'serial.backend': str(own.get('serial.backend') or self.backends[0]),
             'serial.device': str(own.get('serial.device') or ''), 'serial.baud': str(own.get('serial.baud') or 115200),
-            'modem.modulation': 'V92', 'modem.max_rate': '56000', 'modem.error_control': '3', 's0': '1',
+            'modem.modulation': 'V34', 'modem.max_rate': '33600', 'modem.error_control': '3', 's0': '1',
         }
 
     def fields(self, step=None):
@@ -765,8 +765,8 @@ class WizardState:
             return out
         if step == 3:
             standard = self.answers['modem.modulation']
-            return [WizardField('modem.modulation', 'Fastest standard', 'V92: 56k calling out, falls back by itself; '
-                                'answers as V.34', ('V92', 'V90', 'V34', 'V32B'),
+            return [WizardField('modem.modulation', 'Fastest standard', 'V34 is the default; V92 (56k) is experimental and '
+                                'falls back to V.34', ('V34', 'V92', 'V90', 'V32B'),
                                 required=True),
                     WizardField('modem.max_rate', 'Highest rate (bps)', 'calls start here and step down',
                                 config_schema.STANDARD_RATES.get(standard, ())),

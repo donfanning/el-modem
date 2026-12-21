@@ -222,6 +222,30 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(saved['serial_port'],chosen.serial_port)
             reloaded=Supervisor(path)
             self.assertEqual(reloaded.effective(reloaded.specs[0]).serial_port,chosen.serial_port)
+    @unittest.skipIf(os.name=='nt','TIME_WAIT does not block binds on Windows')
+    def test_tcp_serial_port_in_time_wait_is_kept(self):
+        # A modem that just quit leaves its accepted connection in TIME_WAIT.
+        # The listener binds with SO_REUSEADDR, so the configured port is still
+        # usable; the start-time probe must agree and not move (and save) it.
+        listener=socket.socket();listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        listener.bind(('127.0.0.1',0));listener.listen(1);port=listener.getsockname()[1]
+        client=socket.create_connection(('127.0.0.1',port));accepted,_=listener.accept()
+        accepted.close();client.close();listener.close()
+        plain=socket.socket()
+        try:
+            plain.bind(('127.0.0.1',port))
+        except OSError:
+            pass
+        else:
+            plain.close();self.skipTest('this host did not leave the port in TIME_WAIT')
+        finally:
+            plain.close()
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json');spec=s.add(serial='tcp')
+            s.configure(s.specs[0],{'serial_port':port})
+            chosen=s._refresh_ports_for_start(spec.id)
+            self.assertEqual(chosen.serial_port,port)
+            self.assertEqual(Supervisor(root+'/config.json').effective(s.specs[0]).serial_port,port)
     def test_worker_nonzero_exit_after_ready_is_still_failure(self):
         with tempfile.TemporaryDirectory() as root:
             s=Supervisor(root+'/config.json');spec=s.add(serial='pty');s.started.add(spec.id)
@@ -279,6 +303,21 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(serial_backend_choices('win32'),('tcp','pipe','com'))
         self.assertEqual(serial_backend_choices('darwin'),('pty','tcp','device'))
         self.assertEqual(serial_backend_choices('linux'),('driver','pty','tcp','device'))
+    async def test_dial_prompt_typing_replaces_the_last_number(self):
+        # Demo finding 3: the prompt was pre-filled with the last number and typing appended to it.
+        from modem_tui import DialPrompt, ModemApp
+        with tempfile.TemporaryDirectory() as root:
+            s=Supervisor(root+'/config.json');s.add(serial='pty');app=ModemApp(s)
+            dialled=[]
+            async with app.run_test(size=(80,25)) as pilot:
+                await pilot.pause()
+                app.push_screen(DialPrompt('*613234365249',dialled.append));await pilot.pause()
+                await pilot.press('1','0','5','enter');await pilot.pause()
+                app.push_screen(DialPrompt('*613234365249',dialled.append));await pilot.pause()
+                await pilot.press('enter');await pilot.pause()
+                app.push_screen(DialPrompt('',dialled.append));await pilot.pause()
+                await pilot.press('enter');await pilot.pause()
+        self.assertEqual(dialled,['105','*613234365249'])
     async def test_one_modem_is_a_front_panel_not_a_stack(self):
         from modem_tui import ModemApp
         from textual.widgets import Static
@@ -558,6 +597,9 @@ class WizardInputTests(unittest.TestCase):
         self.assertIn('El-Modem',options[0][1])
         w.step=3
         rates=next(f for f in w.fields() if f.name=='modem.max_rate')
+        self.assertEqual(rates.choices[0],'33600')
+        w.answer('modem.modulation','V92')
+        rates=next(f for f in w.fields() if f.name=='modem.max_rate')
         self.assertEqual(rates.choices[0],'56000')
         with mock.patch('modem_ports.port_choices',return_value=[('COM5','COM5  x')]) as probe:
             w.answer('serial.backend','com')
@@ -571,10 +613,20 @@ class WizardInputTests(unittest.TestCase):
             for field in w.fields(step):
                 with self.subTest(field=field.name):self.assertLessEqual(len(field.help),76)
 
-    def test_defaults_are_v92_and_v42(self):
+    def test_defaults_are_the_factory_v34_and_v42(self):
+        # 56k is off by default (KNOWN_LIMITATIONS); the wizard offers V92 but does not pick it.
         w=self.state()
         self.assertEqual((w.answers['modem.modulation'],w.answers['modem.max_rate'],w.answers['modem.error_control']),
-                         ('V92','56000','3'))
+                         ('V34','33600','3'))
+        field=next(f for f in w.fields(3) if f.name=='modem.modulation')
+        self.assertEqual(field.choices[0],'V34')
+
+    def test_default_answers_save_v34_not_v92(self):
+        w=self.state()
+        w.answers.update(server='pbx.lab',user='301')
+        changes,_=w.changes()
+        saved={key.name:value for key,*_,value in changes}
+        self.assertEqual((saved['modem.modulation'],saved['modem.max_rate']),('V34','33600'))
 
     def test_a_broken_modem_in_the_file_is_named(self):
         with tempfile.TemporaryDirectory() as root:

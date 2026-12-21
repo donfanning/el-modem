@@ -74,6 +74,28 @@ class MediaTimeTests(unittest.TestCase):
         feed(mt, clock, 0.5, 10)                           # not a clock error: a stream at the wrong rate
         self.assertEqual(mt.ratio, 1.0)
 
+    def test_a_step_in_the_lateness_is_not_a_clock_rate(self):
+        """Live V.90 call 2026-12-16: the far end moved its RTP timestamps 480 ms just after answering; the clock took it
+        for a 6.7 % rate error and slowed our transmit until both ends gave up."""
+        for at_s in (0.3, 2.5, 6.0, 15.0):
+            for step_s in (0.48, 0.07, -0.48):
+                for seed in range(5):
+                    clock = FakeClock(); mt = MediaTime(clock)
+                    stream = Stream(clock, 1.0, jitter_ms=1.0, seed=seed)
+                    stream.run(mt, at_s)
+                    stream.ts -= int(step_s * FS)
+                    for _ in range(30):
+                        stream.run(mt, 1)
+                        self.assertLess(abs(mt.ratio - 1.0), 0.002, (at_s, step_s, seed))
+
+    def test_a_slow_host_clock_is_still_learned_across_a_step(self):
+        clock = FakeClock(); mt = MediaTime(clock)
+        stream = Stream(clock, 0.957)
+        stream.run(mt, 2.5)
+        stream.ts -= int(0.48 * FS)
+        stream.run(mt, 26)
+        self.assertAlmostEqual(mt.ratio, 1 / 0.957, delta=0.001)
+
     def test_raw_delay_converts_media_seconds_to_host_seconds(self):
         clock = FakeClock(); mt = MediaTime(clock)
         feed(mt, clock, 0.957, 10)

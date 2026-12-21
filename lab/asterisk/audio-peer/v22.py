@@ -63,6 +63,12 @@ from v42_layer import V42Layer, _Framer
 
 FS = 8000
 BAUD = 600
+# A Bell 212A answerer qualifies the caller's scrambled mark for 270 ms and then
+# leaves its 2225-Hz tone; the caller hears that a circuit round trip later. The
+# caller allows two seconds for the round trip and detector tails (longest round
+# trip measured on our calls is about 1.5 s); a tone that outlasts both belongs to
+# a Bell 103 answerer, which waits far longer than this for the calling carrier.
+BELL212A_ANSWER_RESPONSE_S = 0.270 + 2.0
 T = FS / BAUD                                            # 13.33 samples per symbol
 LOW, HIGH = 1200.0, 2400.0
 # Signed 16-bit telephony PCM: a full-scale sine is +3.14 dBm0, using
@@ -363,6 +369,14 @@ class V22Modem(V42Layer):
         self._rate_s1_start_symbol: int | None = None
         self._qam_until: int | None = None
         self._rate_change_attempts = 0
+        # Measured 16-QAM decision quality (see _qam_measure): from which rx symbol it runs, its running statistics, and
+        # whether a measured step-down to 1200 was already refused by a far end without §6.6.
+        self._qmon_from: int | None = None
+        self._qmon_n = 0
+        self._qmon_err = 0.0
+        self._qmon_pow = 0.0
+        self._step_down_pending = False
+        self._step_down_refused = False
         self._state = "wait"
         self._rx_ready = False
         try:
@@ -383,6 +397,16 @@ class V22Modem(V42Layer):
         self._bell103_fallback = False
         self._bell_leased_recovering = False
         self._bell103_mark_samples = 0
+        self._bell_tone_after_mark = 0
+        if profile == "bell212a" and calling_party and not self.bell212_leased_line:
+            # Bell 212A is dual-speed on call as well: the 2225-Hz answer tone is
+            # also a Bell 103 answerer's mark. Keep a Bell 103 originate engine
+            # warm; it is selected only when that tone outlasts the time a
+            # 1200-bit/s answerer takes to answer our scrambled mark.
+            from bell103_engine import Bell103Engine
+
+            self._bell103_fallback_engine = Bell103Engine(
+                True, amplitude=self.rms * math.sqrt(2.0))
         if profile == "bell212a" and not calling_party:
             # Bell 212A is dual-speed on answer: keep an independent Bell 103
             # receiver warm while the high-speed answer mark is sent. It is
@@ -546,6 +570,11 @@ class V22Modem(V42Layer):
         override = os.environ.get("V42_DETECT_EXTRA_S")
         return max(0.0, float(override)) if override is not None else self.V42_DETECT_EXTRA_S
 
+    def _rx_holdback_clear(self) -> None:
+        """Discard received data held back at a retrain: ours and any line bits the V.42 layer is holding."""
+        self._s1_rx_holdback.clear()
+        self.v42_rx_discard()
+
     def _plain_tx_bit(self) -> int:
         return self._app_bits.popleft() if self._app_bits else 1
 
@@ -680,6 +709,7 @@ class V22Modem(V42Layer):
             self._rx_600_active = True
             self._rate = 600
             self._deframe.buf.clear()
+            self.v42_rx_discard()
             self._rx_600_switch_sample = None
             self._discard_batches = 0
             self._rx_buf.clear()
@@ -694,7 +724,8 @@ class V22Modem(V42Layer):
                 if self.v42_mode in ("detect", "lapm"):
                     data += self.v42_read()
                 return data
-            if self._state == "bell_answer_tone" and self._bell_fsk_mark_present(x):
+            if (not self.calling and self._state == "bell_answer_tone"
+                    and self._bell_fsk_mark_present(x)):
                 self._bell103_mark_samples += len(x)
             else:
                 self._bell103_mark_samples = 0
@@ -705,8 +736,10 @@ class V22Modem(V42Layer):
                 # so expose only symbols decoded from the selected mode.
                 return b""
         answer_tone = False
+        bell_call_startup = (self.profile == "bell212a" and not self._rx_ready and self._state in (
+            "bell_call_wait_tone", "bell_call_wait_mark", "bell_call_mark"))
         detect_2225 = self.calling and (
-            self.profile == "bell212a" and self._state == "bell_call_wait_tone"
+            bell_call_startup
             or self.profile in ("v22", "v22bis") and self._state == "wait"
         )
         if detect_2225:
@@ -716,7 +749,9 @@ class V22Modem(V42Layer):
             # documented national substitute for unscrambled binary 1; in
             # Bell 212A it is the answer mark. Never notch the data phase.
             gate_until = self._bell_answer_tone_gate_until
-            if gate_until is None or self._rx_samples <= gate_until:
+            if bell_call_startup or gate_until is None or self._rx_samples <= gate_until:
+                # A Bell 212A caller watches the tone until the answerer's
+                # scrambled mark arrives: a steady 2225 Hz is never 1200 bit/s.
                 answer_tone = self._qualify_2225_answer_tone(x)
             else:
                 self._bell_answer_tone_present = False
@@ -725,6 +760,11 @@ class V22Modem(V42Layer):
         # The 2225 Hz answer mark is not a DPSK carrier. Suppress it until it
         # ends so the high-channel V.22 demodulator cannot acquire the tone.
         rx = np.zeros_like(x) if answer_tone else x
+        if self.calling and self.profile == "bell212a" and self._state == "bell_call_mark":
+            self._bell_tone_after_mark = self._bell_tone_after_mark + len(x) if answer_tone else 0
+            if self._bell_tone_after_mark >= int(BELL212A_ANSWER_RESPONSE_S * FS):
+                self._select_bell103_call_fallback()
+                return b""
         for z in self._rb.feed(rx):
             self._on_symbol(z)
         if not self._rb.carrier:                       # no symbols arrive once the carrier is gone
@@ -735,7 +775,7 @@ class V22Modem(V42Layer):
             data += self.v42_read()
         if self.profile == "v22bis" and self.v42_mode not in ("detect", "lapm"):
             if self._rx_data_clamped:
-                self._s1_rx_holdback.clear()
+                self._rx_holdback_clear()
                 return b""
             if data:
                 self._s1_rx_holdback.append((self._rb.symbols, data))
@@ -784,6 +824,22 @@ class V22Modem(V42Layer):
         self._bell103_fallback_engine.select_after_qualified_mark()
         self._state = "bell_answer_fsk"
         self._bell_answer_tone_end = self._tx_n
+        self._rate = self.target_rate = 300
+        self._rx_ready = True
+        self._rx_buf.clear()
+        self.connected = self._bell103_fallback_engine.connected
+        self._connected_at = self._rx_samples
+        self._event("BELL212A_FALLBACK_103", 300)
+        self._event("TRAINING_SUCCEEDED", -4)
+
+    def _select_bell103_call_fallback(self) -> None:
+        """The answerer kept its 2225-Hz mark through our scrambled mark: it is Bell 103."""
+        if self.min_rate > 300:
+            self._reject_rate_below_minimum(300)
+            return
+        self._bell103_fallback = True
+        self._bell103_fallback_engine.select_after_qualified_mark()
+        self._state = "bell_call_fsk"
         self._rate = self.target_rate = 300
         self._rx_ready = True
         self._rx_buf.clear()
@@ -855,7 +911,7 @@ class V22Modem(V42Layer):
                 self._rx_clamp_until_symbol = None
                 self._rx_buf.clear()
                 self._rx_bytes.clear()
-                self._s1_rx_holdback.clear()
+                self._rx_holdback_clear()
                 self._deframe.reset_partial()
             if self.profile in ("v22", "v22bis") and self.connected:
                 # Circuit 104 is clamped to binary 1 while carrier is absent.
@@ -865,10 +921,11 @@ class V22Modem(V42Layer):
                 self._rx_clamp_until_symbol = None
                 self._rx_retrain_pending = False
                 self._rx_buf.clear()
-                self._s1_rx_holdback.clear()
+                self._rx_holdback_clear()
                 partial_frame = getattr(self._deframe, "buf", None)
                 if partial_frame is not None:
                     partial_frame.clear()
+                    self.v42_rx_discard()
         if self.connected and self._rb.carrier_lost_for > int(0.5 * FS):
             self.connected = False
             if self.profile == "bell212a" and self.bell212_leased_line:
@@ -889,7 +946,7 @@ class V22Modem(V42Layer):
         self._rx_clamp_until_symbol = None
         self._rx_buf.clear()
         self._rx_bytes.clear()
-        self._s1_rx_holdback.clear()
+        self._rx_holdback_clear()
         self._deframe.reset_partial()
         self._ones = self._zeros = 0
         self._rate = 1200
@@ -964,7 +1021,7 @@ class V22Modem(V42Layer):
         self._rx_ready = False
         self._rx_buf.clear()
         self._rx_bytes.clear()
-        self._s1_rx_holdback.clear()
+        self._rx_holdback_clear()
         self._rate_control_target = rate
         self._s1_phase = 0
         self._actions.clear()
@@ -1032,6 +1089,7 @@ class V22Modem(V42Layer):
         if rate == 2400:
             self._qam_from = rx_switch_symbol
             self._qam_until = None
+            self._start_qam_monitor(rx_switch_symbol)
         else:
             self._qam_until = rx_switch_symbol
         self._at(tx_switch_after_ms, lambda: self._set_tx("scr1", rate))
@@ -1047,11 +1105,23 @@ class V22Modem(V42Layer):
         elapsed_ms = max(0.0, (self._rb.symbols - start) * 1000.0 / BAUD)
         self._qam_from = start + int(round(0.450 * BAUD)) if rate == 2400 else self._qam_from
         self._qam_until = start + int(round(0.450 * BAUD)) if rate == 1200 else None
+        if rate == 2400:
+            self._start_qam_monitor(self._qam_from)
+        if self._step_down_pending and rate != self._rate_control_target:
+            # A far end without §6.6 answers our S1 as a §6.4 retrain (S1, then scrambled ones = rate dibit 11). Keep
+            # 2400 and do not ask again in this call: repeating would only interrupt the data every frame window.
+            self._step_down_pending = False
+            self._step_down_refused = True
+            self._event("RATE_STEP_DOWN_REFUSED", rate)
         self._at(max(0.0, 600.0 - elapsed_ms), lambda: self._set_tx("scr1", rate))
         self._at(max(0.0, 800.0 - elapsed_ms), lambda: self._finish_rate_change(rate))
 
     def _respond_rate_change(self, rate: int) -> None:
         self._rate_control = None
+        if rate < 2400:
+            # Accepted: the 16-QAM measurement has served its purpose. Left running through the 450 ms before the switch,
+            # it asked for the same 1200 a second time (loopback at 5 dB wideband SNR).
+            self._qmon_from = None
         self._rate_control_bits_reset()
         self._rx_data_clamped = True
         self._rx_ready = False
@@ -1076,6 +1146,9 @@ class V22Modem(V42Layer):
         self._rx_clamp_until_symbol = None
         self._rx_retrain_pending = False
         self._rx_buf.clear()
+        self._step_down_pending = False
+        if rate < 2400:
+            self._qmon_from = None
         self._event("RATE_CHANGE_SUCCEEDED", rate)
 
     def _decide(self, z: complex):
@@ -1100,12 +1173,79 @@ class V22Modem(V42Layer):
             return first2, [first2 >> 1, first2 & 1]
         idx = int(np.argmin(np.abs(_PTS - y)))
         q, last2, point = POINTS[idx]
+        if self._qmon_from is not None and self._rb.symbols >= self._qmon_from:
+            self._qam_measure(y)
         e = y * point.conjugate()
         self._track(math.atan2(e.imag, e.real))
         self._agc += 0.002 * ((abs(z) / abs(point)) - self._agc)
         first2 = _CHANGE_INV[(q - self._rx_quadrant) % 4]
         self._rx_quadrant = q
         return first2, [first2 >> 1, first2 & 1, last2 >> 1, last2 & 1]
+
+    def _start_qam_monitor(self, qam_from: int, *, fresh: bool = False) -> None:
+        """Measure 16-QAM decisions from the far end's 2400 start. The receiver switches 450 ms after the S1 end it keys on,
+        the far end's 2400 scrambled ones start at 600 ms (§6.3.1.1, §6.4, §6.6); the 150 ms between them are still
+        1200 DPSK and are not a measure of the 16-QAM line. A retrain or rate change keeps the statistics: it is the
+        same line, and a far end that retrains every 2 s must not keep the measurement from ever completing."""
+        self._qmon_from = qam_from + int(round(0.150 * BAUD))
+        if fresh:
+            self._qmon_n = 0
+            self._qmon_err = 0.0
+            self._qmon_pow = 0.0
+
+    def _frame_bits(self) -> int:
+        """The unit a decision error costs: one V.42 frame (agreed N401 + overhead), or the default N401 before LAPM."""
+        from v42_lapm import DEFAULT_N401, FRAME_OVERHEAD_OCTETS
+        link = getattr(self, "_v42", None)
+        n401 = getattr(link, "rx_n401", None) or DEFAULT_N401
+        return (int(n401) + FRAME_OVERHEAD_OCTETS) * 8
+
+    def _window_frames(self) -> int:
+        """V.42's window k: the frames in flight before an error costs a retransmission cycle, so the horizon over which
+        throughput is decided (the agreed k, or the default before LAPM)."""
+        from v42_lapm import DEFAULT_K
+        link = getattr(self, "_v42", None)
+        return max(1, int(getattr(link, "rx_k", None) or DEFAULT_K))
+
+    def predicted_goodput(self, mse: float) -> tuple[float, float]:
+        """Goodput at 2400 and 1200 predicted from a measured decision error (mean |y - decided point|^2, constellation
+        mean power 10, so the 16-QAM half-distance is 1). Gaussian noise of that variance, the two constellations' own
+        geometry (16-QAM: half-distance 1; 4-phase DPSK: radius sqrt(10), half-distance sqrt(5), differential decoding
+        doubling its symbol errors), and a frame lost to any symbol error over its bits plus the descrambler's 17-bit span.
+        No threshold: the rate whose frames arrive faster wins."""
+        sigma = math.sqrt(max(mse, 1e-12) / 2.0)
+        q = lambda d: 0.5 * math.erfc(d / (sigma * math.sqrt(2.0)))
+        p16 = 1.0 - (1.0 - 1.5 * q(1.0)) ** 2
+        p4 = min(1.0, 2.0 * (1.0 - (1.0 - q(math.sqrt(5.0))) ** 2))
+        span = self._frame_bits() + 17
+        return 2400.0 * (1.0 - p16) ** (span / 4.0), 1200.0 * (1.0 - p4) ** (span / 2.0)
+
+    def _qam_measure(self, y: complex) -> None:
+        """Track the 16-QAM decision error over one frame's worth of symbols, normalised by measured received power (not
+        the decision-directed AGC, which follows wrong decisions), and ask for §6.6's 1200 when 1200 would deliver frames
+        faster than 2400 on this line."""
+        # Evidence: at least one frame of symbols before deciding; the average runs over V.42's window of k frames
+        # (a running mean until that much is in, then exponential). A line bad from its first symbol is judged after one
+        # frame; a single burst (a click, the far end's on-hook) cannot outweigh a window of good frames.
+        frame = max(1, int(round(self._frame_bits() / 4.0)))
+        window = frame * self._window_frames()
+        self._qmon_n += 1
+        a = 1.0 / min(self._qmon_n, window)
+        self._qmon_pow += a * (abs(y) ** 2 - self._qmon_pow)
+        yn = y * math.sqrt(10.0 / self._qmon_pow) if self._qmon_pow > 0 else y
+        self._qmon_err += a * (float(np.min(np.abs(_PTS - yn))) ** 2 - self._qmon_err)
+        if (self._qmon_n < frame or self._step_down_pending or self._step_down_refused
+                or self.profile != "v22bis" or not self.connected or self._rate < 2400 or 1200 < self.min_rate
+                or self._rate_control is not None or self._state not in ("bis", "retrain") or self._bis_held()):
+            return
+        g2400, g1200 = self.predicted_goodput(self._qmon_err)
+        if g1200 <= g2400:
+            return
+        snr_db = 10.0 * math.log10(10.0 / max(self._qmon_err, 1e-12))
+        self._event("RATE_STEP_DOWN_MEASURED", int(round(snr_db)))
+        self._step_down_pending = True
+        self._qmon_from = None
+        self._begin_rate_change(1200)
 
     def _track(self, err: float) -> None:
         self._freq += 0.002 * err
@@ -1135,6 +1275,9 @@ class V22Modem(V42Layer):
                 bits, self._rx_buf = self._rx_buf, []
                 if self.v42_mode in ("detect", "lapm", "recovering"):
                     self.v42_rx_bits(bits)
+                elif self.v42_mode == "failed":
+                    # Through the layer, which watches a raw fallback for a peer that enters LAPM late.
+                    self._rx_bytes += self.v42_rx_bits(bits)
                 else:
                     self._rx_bytes += self._plain_rx_bits(bits)
 
@@ -1162,7 +1305,7 @@ class V22Modem(V42Layer):
             self._rx_clamp_until_symbol = None
             self._rx_retrain_pending = True
             self._rx_buf.clear()
-            self._s1_rx_holdback.clear()
+            self._rx_holdback_clear()
             # Output accumulated earlier in this same audio block is not
             # returned to the DTE until feed_audio() completes. Drop it with
             # the rest of the transition window rather than leak pre-detection
@@ -1185,7 +1328,7 @@ class V22Modem(V42Layer):
                 self._rx_clamp_until_symbol = None
                 self._rx_retrain_pending = True
                 self._rx_buf.clear()
-                self._s1_rx_holdback.clear()
+                self._rx_holdback_clear()
                 self._rx_bytes.clear()
         if s1_ended and self._rate_control == "initiator_wait_s1":
             self._rate_control = "initiator_rate"
@@ -1196,6 +1339,7 @@ class V22Modem(V42Layer):
             partial_frame = getattr(self._deframe, "buf", None)
             if partial_frame is not None:
                 partial_frame.clear()
+                self.v42_rx_discard()
         if self._rx_data_clamped and (self._s1_active or s1_ended):
             self._rx_retrain_pending = True
             self._rx_clamp_until_symbol = None
@@ -1236,21 +1380,32 @@ class V22Modem(V42Layer):
                         and not self._s1_active:
                     self._set_tx("scr1")
                     self._enter_v22()
+        # A far-end S1 while connected at 2400 has exactly one owner:
+        #  - inside the opt-in CONNECT hold, the caller ends the attempt (BIS_REJECTED);
+        #  - in the V.22bis profile it is §6.4/§6.6 signalling: the rate dibits after S1 decide between a retrain at the
+        #    same rate (we answer with S1, §6.4) and a rate change (§6.6). The rate-control path above owns it from S1
+        #    start; with no rate control pending, it is a retrain;
+        #  - the plain V.22 profile run at 2400 has no §6.4/§6.6, so the caller restarts at 1200 (V22_S1_FALLBACK).
+        # Before 2026-12-09 the legacy restart also fired in the V.22bis profile, beside the rate-control path that had
+        # already taken the S1: one far-end retrain request produced RATE_RESTART_1200 and RATE_CHANGE_ACCEPTED 2400 in
+        # the same exchange (loopback, answerer-initiated retrain).
         mode = os.environ.get("V22_S1_FALLBACK", "restart")
-        if (self._state == "bis" and s1_ended and self.connected
-                and self._rate >= 2400 and self._rate_control is None
-                and not self._bis_held() and not self._hold_failed):
-                self._start_retrain()
-        elif (self._state == "bis" and self.calling and s1_ended and self._rx_ready and self._rate >= 2400
-                and mode != "0" and not self._hold_failed):
+        if (self._state == "bis" and s1_ended and self.connected and self._rate >= 2400
+                and not self._hold_failed):
             if self._bis_held():
-                # CONNECT is still held back: end the attempt (the DCE reports NO CARRIER and the caller can redial at 1200)
-                self._hold_failed = True
-                self._event("BIS_REJECTED", -7)
-            elif mode == "inplace":
-                self._fall_back_to_1200()
-            else:
-                self._cold_restart_1200()
+                if self.calling and self._rx_ready and mode != "0":
+                    # CONNECT is still held back: end the attempt (the DCE reports NO CARRIER and the caller can
+                    # redial at 1200)
+                    self._hold_failed = True
+                    self._event("BIS_REJECTED", -7)
+            elif self.profile == "v22bis":
+                if self._rate_control is None:
+                    self._start_retrain()
+            elif self.calling and self._rx_ready and mode != "0":
+                if mode == "inplace":
+                    self._fall_back_to_1200()
+                else:
+                    self._cold_restart_1200()
         if (self._state in ("bis", "retrain") and self._rate_control is None and not self._rx_ready
                 and self._qam_active() and self._qam_ones >= 32):
             self._rx_ready = True                                              # 32 consecutive scrambled ones at 2400
@@ -1300,10 +1455,28 @@ class V22Modem(V42Layer):
             with open(path, "a") as fh:
                 fh.write(json.dumps({"mark": name, "sample": int(sample), "calling": bool(self.calling)}) + "\n")
 
+    def begin_after_automode_usb1(self) -> None:
+        """Start the calling handshake as a V.32 automode caller that heard USB1 outlast Tc.
+
+        V.32 Annex A A.2.1.2: the caller "shall first transmit signal S1 in the low band, then begin transmitting
+        signal SB1 and then continue with Recommendation V.22 bis beginning at 6.3.1.1.1 c)". The answerer's USB1 has
+        already been heard for longer than Tc, so the 155 ms qualification and 456 ms silence of 6.3.1.1.1 a)-b)
+        (which A.2.1.3 keeps only for the long-ANS path) are not repeated; an answerer that gives up on USB1 soon
+        after Ta would otherwise be gone first.
+        """
+        if not self.calling or self._state != "wait" or self.target_rate == 600:
+            return
+        self._state = "hs1"
+        self._event("V22_AUTOMODE_USB1_S1")
+        self._set_tx("s1" if self.target_rate >= 2400 else "scr1")
+        if self.target_rate >= 2400:
+            self._at(100, lambda: self._set_tx("scr1"))
+
     def _enter_bis(self) -> None:
         self._state = "bis"
         self._mark("S1_END_RX", getattr(self, "_rx_n", 0))
         self._qam_from = self._rb.symbols + int(round(0.450 * BAUD))              # 450 ms after the end of S1
+        self._start_qam_monitor(self._qam_from, fresh=True)
         self._at(600, lambda: (self._mark("SCR1_2400_TX", self._tx_n), self._set_tx("scr1", 2400)))  # 600 ms after the end of S1
         self._at(600 + 200, lambda: self._set_tx("data", 2400))                   # data after 200 ms of scrambled ones
 
@@ -1323,9 +1496,11 @@ class V22Modem(V42Layer):
         partial_frame = getattr(self._deframe, "buf", None)
         if partial_frame is not None:
             partial_frame.clear()
+            self.v42_rx_discard()
         self._qam_from = self._rb.symbols + int(round(0.450 * BAUD))
         self._qam_until = None
         self._qam_ones = 0
+        self._start_qam_monitor(self._qam_from)
         self._retrain_attempts += 1
         # S1 lasts 100 ms; the remote S1 end is the timing reference for the
         # 600-ms transition to 2400 scrambled ones and the 200-ms data delay.

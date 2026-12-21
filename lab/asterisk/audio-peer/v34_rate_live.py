@@ -16,12 +16,67 @@ from types import SimpleNamespace
 import numpy as np
 
 import v34_datarx
+import v34_evidence
 import v34_negotiation
 import v34_receive
 import v34_rx
 import v34_tx as tx
 from v34_rate_change import RateExchange, RateQamBridge
 from v34_streaming import update_data_baseband, trim_data_pcm
+
+
+class KnownSignalEcho:
+    """Feeds the far-echo canceller the receiver's decision error (FarEchoCanceller.track_known), as the equalizer's
+    ``residual_tap``: during an exchange's four-point signal and in data mode. In data the echo can keep moving after
+    an exchange, as the far side's buffer settles (Diamond Mine 2026-12-15: +160 and +240 samples in 10 ms steps
+    within 0.5 s, which doubled the error and cost a full retrain).
+
+    The error of symbol k is e = y - d with y = exp(-j phase) sum_j h_j z(p_j); its gradient with respect to the
+    receive samples puts conj(e) exp(-j phase) h_j at p_j, mixed back up to the line."""
+    BATCH = 128                              # symbols per correlation (about 40 ms)
+
+    def __init__(self, canceller, eq, source):
+        self.ec, self.eq, self.source = canceller, eq, source
+        self.rows = []
+        self.generation = canceller.moves, canceller.trainings, canceller.bypass
+
+    @classmethod
+    def attach(cls, engine, eq, source):
+        """Start afresh on this equalizer: the evidence kept is in the units of its taps, which B1 rescales."""
+        canceller = getattr(engine, '_ec', None)
+        if canceller is None or not canceller.enabled:
+            eq.residual_tap = None
+            return
+        canceller._known.clear()
+        eq.residual_tap = cls(canceller, eq, source)
+
+    def before(self):
+        eq, generation = self.eq, (self.ec.moves, self.ec.trainings, self.ec.bypass)
+        if generation != self.generation:        # the estimate was moved, refitted or bypassed
+            self.generation = generation
+            self.rows = []
+            self.ec._known.clear()
+        if not self.rows:
+            self.h = eq.h.copy()
+        self.state = eq.R.lag + (eq.R.LEAD + eq.k + eq.R.delay) * eq.R.spl + eq.dt, eq.phase
+
+    def after(self, error):
+        self.rows.append((*self.state, error))
+        if len(self.rows) < self.BATCH:
+            return 0
+        center, phase, error = (np.array(v) for v in zip(*self.rows))
+        self.rows = []
+        position = (center[:, None] + self.eq._offs).ravel()
+        weight = ((error.conj() * np.exp(-1j * phase))[:, None] * self.h).ravel()
+        index = np.floor(position).astype(np.int64)
+        part = position - index
+        first = int(index.min())
+        length = int(index.max()) + 2 - first
+        total = np.zeros(length, complex)
+        for at, w in ((index - first, weight * (1 - part)), (index - first + 1, weight * part)):
+            total += np.bincount(at, w.real, length) + 1j * np.bincount(at, w.imag, length)
+        total *= np.exp(-2j * math.pi * self.eq.R.fc * (np.arange(length) + first) / tx.FS)
+        return self.ec.track_known(total.real, first + self.source)
 
 
 class ConnectedRate:
@@ -38,6 +93,7 @@ class ConnectedRate:
         self.completed = deque(maxlen=8)
         self.mp_spans = deque(maxlen=32)
         self._guard()
+        KnownSignalEcho.attach(engine, self.eq, self.source)
         self._warm_transmit_scales()
 
     def _warm_transmit_scales(self):
@@ -192,6 +248,7 @@ class ConnectedRate:
                 v34_datarx.end_data_state_frame(e, trace_token, st['drx'])
                 raw = v34_datarx.descramble_stream(bits, st['hist'][-23:], 'answer' if self.role == 'call' else 'call')
                 st['hist'] = (st['hist'] + bits)[-23:]
+                v34_evidence.rx_data_bits(e, st, raw)
                 if e.bit_sink is not None:
                     e.bit_sink(raw)
                 else:
@@ -214,6 +271,7 @@ class ConnectedRate:
         eq._filter_future = 40
         eq.adapt = True
         self.eq = eq
+        KnownSignalEcho.attach(e, eq, self.source)
         e._p4rcv = SimpleNamespace(eq=eq, k_trn=self.origin)
         e._rate_capture_epoch = getattr(e, '_rate_capture_epoch', 0) + 1
         cap = self._capture()
@@ -238,6 +296,8 @@ class ConnectedRate:
         if self.exchange is not None:
             self.exchange.failed = reason
         self.engine._rate_retrain_reason = reason
+        # A cleardown (11.7) ends the call; it is not a reason to retrain. That includes its bounded timeout.
+        self.engine._rate_cleardown = bool(self.exchange is not None and self.exchange.cleardown)
         self.engine.failed_reason = None
         return True
 
@@ -294,6 +354,7 @@ class ConnectedRate:
                                 constellation=4, mp_spans=list(self.mp_spans),
                                 e_span=dict(start_bit=end-20, end_bit=end, b1_symbol=e._rx_b1,
                                             processing_symbol=eq.k), procedure='connected-rate-11.6')
+                        eq.residual_tap = None          # B1 is captured undecided, then rescales the taps
                         self.phase = 'b1'
                         break
         if self.phase == 'b1':
@@ -304,6 +365,7 @@ class ConnectedRate:
                                       capture_budget=v34_receive.configured_b1_capture_budget(),
                                       staged=os.environ.get('V34_B1_QUALIFY_STAGED', '1') != '0'):
                 self.exchange.receive_b1(qualified=True)
+                KnownSignalEcho.attach(e, eq, self.source)
                 self.phase = 'ready'
             elif getattr(e, 'failed_reason', None):
                 reason = e.failed_reason

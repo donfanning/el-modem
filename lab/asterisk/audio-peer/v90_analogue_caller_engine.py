@@ -32,6 +32,11 @@ from v90_media_clock import RtpMediaClock
 # V.90 Phase-2 restarts per call. One meant a single unlucky Phase 2 and its retry ended the call (Astound over our SIP trunk,
 # 2026-11-24, tone B lost twice with only 2-packet gaps); the connect timeout still bounds the whole attempt.
 PHASE2_RETRAIN_MAX = 2
+# V.90 9.2.2.1.6: the analogue modem receives the local echo of its L2 "for a period of time not to exceed 550 ms plus a
+# round-trip delay", then sends Tone A. The window is a ceiling, not a requirement to hear an echo: a digital path with no
+# hybrid near us returns none. Requiring the echo ("fail") left us silent after L2 until the peer gave up (Neo-Vintage,
+# 2026-12-19: RTT 584 ms, no L2 echo, three Phase-2 attempts each stalled after our probes).
+DEFAULT_LATE_L2_ECHO_POLICY = "advance-after-window"
 import v90_info_reference as v90
 import v34_tx
 import v34_info
@@ -519,7 +524,7 @@ class V90AnalogueCallerPhase2Engine:
             prefer_v90=bool(profile.get("prefer_v90", True)),
             v34_mode=int(profile.get("v34_mode", 5)),
             late_l2_echo_policy=profile.get(
-                "phase2_late_l2_echo_policy", "fail"),
+                "phase2_late_l2_echo_policy", DEFAULT_LATE_L2_ECHO_POLICY),
             late_l2_echo_max_samples=int(profile.get(
                 "phase2_late_l2_echo_max_samples", 0)),
             accept_early_peer_recovery=bool(profile.get(
@@ -577,6 +582,9 @@ class V90AnalogueCallerPhase2Engine:
         self._phase3_session: V90AnaloguePhase3Session | None = None
         self._phase3_tx: V90AnaloguePhase3Transmitter | None = None
         self._phase3_retrain_attempts = 0
+        # V.90 9.2.2.1.9: the analogue modem chooses V.90 or V.34 in INFO1a. After V.90's own Phase 3 has failed on
+        # this line, the retrain chooses V.34 (set by the Phase-3 recovery timer, see _pump_timer).
+        self._v34_after_v90_phase3_failure = False
         # Retrains the digital modem starts from V.92 data (Tone B after it rejected our upstream), counted apart
         # from Phase 3 recoveries, and the TRN2u dither escalated for each retry (see _retrain_from_v92_phase3).
         self._v92_data_retrains = 0
@@ -613,6 +621,8 @@ class V90AnalogueCallerPhase2Engine:
         self._phase4_pending_decisions = []
         self._phase4_initial_octets = 0
         self._phase4_timeout_at: int | None = None
+        self._v92_training_until: int | None = None
+        self._v92_training_frames: tuple[object, int] = (None, 0)  # the LAPM link and its rx_frames_ok when the bound began
         self._phase4_start_at: int | None = None
         self._reported_phase4_events = 0
         self._v92_prepared_session = v92_prepared_session
@@ -664,6 +674,13 @@ class V90AnalogueCallerPhase2Engine:
         # Hold carrier only for a link that was up: a retrain before the first CONNECT must not report one
         # (Astound's Tone B in Phase 4 made the DCE send "CONNECT 0", 2026-11-22).
         return live or (self._data_retrain_active and self._was_connected and not self._failed)
+
+    def _v92_frames_since_training(self, link) -> int:
+        """Valid peer frames on this LAPM link since the V.92 training bound began (a new link counts from zero)."""
+        v42 = getattr(link, "_v42", None)
+        count = getattr(v42, "rx_frames_ok", 0)
+        base_link, base = self._v92_training_frames
+        return count - base if v42 is not None and v42 is base_link else count
 
     def _connected_now(self) -> bool:
         if self._v92_session is not None:
@@ -1157,7 +1174,8 @@ class V90AnalogueCallerPhase2Engine:
             return actions
         info0d = self._controller.info0d
         info1d = self._controller.info1d
-        if self._v92_requested:
+        v34_instead = self._v34_after_v90_phase3_failure
+        if self._v92_requested and not v34_instead:
             from v92_info import info0d_flags, pcm_upstream_supported
 
             peer_v92 = bool(isinstance(info0d, dict)
@@ -1191,8 +1209,11 @@ class V90AnalogueCallerPhase2Engine:
             self.events.append(("v92-caller-fallback-v90", {"reason": reason}))
         preferred = int(self._profile_info1a_fields.get(
             "analog_symbol_rate", 5))
-        selected = select_v90_analogue_symbol_rate(
-            self._profile.get("info0a_fields"), info0d, info1d, preferred)
+        selected = (None if v34_instead else select_v90_analogue_symbol_rate(
+            self._profile.get("info0a_fields"), info0d, info1d, preferred))
+        if v34_instead:
+            self.events.append(("phase2-v34-after-v90-phase3-failure", {
+                "reason": "V.90 Phase 3 failed on this line; INFO1a selects V.34 (V.90 9.2.2.1.9)"}))
         if selected is None:
             v34_preferred = int(self._profile.get("v34_fallback_symbol_rate",
                                                  preferred))
@@ -1574,7 +1595,7 @@ class V90AnalogueCallerPhase2Engine:
             prefer_v90=bool(self._profile.get("prefer_v90", True)),
             v34_mode=int(self._profile.get("v34_mode", 5)),
             late_l2_echo_policy=self._profile.get(
-                "phase2_late_l2_echo_policy", "fail"),
+                "phase2_late_l2_echo_policy", DEFAULT_LATE_L2_ECHO_POLICY),
             late_l2_echo_max_samples=int(self._profile.get(
                 "phase2_late_l2_echo_max_samples", 0)),
             accept_early_peer_recovery=bool(self._profile.get(
@@ -1693,7 +1714,7 @@ class V90AnalogueCallerPhase2Engine:
             prefer_v90=True,
             v34_mode=int(self._profile.get("v34_mode", 5)),
             late_l2_echo_policy=self._profile.get(
-                "phase2_late_l2_echo_policy", "fail"),
+                "phase2_late_l2_echo_policy", DEFAULT_LATE_L2_ECHO_POLICY),
             late_l2_echo_max_samples=int(self._profile.get(
                 "phase2_late_l2_echo_max_samples", 0)),
             accept_early_peer_recovery=bool(self._profile.get(
@@ -1783,11 +1804,34 @@ class V90AnalogueCallerPhase2Engine:
                 self.events.append(("phase3-timeout", details))
                 if any(action.signal == "handoff-retrain"
                        for action in actions):
+                    # V.90's Phase 3 did not complete: the retrain offers V.34 instead (one retrain, as before).
+                    # Retained live calls with this retrain (Astound 2026-11-27, Neo-Vintage 2026-12-19) both
+                    # failed V.90 again; the profile key phase3_failure_retrain_selects_v34=false retries V.90.
+                    # The peer stays in V.90 Phase 2 for any later retrain (9.2.1.1.8), whatever we choose here.
+                    self._note_v90_startup_failed()
                     self._start_phase3_retrain(
                         media_at=now,
                         reason="V.90 Phase-3 recovery timer expired")
                 else:
                     self._failed = True
+        if self._v92_training_until is not None:
+            session = self._v92_session
+            link = None if session is None else session.lapm
+            if session is None or self._connected_now():
+                self._v92_training_until = None
+            elif (now >= self._v92_training_until and session.connected and link is not None
+                    and not link.v42_resolved and self._v92_frames_since_training(link) > 0):
+                # In data with LAPM still establishing and the peer's frames decoding since this training began (a
+                # link carried across a retrain keeps its old count, which says nothing about this one): a late but healthy connect,
+                # so LAPM's own window (N400 + 1 rounds of T401) decides. With no valid frame at all the downstream
+                # is not being read - live 2026-12-16 21:41, a +40 ms step in training: the UA was sent eleven
+                # times and never decoded - so it retrains below while the link is still establishing, and the
+                # retrained session carries it on. Waiting for "lost" would end the call instead.
+                pass
+            elif now >= self._v92_training_until and not self._failed:
+                self._v92_training_until = None
+                self._retrain_from_v92_phase3("V.92 training did not reach data in time", raise_dither=False)
+                return
         if (self._phase4_timeout_at is not None and self._v92_session is None
                 and self.phase4_state == "data"):
             # V.90 9.4.2 bounds the training, not the link: once Phase 4 is in data, LAPM's establishment runs on
@@ -1841,6 +1885,14 @@ class V90AnalogueCallerPhase2Engine:
             self._v92_session._lapm_detect = lapm_detect_required(
                 protocols)
             self._v92_start_at = int(start_at)
+            # V.90 9.4.2's bound on the same training, from the same point (INFO1a). Nothing else ends it when one
+            # side waits for a signal that a delay step hid from the other.
+            trip = self._measured_round_trip_samples()
+            self._v92_training_until = int(start_at) + (15 * FS + 5 * trip if trip else 20 * FS)
+            # The link carried across a retrain waits in session.inherited_lapm until the session adopts it in data;
+            # take it from here, where it is still in hand, or the adopted link would look new and its old frames count.
+            baseline = getattr(carried if carried is not None else self._v92_session.lapm, "_v42", None)
+            self._v92_training_frames = (baseline, getattr(baseline, "rx_frames_ok", 0))
             self._v92_start_rx_at = self._clock.media_to_rx(self._v92_start_at)
             self._v92_tx_cursor = int(start_at)
             self.kind = "v92"
@@ -1978,6 +2030,17 @@ class V90AnalogueCallerPhase2Engine:
                                                            "peer_requested": requested, "current": current}))
             self._upstream_cap = cap
 
+    def _note_v90_startup_failed(self) -> None:
+        """V.90's startup failed on this line: the retrain selects V.34 in INFO1a (V.90 9.2.2.1.9).
+
+        Only before the first connect. A link that has carried data is kept by V.90's retrain, and the V.34 fallback
+        starts a fresh V.34 engine with no carried link. A LAPM object made at MP before any connect (unresolved, no
+        data delivered) does not count: it carries nothing to lose. Profile key phase3_failure_retrain_selects_v34=false
+        retries V.90 instead."""
+        if self._was_connected:
+            return
+        self._v34_after_v90_phase3_failure = bool(self._profile.get("phase3_failure_retrain_selects_v34", True))
+
     def _retrain_from_v90_data(self, reason: str) -> None:
         """Answer the digital modem's retrain from V.90 Phase 4/data (9.5.2.2): 70 ms silence, Tone A, Phase 2.
 
@@ -2001,6 +2064,10 @@ class V90AnalogueCallerPhase2Engine:
             self._v90_carried_lapm = self._v92_carried_lapm = link
             self._data_retrain_active = True
         self._note_peer_upstream_cap(phase4)
+        # The digital modem gave up on V.90's startup (Tone B in Phase 4 before any connect): as when our own Phase-3
+        # timer fires, the retrain selects V.34. Neo-Vintage BBS, 2026-12-19: Tone B at 30.5 s in wait-MP; the next
+        # V.90 attempt cost 15 s more, and V.34 was in data 5.9 s after it was finally selected.
+        self._note_v90_startup_failed()
         self.events.append(("v90-tone-b-retrain", {"reason": reason, "at": int(media_at),
                                                    "retrain": self._v90_data_retrains,
                                                    "lapm_carried": link is not None}))
@@ -2017,6 +2084,12 @@ class V90AnalogueCallerPhase2Engine:
         if from_data:
             # A retrain from data: keep the established V.42 link for the next session (V.42 survives retrains).
             self._v92_carried_lapm = self._v90_carried_lapm = old.lapm
+            self._data_retrain_active = True
+        inherited = None if old is None else getattr(old, "inherited_lapm", None)
+        if not from_data and inherited is not None:
+            # A retrain before this session adopted the link carried from the last one (it adopts it only in data):
+            # carry that link again, as the V.90 path does with carried_lapm, or V.42's state is lost with the session.
+            self._v92_carried_lapm = self._v90_carried_lapm = inherited
             self._data_retrain_active = True
         retry_profile = self._profile
         if from_data:
@@ -2389,6 +2462,11 @@ class V90AnalogueCallerPhase2Engine:
                 self._retrain_from_v90_data(reason)
                 return
             if self._try_phase4_rate_stepdown(failure_code, reason):
+                return
+            if failure_code != "peer_cleardown":
+                # What we hear no longer makes sense (a delay step inside the CP/Ed/B1d exchange, or one that could
+                # not be followed): 9.5 has a retrain for that, and it is counted and bounded. V.42 is carried across.
+                self._retrain_from_v90_data(reason or "V.90 Phase 4 receive failed")
                 return
             self._failed = True
         if phase4.lapm is not None and self._queued_dte:

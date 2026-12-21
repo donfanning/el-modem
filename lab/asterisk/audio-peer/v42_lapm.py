@@ -25,8 +25,8 @@ black-box peers; no code was copied from either.
 
 from __future__ import annotations
 
-import os
 import math
+import os
 import time
 
 from collections import deque
@@ -37,6 +37,24 @@ from v42_detect import ADP_ARM_BITS
 
 FLAG = 0x7E
 DEFAULT_N401, DEFAULT_K = 128, 15
+MAX_K = 127                     # V.42 9.2.4: k is negotiable for each direction; modulo 128 allows 127 outstanding
+
+
+def window_for(bit_rate, rtt_seconds, n401: int = DEFAULT_N401) -> int:
+    """The window that keeps one direction busy for a round trip: the octets the line carries in that time, in frames
+    of n401, and the frame each way being sent. A long-delay call (0.6 s through two VoIP legs, 2026-12-16) needs more
+    than the default 15 x 128 octets in flight; never less than the default, which every peer can select."""
+    if not rtt_seconds or not bit_rate or rtt_seconds <= 0 or bit_rate <= 0:
+        return DEFAULT_K
+    return max(DEFAULT_K, min(MAX_K, math.ceil(bit_rate / 8 * rtt_seconds / n401) + 2))
+
+
+def _between(own: int, request: int) -> int:
+    """A responder's k (V.42 9.2.4): between the initiator's value and the default, inclusive. We buffer anything up
+    to MAX_K, so the larger of ours and the initiator's that fits."""
+    request = max(1, min(MAX_K, int(request)))
+    lo, hi = min(request, DEFAULT_K), max(request, DEFAULT_K)
+    return min(hi, max(lo, own, request))
 # Transmit I-frame length adapted to the link's measured loss (N401 is the agreed maximum; a shorter information
 # field needs no negotiation, §8.2.1). FRAME_OVERHEAD_OCTETS: flag, address, control and FCS around the
 # information field. The loss estimate is the measured losses over the octets those transmissions put at risk,
@@ -344,7 +362,8 @@ class V42Link:
                  window: int = 0, compression: tuple[int, int, int] | None = None, t400: float = 0.75,
                  receive_frame_size: int | None = None, receive_window: int | None = None,
                  xid_fallback: bool | None = None, t403: float | None = 60.0,
-                 default_parameters: bool | None = None, rtt_hint: float | None = None):
+                 default_parameters: bool | None = None, rtt_hint: float | None = None,
+                 receive_bit_rate: int | None = None):
         # Zero is the internal "use V.42 default" sentinel. Explicit values
         # must be valid protocol parameters; silently retaining a negative
         # value eventually produces an invalid XID or broken frame limits.
@@ -405,10 +424,18 @@ class V42Link:
         self.rx_n401 = (DEFAULT_N401 if self._default_parameters else
                         min((receive_frame_size if receive_frame_size is not None else frame_size)
                             or DEFAULT_N401, DEFAULT_N401))
-        self.tx_k = DEFAULT_K if self._default_parameters else min(window or DEFAULT_K, DEFAULT_K)
+        # Without a setting, the window offered for each direction covers the measured round trip at that direction's
+        # rate (rtt_hint: the training's measurement). A peer may still select the default.
+        self.tx_k = (DEFAULT_K if self._default_parameters
+                     else min(window, MAX_K) if window else window_for(bit_rate, rtt_hint, self.tx_n401))
         rx_window = receive_window if receive_window is not None else window
-        self.rx_k = DEFAULT_K if self._default_parameters else min(rx_window or DEFAULT_K, DEFAULT_K)
+        self.rx_k = (DEFAULT_K if self._default_parameters
+                     else min(rx_window, MAX_K) if rx_window
+                     else window_for(receive_bit_rate or bit_rate, rtt_hint, self.rx_n401))
         self.stats['default_establishment'] = 0
+        # Whether an XID exchange has set k. The window offered is only an offer: a link established by SABME alone
+        # runs at the default (9.2.4), whatever we would have asked for.
+        self._window_agreed = False
         self._offer = compression
         self._fatal_protocol_error = False
         # Set by a negotiated V.42bis decoder when its dictionary loses
@@ -446,6 +473,10 @@ class V42Link:
         # acknowledged, Karn's rule then rejects every I-frame sample, and the backed-off T401 stayed at its 30 s cap
         # (V.22 at 2 % packet loss: 45 B/s of 300, 2026-11-26).
         self._poll_sent_at: int | None = None
+        # verify_connection: None, 'asked', 'sent' or 'answered', and whether the poll that went out was the only one
+        # outstanding (an older poll's late final would otherwise pass for its answer).
+        self._probe: str | None = None
+        self._probe_clean = False
         # Measured I-frame losses (a REJ, or T401 expiring on outstanding frames) and the octets at risk.
         self._loss_events = 0.0
         self._loss_octets = 0.0
@@ -556,8 +587,8 @@ class V42Link:
             return False
         if (not 18 <= tx_n401 <= DEFAULT_N401
                 or not 18 <= rx_n401 <= DEFAULT_N401
-                or not 1 <= tx_k <= DEFAULT_K
-                or not 1 <= rx_k <= DEFAULT_K):
+                or not 1 <= tx_k <= MAX_K
+                or not 1 <= rx_k <= MAX_K):
             return False
         if (self.state != "lapm" or self._renegotiation is not None
                 or self.compression is not None
@@ -604,6 +635,7 @@ class V42Link:
         self._retx.clear()
         self._clear_break_state()
         self._ack_pending = self._need_rej = self._poll_out = False
+        self._probe = None
         self._xid_poll_out = False
         self._renegotiation = None
         self._xid_pause_tx = False
@@ -717,6 +749,7 @@ class V42Link:
         self._tries = 0
         self._poll_out = False
         self._xid_poll_out = False
+        self._probe = None
         self._xid_pause_tx = False
         self._renegotiation = None
         self._ua_pending_until = None
@@ -1088,6 +1121,7 @@ class V42Link:
         self._tries = 0
         self._poll_out = False
         self._xid_poll_out = False
+        self._probe = None
         self._xid_done = False
         self._xid_sent = 0
         self._xid_fallback_suppressed = False
@@ -1219,23 +1253,43 @@ class V42Link:
         return (self.calling and self.state == "idle" and self._phase == "protocol"
                 and self.peer_flag_fill and self.rx_frames_ok == 0)
 
-    def restart_establishment(self) -> bool:
+    def restart_establishment(self, *, physical_recovery: bool = False) -> bool:
         """After a physical-layer change (a rate renegotiation): retry establishment now with a fresh N400 count."""
-        if not (self.calling and self.state == "idle" and self._phase == "protocol"):
+        if (physical_recovery and not self.calling and self._phase == 'detect'
+                and self.adp_seen and self._adp_count >= ADP_MIN_REPETITIONS):
+            self._begin_protocol()
+        if self._phase != 'protocol':
             return False
-        if not (self._xid_sent or self._sabme_sent):
+        if self.state != 'idle' and not (physical_recovery and self.state == 'down'):
             return False
+        if not physical_recovery and not (self.calling and (self._xid_sent or self._sabme_sent)):
+            return False
+        if not (self._xid_sent or self._sabme_sent or self.adp_seen or self.peer_flag_fill):
+            return False
+        self.state = 'idle'
         self._tries = 0
-        self._t401_at = self.bits_sent
+        self._t401_at = self.bits_sent if self.calling else None
+        if physical_recovery:
+            self._tx.clear()
+            self._hdlc = _Hdlc()
+            if self.calling and not (self._xid_sent or self._sabme_sent):
+                self._pace_establishment()
         self._event("establishment restarted after a physical-layer change")
         return True
 
     def _begin_protocol(self) -> None:
         self.state = "idle"
         self._phase = "protocol"
+        self.protocol_started_at = self.bits_sent       # our first flag: ODP ended here (line bits since start)
         if self.calling:
-            self._establish_at = self.bits_sent + 20 * 8          # at least 16 flags first (§8.10.2 note)
+            self._pace_establishment()
         self._hdlc = _Hdlc()
+
+    def _pace_establishment(self) -> None:
+        # Preserve the original startup pacing (at least 16 flags first,
+        # §8.10.2 note). Physical recovery uses the same preamble as startup;
+        # 20 octets is the existing implementation choice, not a new timer.
+        self._establish_at = self.bits_sent + 20 * 8
 
     # -- transmit scheduler -----------------------------------------------------------------------------------
     def _schedule(self) -> None:
@@ -1299,8 +1353,19 @@ class V42Link:
             self.stats["t403_expiries"] += 1
             self._event("T403 expired; connection-verification poll sent")
             self._poll_sent_at = self.bits_sent
+            self._probe_polled(clean=True)
             self._send_status_poll()
             self._start_t401()
+        if (self._probe == 'asked' and self.state == "lapm" and not self._poll_out and not self._xid_poll_out
+                and not self._xid_pause_tx and self._renegotiation is None):
+            # An enquiry of our own (§8.4.8), never beside another one: T401 and N400 keep their owner and their pace.
+            self._poll_out = True
+            self._poll_sent_at = self.bits_sent
+            self._event("connection-verification poll sent")
+            self._probe_polled(clean=True)
+            self._send_status_poll()
+            if self._t401_at is None:
+                self._start_t401()
         if (self.state == "lapm" and self._break_tx_pending is not None
                 and self._break_t401_at is not None and now >= self._break_t401_at):
             if self._break_tx_tries >= N400:
@@ -1424,6 +1489,39 @@ class V42Link:
         if self._rto_adaptive and sent is not None and sent >= 0:
             self._rtt_sample(self.bits_sent - sent)
 
+    def verify_connection(self, reverse_rate: int | None = None) -> float | None:
+        """Ask the peer for a sign of life with one status poll, sent once no other enquiry is outstanding; follow it
+        in ``verify_state``. Returns the seconds from its sending in which the final should come: the measured round
+        trip and its spread, and a longest frame already under way on either side (``reverse_rate``: the peer's bit
+        rate, when it is not ours). None when this link cannot say."""
+        if self.state != "lapm" or self._srtt is None:
+            return None
+        self._probe, self._probe_clean = 'asked', False
+        if self._poll_out and self._t401_at is not None:
+            # An enquiry is out from before. T401 still owns its retry, but its back-off was measured with a receiver
+            # that heard no answers (the caller asks because that one was replaced): one plain T401 from now at most.
+            self._rto_backoff = 1
+            self._t401_at = min(self._t401_at, self.bits_sent + self._t401_effective_bits())
+        ours, theirs = ((n + FRAME_OVERHEAD_OCTETS) * 8 for n in (self.tx_n401, self.rx_n401))
+        return (self._srtt + 4 * self._rttvar + ours) / self.rate + theirs / max(reverse_rate or self.rate, 300)
+
+    def cancel_verify(self) -> None:
+        self._probe = None
+
+    @property
+    def verify_state(self) -> str | None:
+        return self._probe if self.state == "lapm" else None
+
+    def _probe_polled(self, clean: bool) -> None:
+        if self._probe == 'asked':
+            self._probe, self._probe_clean = 'sent', clean
+
+    def _probe_final(self) -> None:
+        """A final closed the outstanding enquiry: an answer when every poll it can belong to went out after the
+        question, else ask again now that nothing is outstanding."""
+        if self._probe == 'sent':
+            self._probe = 'answered' if self._probe_clean else 'asked'
+
     def _start_t403(self) -> None:
         if (self._t403_bits is not None and self.state == "lapm"
                 and self._t401_at is None and not self._poll_out):
@@ -1457,9 +1555,12 @@ class V42Link:
             self._offer is None
             and self.tx_n401 == DEFAULT_N401
             and self.rx_n401 == DEFAULT_N401
-            and self.tx_k == DEFAULT_K
-            and self.rx_k == DEFAULT_K
+            and self.tx_k >= DEFAULT_K
+            and self.rx_k >= DEFAULT_K
         )
+        # A k at or above the default is safe here: if the peer took it from an XID whose response was lost, it chose
+        # between our offer and the default, so it accepts the default we then send, and our receiver takes I frames
+        # in sequence without a window limit. A smaller offer could have been taken as is: not safe to fall back.
 
     def _t401_expired(self) -> None:
         self._tries += 1
@@ -1545,6 +1646,7 @@ class V42Link:
             return
         # connected: poll the peer (timer recovery) and resend what is outstanding when it answers
         self._poll_sent_at = -1 if self._poll_out else self.bits_sent
+        self._probe_polled(clean=not self._poll_out)
         self._send_status_poll()
         self._poll_out = True
         self._start_t401()
@@ -1923,6 +2025,7 @@ class V42Link:
 
     def _answer_xid(self, x: dict) -> None:
         """Responder chooses values within the initiator-request/default interval (§9.2)."""
+        self._window_agreed = True
         # The initiator's value is a lower bound, not a maximum. The
         # responder selects a value from [initiator request, V.42 default].
         # Taking min() here made a local 32-octet setting override a peer's
@@ -1938,10 +2041,11 @@ class V42Link:
             self.rx_n401 = rx_request
             outstanding_size = max((len(payload) for _, payload in self._unacked), default=0)
             self.tx_n401 = max(tx_request, outstanding_size)
-            self.rx_k = min(DEFAULT_K, max(1, x.get("tx_k", DEFAULT_K)))
-            outstanding_window = len(self._unacked)
-            self.tx_k = max(min(DEFAULT_K, max(1, x.get("rx_k", DEFAULT_K))),
-                            outstanding_window)
+            self.rx_k = min(MAX_K, max(1, x.get("tx_k", DEFAULT_K)))
+            # The request is taken as it stands (a responder's choice may equal it, 9.2.4), not raised to what is
+            # outstanding: frames already sent stay retransmittable, and the send gate (len(_unacked) < k) holds new
+            # I frames until the outstanding ones drain below the new window.
+            self.tx_k = min(MAX_K, max(1, x.get("rx_k", DEFAULT_K)))
         else:
             self.rx_n401 = min(DEFAULT_N401, max(
                 self.rx_n401, min(DEFAULT_N401, max(1, x.get("tx_n401", DEFAULT_N401)))
@@ -1949,12 +2053,8 @@ class V42Link:
             self.tx_n401 = min(DEFAULT_N401, max(
                 self.tx_n401, min(DEFAULT_N401, max(1, x.get("rx_n401", DEFAULT_N401)))
             ))
-            self.rx_k = min(DEFAULT_K, max(
-                self.rx_k, min(DEFAULT_K, max(1, x.get("tx_k", DEFAULT_K)))
-            ))
-            self.tx_k = min(DEFAULT_K, max(
-                self.tx_k, min(DEFAULT_K, max(1, x.get("rx_k", DEFAULT_K)))
-            ))
+            self.rx_k = _between(self.rx_k, x.get("tx_k", DEFAULT_K))
+            self.tx_k = _between(self.tx_k, x.get("rx_k", DEFAULT_K))
         self._t401_bits = int(max(1.5, 2.2 * (self.tx_n401 + 8) * 8 / self.rate + 1.0) * self.rate)
         comp = None
         if "p0" in x and self._offer:
@@ -1992,12 +2092,14 @@ class V42Link:
             return
 
         def selected(field_name: str, requested: int) -> int:
-            value = x.get(field_name, DEFAULT_N401 if "n401" in field_name else DEFAULT_K)
-            maximum = DEFAULT_N401 if "n401" in field_name else DEFAULT_K
+            default = DEFAULT_N401 if "n401" in field_name else DEFAULT_K
+            value = x.get(field_name, default)
+            # The responder chooses between our request and the default (9.2.3/.4), as at start-up.
+            maximum = DEFAULT_N401 if "n401" in field_name else max(requested, DEFAULT_K)
             if not 1 <= value <= maximum:
-                self._event(f"invalid connected XID selection {field_name}={value}; using default {maximum}")
-                return maximum
-            if value < requested:
+                self._event(f"invalid connected XID selection {field_name}={value}; using default {default}")
+                return default
+            if value < min(requested, default):
                 self._event(
                     f"non-conforming connected XID selection {field_name}={value} below request {requested}; "
                     "honoring peer selection to keep frame limits aligned"
@@ -2034,14 +2136,14 @@ class V42Link:
         # be used, so fall back to the corresponding standard default.
         # Response directions are from the responder's perspective. Its RX
         # selection (PI 6/8) applies to our TX direction, and vice versa.
-        def selected(key: str, requested: int, default: int) -> int:
+        def selected(key: str, requested: int, default: int, maximum: int | None = None) -> int:
             value = x.get(key, default)
-            if not 1 <= value <= default:
+            if not 1 <= value <= (maximum or default):
                 self._event(
                     f"invalid XID selection {key}={value}; using supported default {default}"
                 )
                 return default
-            if value < requested:
+            if value < min(requested, default):
                 self._event(
                     f"non-conforming XID selection {key}={value} below request {requested}; "
                     "honoring peer selection to keep frame limits aligned"
@@ -2050,8 +2152,9 @@ class V42Link:
 
         self.tx_n401 = selected("rx_n401", self.tx_n401, DEFAULT_N401)
         self.rx_n401 = selected("tx_n401", self.rx_n401, DEFAULT_N401)
-        self.tx_k = selected("rx_k", self.tx_k, DEFAULT_K)
-        self.rx_k = selected("tx_k", self.rx_k, DEFAULT_K)
+        # A k above both our request and the default is outside the responder's range (9.2.4).
+        self.tx_k = selected("rx_k", self.tx_k, DEFAULT_K, max(self.tx_k, DEFAULT_K))
+        self.rx_k = selected("tx_k", self.rx_k, DEFAULT_K, max(self.rx_k, DEFAULT_K))
         self._t401_bits = int(max(1.5, 2.2 * (self.tx_n401 + 8) * 8 / self.rate + 1.0) * self.rate)
         self._event(
             f"XID parameters accepted: N401 tx/rx={self.tx_n401}/{self.rx_n401}, "
@@ -2068,6 +2171,7 @@ class V42Link:
         else:
             self._agreed = None
         self._xid_done = True
+        self._window_agreed = True
         self._tries = 0
         self._sabme_sent = True
         self._u(SABME, True, 1)
@@ -2078,6 +2182,9 @@ class V42Link:
     def _connected(self) -> None:
         if self.state == "lapm":
             return
+        if not self._window_agreed and (self.tx_k, self.rx_k) != (DEFAULT_K, DEFAULT_K):
+            self.tx_k = self.rx_k = DEFAULT_K
+            self._event(f"established without XID: window k={DEFAULT_K} both ways (9.2.4 default)")
         test_negotiated = self._test_negotiated
         pending_ua_until = self._ua_pending_until
         self._reset_link()
@@ -2173,6 +2280,7 @@ class V42Link:
         self._t401_at = None
         self._poll_out = False
         self._xid_poll_out = False
+        self._probe = None
         return True
 
     def _terminate_for_frame_reject(self, reason: str) -> None:
@@ -2183,6 +2291,7 @@ class V42Link:
         self._t401_at = None
         self._poll_out = False
         self._xid_poll_out = False
+        self._probe = None
 
     def _on_s(self, f: bytes, is_command: bool) -> None:
         if self.state != "lapm" or len(f) < 3:
@@ -2228,6 +2337,7 @@ class V42Link:
             self._ack(nr)
             if not is_command and pf and self._poll_out:
                 self._time_poll_final()
+                self._probe_final()
                 self._poll_out = False
                 self._tries = 0
                 self._t401_at = None
@@ -2275,6 +2385,7 @@ class V42Link:
                     # that response, a REJ command is handled by §8.4.4's
                     # separate branch and does not rewind V(S) here.
                     self._time_poll_final()
+                    self._probe_final()
                     self.vs = nr
                     self._poll_out = False
                     self._tries = 0

@@ -151,6 +151,49 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(meta['current_epoch'],1)
             self.assertEqual(len(meta['epochs']),2)
 
+    def test_b1_and_clock_fit_capture_are_retained_per_epoch(self):
+        old=SimpleNamespace(rx_t=320,events=[],stage='data',
+            rx_qualification={'bit_errors':17})
+        new=SimpleNamespace(rx_t=0,events=[],stage='data',
+            rx_qualification={'bit_errors':0})
+        engine=SimpleNamespace(caller=old,events=[])
+        with tempfile.TemporaryDirectory() as directory:
+            cap=DspCapture(Path(directory)/'capture',engine)
+            first_windows=np.arange(12,dtype=float).reshape(3,4).astype(complex)
+            cap.capture_b1_inputs(dict(windows=first_windows,b1_symbol=1234))
+            cap.capture_qualification(dict(projected_reference=np.array([1+2j,3+4j]),
+                expected_bits=np.array([0,1],dtype=np.uint8)))
+            cap.capture_clock_fit(SimpleNamespace(clock=SimpleNamespace(report=lambda:dict(
+                applied=False,model=dict(validation_improvement=-.061,reason='gate rejected')))))
+            engine.caller=new
+            cap.adopt_core(new)
+            cap.capture_b1_inputs(dict(windows=np.array([[9+0j,8+0j]]),b1_symbol=9876))
+            cap.capture_qualification(dict(projected_reference=np.array([5+6j]),
+                expected_bits=np.array([1],dtype=np.uint8)))
+            cap.capture_clock_fit(None)
+            cap.close()
+
+            with np.load(str(cap.prefix)+'.npz') as saved:
+                np.testing.assert_array_equal(saved['epoch0_b1_windows'],first_windows)
+                np.testing.assert_array_equal(saved['epoch0_qualified_expected_bits'],[0,1])
+                np.testing.assert_array_equal(saved['epoch1_b1_windows'],[[9+0j,8+0j]])
+                np.testing.assert_array_equal(saved['epoch1_qualified_expected_bits'],[1])
+                # Existing consumers continue to see the final epoch aliases.
+                np.testing.assert_array_equal(saved['b1_windows'],[[9+0j,8+0j]])
+                np.testing.assert_array_equal(saved['qualified_expected_bits'],[1])
+            meta=json.loads(Path(str(cap.prefix)+'.json').read_text())
+            epoch0,epoch1=meta['epochs']
+            self.assertEqual(epoch0['qualification']['bit_errors'],17)
+            self.assertEqual(epoch1['qualification']['bit_errors'],0)
+            self.assertEqual(epoch0['b1_capture']['inputs']['metadata']['b1_symbol'],1234)
+            self.assertEqual(epoch0['b1_capture']['inputs']['arrays']['windows'],
+                'epoch0_b1_windows')
+            self.assertEqual(epoch0['b1_capture']['clock_fit']['model']['reason'],
+                'gate rejected')
+            self.assertTrue(epoch0['b1_capture']['clock_fit']['enabled'])
+            self.assertEqual(epoch1['b1_capture']['clock_fit'],
+                {'enabled':False,'applied':False,'model':None})
+
     def test_stage_timing_keeps_epoch_cursor_and_exception_without_replacing_result(self):
         from unittest.mock import patch
         core=SimpleNamespace(rx_t=100,events=[],stage='phase4')
@@ -171,6 +214,109 @@ class DiagnosticTests(unittest.TestCase):
             self.assertFalse(record['worst']['failed'])
             cap.close()
 
+    def test_default_data_capture_keeps_plain_symbol_path_and_state(self):
+        from unittest.mock import patch
+        for trajectory in (False, True):
+            with self.subTest(trajectory=trajectory), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict('os.environ', {'EL_MODEM_DSP_INITIAL_DATA_SYMBOLS':'0'}):
+                rng=np.random.default_rng(1231)
+                R=Phase3Rx(3200,1800,'answer')
+                R._z=rng.normal(size=4000)+1j*rng.normal(size=4000)
+                R._span=12; R.taps=np.zeros(24,complex); R.taps[12]=1
+                R.lag=50; R.delay=0
+                eq=SymbolEq(R,20); eq.dt=.175; eq.vel=.0001; eq._traj=trajectory
+                plain=copy.deepcopy(eq)
+                core=SimpleNamespace(_rx_state={},rx_t=0,events=[])
+                cap=DspCapture(Path(directory)/'capture',SimpleNamespace(caller=core,events=[]))
+                expected=[plain.step(decide=lambda y:1+1j) for _ in range(80)]
+                observed_modes=[]
+                original_window=eq.window
+                def window(k):
+                    observed_modes.append(eq._traj)
+                    return original_window(k)
+                class Input:
+                    def feed_pcm(self,pcm):return [eq.step(decide=lambda y:1+1j) for _ in range(80)]
+                with patch.object(eq,'window',side_effect=window), \
+                        patch.object(cap,'before_symbol',side_effect=AssertionError('data collection')), \
+                        patch('v34_diagnostic.owned_support',side_effect=AssertionError('data support copy')), \
+                        patch.object(cap,'requires_exact_windows',wraps=cap.requires_exact_windows) as policy:
+                    observed=cap.feed(b'',Input())
+                self.assertEqual(policy.call_count,1)  # callback entry, never per symbol
+                self.assertEqual(observed_modes,[trajectory]*80)
+                np.testing.assert_array_equal(observed,expected)
+                np.testing.assert_array_equal(eq.h,plain.h)
+                self.assertEqual(eq.timing_snapshot(),plain.timing_snapshot())
+                self.assertEqual(eq._g_traj,plain._g_traj)
+                self.assertEqual(cap.row_count,0)
+                cap.close()
+                meta=json.loads(Path(str(cap.prefix)+'.json').read_text())
+                self.assertEqual(meta['initial_data_capture_limit'],0)
+
+    def test_training_and_b1_evidence_equal_with_initial_data_disabled_or_enabled(self):
+        from unittest.mock import patch
+        from v34_diagnostic import json_value
+        saved=[]
+        for limit in (0,1024):
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.dict('os.environ',{'EL_MODEM_DSP_INITIAL_DATA_SYMBOLS':str(limit)}):
+                rng=np.random.default_rng(1232)
+                R=Phase3Rx(3200,1800,'answer')
+                R._z=rng.normal(size=2400)+1j*rng.normal(size=2400)
+                R._span=12;R._L=24;R.taps=np.zeros(24,complex);R.taps[12]=1;R.lag=50;R.delay=0
+                eq=SymbolEq(R,20);eq._traj=True
+                core=SimpleNamespace(_p3=R,info1c_sent_t=100,rx_t=1000,events=[])
+                cap=DspCapture(Path(directory)/'capture',SimpleNamespace(caller=core,events=[]))
+                receiver=Receiver(DirectionParameters(24000,24000/7,1959.183673469),'answer')
+                class Input:
+                    def feed_pcm(self,pcm):
+                        cap.training(R,R._design(20,8)@R.taps,20,0.)
+                        with cap.phase('phase3'):
+                            for _ in range(4):eq.step(decide=lambda y:1+1j)
+                        with cap.phase('phase4'):
+                            for _ in range(4):eq.step(decide=lambda y:1+1j)
+                        receiver.qualify(receiver.linear*(1.03+.04j))
+                cap.feed(b'',Input());core.rx_qualification=receiver.diagnostics
+                trace=json_value(cap.detector_trace)
+                cap.close()
+                with np.load(str(cap.prefix)+'.npz') as arrays:
+                    values={k:arrays[k].copy() for k in arrays.files}
+                meta=json.loads(Path(str(cap.prefix)+'.json').read_text())
+                self.assertTrue(verify(cap.prefix)['valid'])
+                saved.append((values,trace,{k:meta[k] for k in
+                    ('groups','training_fits','domains','phase4','b1','qualification','qualification_remote_role')}))
+        self.assertEqual(saved[0][0].keys(),saved[1][0].keys())
+        for name in saved[0][0]:np.testing.assert_array_equal(saved[0][0][name],saved[1][0][name])
+        self.assertEqual(saved[0][1:],saved[1][1:])
+
+    def test_default_bypass_starts_in_same_callback_that_finishes_b1(self):
+        from unittest.mock import patch
+        import v34_diagnostic as diagnostic
+        core=SimpleNamespace(_rx_state=None,rx_t=0,events=[])
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict('os.environ',{'EL_MODEM_DSP_INITIAL_DATA_SYMBOLS':'0'}):
+            cap=DspCapture(Path(directory)/'capture',SimpleNamespace(caller=core,events=[]))
+            class Input:
+                def feed_pcm(self,pcm):
+                    with cap.phase('b1'):
+                        self_test.assertIs(diagnostic._symbol_capture(),cap)
+                        core._rx_state={}
+                    self_test.assertIsNone(diagnostic._symbol_capture())
+                    with cap.phase('phase3'):self_test.assertIs(diagnostic._symbol_capture(),cap)
+                    self_test.assertIsNone(diagnostic._symbol_capture())
+            self_test=self
+            cap.feed(b'',Input());cap.close()
+            self.assertIsNone(diagnostic._symbol_capture())
+
+    def test_initial_data_option_is_bounded_and_validated_before_ready_file(self):
+        from unittest.mock import patch
+        for value in ('','bad','-1','1025'):
+            with self.subTest(value=value),tempfile.TemporaryDirectory() as directory, \
+                    patch.dict('os.environ',{'EL_MODEM_DSP_INITIAL_DATA_SYMBOLS':value}):
+                prefix=Path(directory)/'capture'
+                with self.assertRaisesRegex(ValueError,'EL_MODEM_DSP_INITIAL_DATA_SYMBOLS'):
+                    DspCapture(prefix,SimpleNamespace(caller=SimpleNamespace(rx_t=0,events=[])))
+                self.assertFalse(Path(str(prefix)+'.ready.json').exists())
+
     def test_trajectory_resumes_after_exact_data_capture_limit(self):
         from unittest.mock import patch
         rng = np.random.default_rng(93)
@@ -180,7 +326,7 @@ class DiagnosticTests(unittest.TestCase):
         R.lag=50; R.delay=0
         eq=SymbolEq(R, 20); eq.vel=.001; eq.adapt=False; eq._traj=True
         core=SimpleNamespace(_rx_state=object(), rx_t=0, events=[])
-        with tempfile.TemporaryDirectory() as directory, patch('v34_diagnostic.INITIAL_DATA_SYMBOLS', 2):
+        with tempfile.TemporaryDirectory() as directory, patch.dict('os.environ', {'EL_MODEM_DSP_INITIAL_DATA_SYMBOLS':'2'}):
             cap=DspCapture(Path(directory)/'capture', SimpleNamespace(caller=core, events=[]))
             class Input:
                 def feed_pcm(self, pcm):
@@ -295,6 +441,11 @@ class DiagnosticTests(unittest.TestCase):
             cap.close()
             saved=json.loads(Path(str(cap.prefix)+'.detector.json').read_text())
             self.assertEqual(saved,expected)
+            meta=json.loads(Path(str(cap.prefix)+'.json').read_text())
+            self.assertEqual(meta['epochs'][0]['b1_capture']['reference']['arrays']['observed'],
+                'epoch0_qualified_observed')
+            with np.load(str(cap.prefix)+'.npz') as arrays:
+                np.testing.assert_array_equal(arrays['epoch0_qualified_observed'],observed)
             self.assertTrue(verify(cap.prefix)['valid'])
 
     def test_direct_fractional_windows_include_baseband_origin(self):

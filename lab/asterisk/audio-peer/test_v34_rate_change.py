@@ -316,6 +316,125 @@ class ExchangeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             e.receive_b1(qualified=True)
 
+    @staticmethod
+    def _zero_rate_mp(ack, c2a=0, a2c=0):
+        """A CRC-valid Type 0 MP with the given rate fields (build_mp refuses the zeros a cleardown uses)."""
+        bits = v34_mp.build_mp(0, max_c2a=1, max_a2c=1, ack=ack, mask=0)
+        bits[20:24] = [(c2a >> i) & 1 for i in range(4)]       # fields are LSB first
+        bits[24:28] = [(a2c >> i) & 1 for i in range(4)]
+        info = bits[18:34] + bits[35:51] + bits[52:68]
+        crc = v34_mp.crc16(info)
+        bits[69:85] = [(crc >> i) & 1 for i in range(16)]
+        parsed = v34_mp.parse_mp(bits)
+        assert parsed is not None and (parsed['max_c2a'], parsed['max_a2c'], parsed['ack']) == (c2a, a2c, ack)
+        return bits
+
+    def test_a_zero_zero_mp_is_a_cleardown_answered_with_mp_prime(self):
+        # V.34 11.7.2: answer the initiator's zero/zero MP with MP', then terminate once its MP' has arrived and ours
+        # is out. Heights BBS (12-20) cleared down this way during our 11.6 exchange; we used to retrain.
+        e = self.make('call')
+        for _ in range(4):
+            e.transmitted(e.next_unit())                  # S, S-bar, TRN, our MP
+        sc = tx.Scrambler('answer')
+        sy, _ = tx.bit_symbols(self._zero_rate_mp(0) * 2 + self._zero_rate_mp(1) * 2, 'answer', sc)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        self.assertTrue(e.cleardown)
+        self.assertTrue(e.peer_prime)
+        self.assertIsNone(e.failed)                       # our MP' is not out yet
+        unit = e.next_unit()
+        self.assertEqual(unit.kind, 'mp_prime')
+        e.transmitted(unit)
+        self.assertEqual(e.failed, RateExchange.CLEARDOWN)
+        self.assertIsNone(e.next_unit())                  # no E, no B1
+
+    def test_a_cleardown_waits_for_the_peer_mp_prime(self):
+        e = self.make('call')
+        for _ in range(4):
+            e.transmitted(e.next_unit())
+        sc = tx.Scrambler('answer')
+        sy, z = tx.bit_symbols(self._zero_rate_mp(0) * 2, 'answer', sc)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        unit = e.next_unit()
+        self.assertEqual(unit.kind, 'mp_prime')
+        e.transmitted(unit)
+        self.assertTrue(e.cleardown)
+        self.assertIsNone(e.failed)                       # the peer's MP' has not arrived
+        self.assertEqual(e.next_unit().kind, 'mp_prime')
+        sy, _ = tx.bit_symbols(self._zero_rate_mp(1) * 2, 'answer', sc, z)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        self.assertEqual(e.failed, RateExchange.CLEARDOWN)
+
+    def test_a_cleardown_that_stalls_still_ends_as_a_cleardown(self):
+        e = self.make('call', rtd=.5)
+        for _ in range(4):
+            e.transmitted(e.next_unit())
+        e.mark_sbar_start(1.0)
+        sc = tx.Scrambler('answer')
+        sy, _ = tx.bit_symbols(self._zero_rate_mp(0) * 2, 'answer', sc)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        self.assertIsNotNone(e.check_timeout(100))
+        self.assertTrue(e.cleardown)                      # the live wrapper ends the call, not a retrain
+
+    def test_an_e_during_a_cleardown_is_ignored_and_the_timeout_still_runs(self):
+        # Codex 1554 (1): an unexpected E after our MP' must not mark peer_e (which stopped the timeout, and could lead
+        # the live poll into B1 with nothing negotiated).
+        e = self.make('call', rtd=.5)
+        e.mark_sbar_start(0)
+        for _ in range(4):
+            e.transmitted(e.next_unit())
+        sc = tx.Scrambler('answer')
+        sy, z = tx.bit_symbols(self._zero_rate_mp(0) * 2, 'answer', sc)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        e.transmitted(e.next_unit())                      # our MP'
+        sy, _ = tx.bit_symbols([1] * 40, 'answer', sc, z)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        self.assertFalse(e.peer_e)
+        self.assertIsNotNone(e.check_timeout(100))
+        self.assertTrue(e.cleardown)
+
+    def test_an_mp_prime_before_the_cleardown_does_not_complete_it(self):
+        # Codex 1554 (2): an ordinary MP' acknowledged before the zero/zero MP is not the peer's cleardown MP'.
+        e = self.make('call', rtd=.5)
+        e.mark_sbar_start(0)
+        for _ in range(4):
+            e.transmitted(e.next_unit())
+        sc = tx.Scrambler('answer')
+        ordinary = v34_mp.build_mp(1, max_c2a=12, max_a2c=12, mask=0xfff, ack=1)
+        sy, _ = tx.bit_symbols(ordinary * 2 + self._zero_rate_mp(0) * 2, 'answer', sc)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        self.assertTrue(e.cleardown)
+        self.assertFalse(e.peer_prime)
+        e.transmitted(e.next_unit())                      # our MP'
+        self.assertIsNone(e.failed)                       # still waiting for the zero/zero MP'
+
+    def test_a_completed_cleardown_keeps_its_reason_past_the_timeout(self):
+        e = self.make('call', rtd=.5)
+        e.mark_sbar_start(0)
+        for _ in range(4):
+            e.transmitted(e.next_unit())
+        sc = tx.Scrambler('answer')
+        sy, _ = tx.bit_symbols(self._zero_rate_mp(0) * 2 + self._zero_rate_mp(1) * 2, 'answer', sc)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        e.transmitted(e.next_unit())
+        self.assertEqual(e.check_timeout(100), RateExchange.CLEARDOWN)
+
+    def test_a_single_zero_rate_is_not_a_cleardown(self):
+        e = self.make('call')
+        sc = tx.Scrambler('answer')
+        sy, _ = tx.bit_symbols(self._zero_rate_mp(0, c2a=0, a2c=12) * 3, 'answer', sc)
+        for r in rotations(sy):
+            e.feed_rotation(r)
+        self.assertFalse(e.cleardown)
+        self.assertIn('zero MP directional rate', e.failed)
+
     def test_changed_fields_fail_without_unclamping(self):
         e = self.make('call')
         sc = tx.Scrambler('answer')

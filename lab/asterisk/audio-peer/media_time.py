@@ -11,12 +11,15 @@ or timestamps media -- the send loop, packet arrival and playout times, the dead
 with -- uses it, so all of them run at the network's rate whatever the host's clock does.
 
 The estimate is the slope of each second's lowest-delay arrival against the RTP timestamp (queueing only ever delays
-a packet, so the low-delay envelope follows the sender's clock), over a sliding window of seconds. A host within
+a packet, so the low-delay envelope follows the sender's clock), over a sliding window of seconds. A step in the
+lateness (the sender restarted its timestamps, or the path changed) is not a rate: the slope is taken on each side of it
+and never across it. A host within
 ``ENGAGE`` of the network keeps ratio 1.0 exactly: on a healthy host nothing changes. Ratio changes re-anchor the
 clock at the current instant, so media time never jumps, only its rate changes.
 """
 from __future__ import annotations
 
+import statistics
 import threading
 import time
 from collections import deque
@@ -30,6 +33,8 @@ class MediaTime:
     BLOCK_S = 1.0            # seconds of sender time per low-delay sample
     MIN_BLOCKS = 4           # blocks before the first estimate
     KEEP_BLOCKS = 30         # sliding window
+    STEP_SPREADS = 6.0       # a block-to-block move this many spreads from the typical one is a step, not a rate
+    STEP_FLOOR = 1e-3        # seconds per second: arrival times are not resolved finer than this
     MIN_CHANGE = 50e-6       # smaller corrections are left alone (jitter in the estimate)
 
     def __init__(self, raw=None):
@@ -101,16 +106,33 @@ class MediaTime:
             else:
                 self._block_min = min(self._block_min, offset)
 
+    @staticmethod
+    def _level_runs(blocks):
+        """Split the blocks where the lateness steps. A clock-rate error moves every block by about the same amount; a
+        restarted timestamp origin or a changed path delay moves one block and leaves the next ones level. A step is a
+        change that stands out from the others by more than their own measured spread."""
+        moves = [(b[1] - a[1]) / (b[0] - a[0]) for a, b in zip(blocks, blocks[1:])]
+        typical = statistics.median(moves)
+        spread = 1.4826 * statistics.median(abs(m - typical) for m in moves)
+        runs = [[blocks[0]]]
+        for block, move in zip(blocks[1:], moves):
+            if abs(move - typical) > max(MediaTime.STEP_SPREADS * spread, MediaTime.STEP_FLOOR):
+                runs.append([])
+            runs[-1].append(block)
+        return runs
+
     def _update(self) -> None:
         if len(self._blocks) < self.MIN_BLOCKS:
             return
-        xs = [b[0] for b in self._blocks]
-        ys = [b[1] for b in self._blocks]
-        mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
-        den = sum((x - mx) ** 2 for x in xs)
-        if den <= 0:
-            return
-        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den     # host seconds per sender second, minus 1
+        runs = self._level_runs(list(self._blocks))
+        num = den = 0.0
+        for run in runs:                            # one common slope, each run with its own level
+            mx, my = sum(b[0] for b in run) / len(run), sum(b[1] for b in run) / len(run)
+            num += sum((x - mx) * (y - my) for x, y in run)
+            den += sum((x - mx) ** 2 for x, _ in run)
+        if den <= 0 or len(self._blocks) - len(runs) < self.MIN_BLOCKS - 1:
+            return                                  # too little left between the steps to tell a rate
+        slope = num / den                                                    # host seconds per sender second, minus 1
         ratio = 1.0 / (1.0 + slope)                                          # sender seconds per host second
         self.estimate = ratio
         if abs(ratio - 1.0) > self.LIMIT:

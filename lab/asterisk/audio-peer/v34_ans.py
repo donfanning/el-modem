@@ -10,6 +10,7 @@ has finished (CJ received); ``V34Answerer`` itself starts with the 75 ms silence
 
 from __future__ import annotations
 
+import pcm_slip
 import copy
 import math
 import os
@@ -17,18 +18,21 @@ import threading
 
 import numpy as np
 import v34_rate_select
+from v34_transport import mark_lost, register_concealed_ranges
 from v34_echo import FarEchoCanceller
 
 import v34_data
 import v34_receive
 import v34_datarx
+import v34_carrier
+import v34_evidence
 import v34_info as vi
 import v34_negotiation
 import v34_mp
 import v34_rx
 import v34_tx
 import v34_viterbi
-from v34_call import (FS, WIN, P4_MP_BURNIN_SYMBOLS, _trn_rate_ready, V34Caller, ArraySrc, Silence, ToneSrc, _QamSrc,
+from v34_call import (FS, WIN, P4_MP_BURNIN_SYMBOLS, _trn_rate_ready, mp_acknowledged, p4_stall_reason, V34Caller, ArraySrc, Silence, ToneSrc, _QamSrc,
                      analyze_probe, freq_offset_units, probe_echo_tones, probe_echo_window, probing_signal,
                      received_offset_hz)
 
@@ -268,6 +272,8 @@ class V34Answerer:
         self._rx_b1 = None
         self._p3 = None
         self._p4rcv = None
+        self._trn_measured = {}                              # as in V34Caller
+        self._concealed = []                                 # (start sample, length) of concealed rx audio
         self._jp_scan = None
         # What the caller's phase 3 told us, learned in _p3_poll just before _start_phase4: the abs/diff
         # split (TRN end) and the J pattern, which together are what the J' search needs.
@@ -309,6 +315,8 @@ class V34Answerer:
     # -- scheduling (same as the caller) ------------------------------------------------------------------
     def _ev(self, text: str) -> None:
         self.events.append((self.rx_t, text))
+        from v34_evidence import semantic
+        semantic(self, text)
         if self._log:
             self._log(f"[{self.rx_t / FS:7.3f}s] {text}")
 
@@ -382,6 +390,8 @@ class V34Answerer:
     def note_concealed(self, start: int, n: int) -> None:
         from v34_transport import note_concealed
         note_concealed(self,start,n)
+        self._concealed.append((int(start), int(n)))
+        del self._concealed[:-256]
         v34_datarx.mark_data_state_gap(self,start,n)
 
     def _freeze_hold(self) -> None:
@@ -400,7 +410,7 @@ class V34Answerer:
     def rx(self, x) -> None:
         x = np.asarray(x, dtype=float)
         if self._ec is not None:
-            x = self._ec.process(x, self.rx_t)
+            x = self._ec.process(x, self.rx_t, data=self if getattr(self, "_rx_state", None) is not None else None)
         if self._freeze is not None and getattr(self, '_rx_state', None) is not None:
             x = self._freeze.filter(x, self.rx_t)
             event, self._freeze.pending_event = self._freeze.pending_event, None
@@ -412,6 +422,10 @@ class V34Answerer:
                     >= float(os.environ.get('V34_FREEZE_LIMIT_S', '1.0')) * FS):
                 self.lost_too_long = True
                 self._ev(f'carrier stream lost for more than {os.environ.get("V34_FREEZE_LIMIT_S", "1.0")} s: this data link is gone')
+        if getattr(self, '_rx_state', None) is not None:
+            v34_carrier.watch(self, x)          # receiver-owned carrier presence (v34_carrier)
+        elif self.stage == 'data':
+            v34_carrier.reference(self, x)      # the peer's E/B1, received before data: the qualified baseline
         self._rx = np.concatenate([self._rx, x])
         self.rx_t += len(x)
         if getattr(self,'_rx_state',None) is None and getattr(self, '_connected_rate', None) is None:
@@ -431,6 +445,8 @@ class V34Answerer:
     def _send_info0a(self) -> None:
         bits = vi.build_info0(**{**self._info0, "ack": self._info0a_ack()})
         self._info0a_sent += 1
+        from v34_evidence import info_tx
+        info_tx(self, bits)
         sig = vi.InfoModulator("answer", amplitude=self.amp, guard=True).modulate(bits, tail_bits=0)
         self._play(ArraySrc(sig))
 
@@ -449,7 +465,7 @@ class V34Answerer:
             return False
         # Kept either way: an INFO0c straddling the handoff is only whole across history and live audio.
         self._pre_rx, self._pre_rx_at = x, int(rx_at)
-        frames = vi.InfoDemodulator("call", phases=8).decode(x, "info0")
+        frames = __import__("v34_evidence").info_decoder(self, "call", rx_at).decode(x, "info0")
         if not frames:
             return False
         frame = max(frames, key=lambda f: f["_bit_index"])
@@ -466,7 +482,7 @@ class V34Answerer:
         buf, base = self._rx[lo:], lo
         if self._pre_rx is not None and lo == 0:
             buf, base = np.concatenate([self._pre_rx, self._rx]), self._pre_rx_at   # a frame across the handoff
-        got = vi.InfoDemodulator("call", phases=8).decode(buf, "info0")
+        got = __import__("v34_evidence").info_decoder(self, "call", base).decode(buf, "info0")
         if got:
             self.info0c = got[-1]
             self._info0c_at = base + (self.info0c["_bit_index"] + self.info0c["_phase"] / 8) * FS / vi.BAUD
@@ -484,7 +500,7 @@ class V34Answerer:
             return False
         self._info0c_rep_checked = self.rx_t
         lo = max(0, self.rx_t - int(1.0 * FS))
-        for frame in sorted(vi.InfoDemodulator("call", phases=8).decode(self._rx[lo:], "info0"), key=lambda f: f["_bit_index"]):
+        for frame in sorted(__import__("v34_evidence").info_decoder(self, "call", lo).decode(self._rx[lo:], "info0"), key=lambda f: f["_bit_index"]):
             at = lo + (frame["_bit_index"] + frame["_phase"] / 8) * FS / vi.BAUD
             if at > self._info0c_at + 0.2 * FS and at > self._info0c_repeat_after():
                 self._info0c_at = at
@@ -787,7 +803,7 @@ class V34Answerer:
             return
         self._info_checked = self.rx_t
         lo = max(0, self.rx_t - int(1.2 * FS))
-        got = vi.InfoDemodulator("call", phases=8).decode(self._rx[lo:], "info1c")
+        got = __import__("v34_evidence").info_decoder(self, "call", lo).decode(self._rx[lo:], "info1c")
         if not got:
             return
         self.info1c = got[-1]
@@ -822,7 +838,7 @@ class V34Answerer:
         # (rtd has 40 ms taken off for the far modem turning round; the echo does not wait for it, so the search
         # runs 100 ms either side)
         step = rx0 + int(0.160 * FS)                       # our L1 -> L2 step on the receive counter
-        lo = step + rtd - int(0.10 * FS)
+        lo = step + rtd - int(0.10 * FS) - int(0.160 * FS)      # samples before the step at every delay searched
         hi = min(int(end), self.rx_t) if end else self.rx_t
         if getattr(self, "_l2_end_t", None) is not None:
             hi = min(hi, self._l2_end_t - off + rtd)       # the echo of our L2 stops there
@@ -877,6 +893,8 @@ class V34Answerer:
         self.ans_rate = 2400 * max_rate                 # bit/s we will send at; picks the phase-3 J pattern
         info = vi.build_info1a(preemph=0, max_rate=max_rate, sym_ans=best, sym_call=best, hi_carrier=hi_call,
                                freq_offset=self.freq_offset_units)
+        from v34_evidence import info_tx
+        info_tx(self, info)
         sig = vi.InfoModulator("answer", amplitude=self.amp, guard=True).modulate(info, tail_bits=2)
         self._play(ArraySrc(sig), [Silence(int(0.070 * FS))])
         self.stage = "info1a_tx"
@@ -1043,10 +1061,17 @@ class V34Answerer:
             if len(x) < int((144 + 288 + 780) * spl):
                 return
             R = v34_rx.Phase3Rx(self.call_baud, self.call_fc, "call")
+            mark_lost(R, x0, self._concealed)
             from v34_call import channel_from_probe, channel_delay_spread
             channel = channel_from_probe(self.probe_result)
             got = R.acquire(x, search=int(0.25 * FS), channel=channel)
             if got is None:
+                # All of the stretch searched is in: looking again would give the same answer for ever. The caller sends
+                # S and PP once, so only a retrain (11.5) brings them back.
+                self.p3_stalled = "caller's S/PP not found after its S -> S-bar transition"
+                self._ev(self.p3_stalled)
+                self.failed_reason = self.p3_stalled
+                self.b1_failed = True
                 return
             # Trainer span (as the caller does, v34_call._p3): 12 symbols unless that fit is poor, then widened by
             # the probed delay distortion. Training reads PP + 700 TRN symbols plus half a span either side; the
@@ -1074,6 +1099,7 @@ class V34Answerer:
                 self._ev(f"caller TRN does not match the expected {R.role} scrambler; "
                          f"using {trn_role} instead")
             p3.update(R=R, x0=x0, rcv=v34_rx.Phase3Receiver(R, 144 + 288, trn_role))
+            register_concealed_ranges(self, self._concealed, p3["rcv"].eq)
             self._p3_mse_measured = float(mse)     # read by the next attempt's J choice (_choose_rx_p4_constellation)
             self._ev(f"caller's S/PP found (corr {got['metric']:.2f}); equalizer trained, mse {mse:.3f}, "
                      f"lag {got['lag']} delay {got['delay']}")
@@ -1144,12 +1170,16 @@ class V34Answerer:
 
     def _fill_mp(self, qam) -> None:
         if self.e_sent and self._mp_ack_sent:
+            from v34_evidence import emit
+            emit(self, "E", "tx", raw_bits=[1] * 20, timing="queued")
             sy, self._mp_z = v34_tx.bit_symbols([1] * 20, "answer", self._mp_sc, self._mp_z, constellation=self._p4_c)
             qam.push(sy)
             self._start_data_mode(qam)
             return
         # Capability fields remain stable through MP/MP'; only ACK changes.
         bits = v34_mp.build_mp(1, ack=self._mp_ack, **getattr(self,'_retrain_local_mp',self._local_mp))
+        from v34_evidence import mp
+        mp(self, bits, "tx", timing="queued")
         sy, self._mp_z = v34_tx.bit_symbols(bits, "answer", self._mp_sc, self._mp_z, constellation=self._p4_c)
         qam.push(sy)
         self._mp_ack_frames = getattr(self, "_mp_ack_frames", 0) + (1 if self._mp_ack else 0)
@@ -1231,7 +1261,10 @@ class V34Answerer:
                 self._p4_state = "mp"
             return
         rcv = self._p4rcv
+        from v34_evidence import phase4_state
+        phase4_state(self, rcv)
         rcv.observer=getattr(self,'receive_dsp',None)
+        rcv.evidence_sink = (lambda event, **details: __import__("v34_evidence").emit(self, event, "rx", **details)) if getattr(self, "_v34_event_sink", None) else None
         rcv.feed(None)
         if not self._p4_mp_ready and len(rcv.idx) >= P4_MP_BURNIN_SYMBOLS and _trn_rate_ready(rcv):
             V34Caller._cap_mp_from_trn(self, rcv, "answer", self.call_baud)
@@ -1283,6 +1316,20 @@ class V34Answerer:
             self._ev(f"caller's MP received: {frames[0]}")
         if selected_mp is not None:
             self.mp_call = {**(self.mp_call or {}), **selected_mp}
+        progress = len(frames) + (rcv.b1_symbol is not None)
+        if progress != getattr(self, "_p4_progress", None):
+            self._p4_progress, self._p4_progress_rx = progress, self.rx_t
+        elif self.mp_call is not None and getattr(self, "p4_stalled", None) is None:
+            # As the caller does: its MP' or E went by unheard and it does not repeat them.
+            self.p4_stalled = p4_stall_reason(got_ack=mp_acknowledged(frames), e_sent=self.e_sent,
+                                              b1_seen=rcv.b1_symbol is not None,
+                                              idle_samples=self.rx_t - self._p4_progress_rx, baud=self.call_baud,
+                                              rtd_samples=self.rtd_samples, frames=len(frames), peer="caller")
+            if self.p4_stalled:
+                self._ev(self.p4_stalled)
+                self.failed_reason = self.p4_stalled
+                self.b1_failed = True
+                return
         if any((isinstance(f, dict) and f["ack"]) or f == "E" for f in frames) and not self.e_sent:
             self._ev("caller's MP' / E received: sending E then data")
             self.e_sent = True
@@ -1386,6 +1433,7 @@ class V34Answerer:
                     st["pend"] = []
                     raw = v34_datarx.descramble_stream(bits, st["hist"][-23:], "call")
                     st["hist"] = (st["hist"] + bits)[-23:]
+                    v34_evidence.rx_data_bits(self, st, raw)
                     if self.bit_sink is not None:
                         self.bit_sink(raw)
                     else:
@@ -1417,6 +1465,7 @@ class V34Answerer:
         if pending_intervals:
             vit.feed_many(pending_intervals);publish_decided()
         if not block_size:publish_decided()
+        pcm_slip.watch_v34_data(self, st, eq)
         v34_receive.observe_quality(self, st, eq)
         self._async_bytes(st)
         trim_data_pcm(self,eq,self._p3['x0'])

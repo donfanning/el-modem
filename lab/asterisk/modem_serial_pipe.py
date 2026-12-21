@@ -783,7 +783,17 @@ class PipeSerial:
                         self._dtr_dropped = True
                     self._dtr = dtr
                     self._rts = bool(value & CONTROL_RTS)
-                    self._open = bool(value & CONTROL_OPEN)
+                    opened = bool(value & CONTROL_OPEN)
+                    if self._open and not opened and self.pending:
+                        # The terminal closed the port with output still held
+                        # (&K3 and its RTS low). A serial port does not keep
+                        # bytes for whoever opens it next: that program would
+                        # read the old replies as answers to its own commands.
+                        if PIPE_TRACE:
+                            print("[pipe] %s closed: %d held bytes discarded"
+                                  % (self.name, len(self.pending)), file=sys.stderr, flush=True)
+                        self.pending.clear()
+                    self._open = opened
                     pending = len(self.pending)
                 if PIPE_TRACE:
                     print("[pipe] %s control dtr=%d rts=%d open=%d pending=%d hardware_rts=%d"

@@ -604,6 +604,40 @@ class AnaloguePhase2SignalRxTests(unittest.TestCase):
                 self.assertEqual(reversals, [reversal_at])
 
 
+    def test_reversal_followed_by_noise_instead_of_silence(self):
+        # After its 10 ms hold the digital modem goes silent (9.2.1.1.3); on a real line that
+        # silence carries noise, which must not hide the reversal.
+        hits = 0
+        cases = 0
+        for shift in range(20):
+            for phi in np.arange(0, 3.14, .4):
+                cases += 1
+                k = 800 + shift
+                t = np.arange(2300)
+                y = 1000 * np.cos(2 * np.pi * 1200 * t / 8000 + phi) * np.where(t < k, 1.0, -1.0)
+                y[k + 80:] = np.random.default_rng(shift).normal(0, 120, len(y) - k - 80)
+                rx = V90AnaloguePhase2SignalRx()
+                events = rx.feed(y, rx_at=0, expect="tone_b")
+                found = [e.at for e in events if e.kind == "tone_b_reversal"]
+                hits += found == [k] or (len(found) == 1 and abs(found[0] - k) <= 2)
+        self.assertEqual(hits, cases)
+
+
+    def test_noise_filled_span_before_reversal_never_vetoes_it(self):
+        t = np.arange(1100)
+        for span, sigma in ((160, 120), (320, 120), (480, 15), (480, 0)):
+            misses = []
+            for i in range(100):
+                k = 960 + i % 20
+                f = 1200 + 3 * (i % 3 - 1)
+                y = 1000 * np.cos(2 * np.pi * f * t / 8000 + (i % 8) * .4) * np.where(t < k, 1.0, -1.0)
+                y[k - 320 - span:k - 320] = np.random.default_rng(i).normal(0, sigma, span)
+                events = V90AnaloguePhase2SignalRx().feed(y, rx_at=0, expect="tone_b")
+                if [e.kind for e in events].count("tone_b_reversal") != 1:
+                    misses.append(i)
+            self.assertEqual(misses, [], (span, sigma))
+
+
 class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
     def test_production_v92_analogue_caller_pcmu_pcma_and_fpe(self):
         upstream = bytes((index * 37 + 11) & 0xff for index in range(2048))
@@ -968,6 +1002,26 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
                         if action.signal == "reverse-tone-a")
         self.assertEqual(reversal, l2_start + 600 * 8 + rtde)
         self.assertEqual(reversal - echo_window_end, 50 * 8)
+
+    def test_default_sends_tone_a_when_the_echo_window_ends_without_an_echo(self):
+        # Neo-Vintage BBS, 2026-12-19: a digital answerer over SIP, round trip 584 ms. Its Tone B was already on
+        # through our L2 and no echo of L2 came back. Requiring the echo left us silent after L2 until the peer took
+        # recovery, three times. V.90 9.2.2.1.6 bounds the echo wait at 550 ms + RTD; then Tone A goes out.
+        from v90_analogue_caller_engine import DEFAULT_LATE_L2_ECHO_POLICY
+        caller = _start_to_tone_b_reversal_wait(
+            late_l2_echo_policy=DEFAULT_LATE_L2_ECHO_POLICY)
+        caller.feed("tone_b_reversal", 900 + 4674 + 320)
+        rtde = caller.rtde_samples
+        self.assertEqual(rtde, 4674)
+        l2_start = caller._local_l2_start_at
+        caller.feed("tone_b_after_probes", l2_start + 6282)    # Tone B heard during our L2
+        window_end = l2_start + 550 * 8 + rtde
+        self.assertEqual(caller.tick(window_end - 1), [])
+        actions = caller.tick(window_end)
+        signals = [action.signal for action in actions]
+        self.assertIn("tone_a", signals)
+        self.assertIn("reverse-tone-a", signals)
+        self.assertNotEqual(caller.state, caller.FAILED)
 
     def test_late_tone_b_reversal_keeps_10ms_of_reversed_tone_a_before_l1(self):
         caller = _start_to_tone_b_reversal_wait()
@@ -2874,6 +2928,104 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
         assert tone_b[0]["tx_now"] - tone_b[0]["rx_at"] <= 160
         assert adapter._pending_early_tones == []
 
+    def _digital_info0d_rounds(self, rounds, reversal_at, total):
+        """Render the digital modem's 1200 Hz line: INFO0d rounds, each followed by Tone B, then one reversal."""
+        tx = V90DigitalPhase2Transmitter(
+            signals=V90DigitalPhase2Signals(info0d={"rate3429": 1, "alaw": 0}, amplitude=1000),
+            probe_builder=lambda seconds, rms: np.zeros(int(round(seconds * 8000))),
+            tone_b_peak=1000, probe_rms=300)
+        for at, ack in rounds:
+            tx.submit([Phase2Action(at, "info0d", ack),
+                       Phase2Action(None, "tone_b", after="info0d-complete")])
+        tx.submit([Phase2Action(reversal_at, "reverse-tone-b"),
+                   Phase2Action(reversal_at + 80, "silence")])
+        return tx.render(total)
+
+    def _feed_caller(self, received, info0a_samples=800, chunk=80):
+        """Run the production caller adapter on received audio; INFO0a sends finish info0a_samples later."""
+        c = V90AnalogueCallerPhase2()
+        adapter = V90AnaloguePhase2Adapter(c, rx_to_media=lambda sample: sample)
+        adapter.start(0)
+        info0a_done = [info0a_samples]
+        actions = []
+        for start in range(0, len(received), chunk):
+            now = start + chunk
+            if info0a_done and info0a_done[0] <= now:
+                actions.extend(adapter.feed_tx_complete(
+                    "info0a_complete", media_at=info0a_done.pop(0), tx_now=now))
+            produced = adapter.feed(received[start:now], rx_at=start, tx_now=now)
+            info0a_done.extend(now + info0a_samples for a in produced if a.signal == "info0a")
+            actions.extend(produced)
+        return c, adapter, actions
+
+    def test_repeated_info0d_while_awaiting_reversal_recovers_by_info0a_retry(self):
+        # Live 2026-12-16: a 10 ms network insertion inside our INFO0a made the digital modem
+        # ask for it again (§9.2.1.2.1: INFO0d with bit 28 = 0, then Tone B) while we waited
+        # for the Tone B reversal. A DPSK turn inside that INFO0d must not pass for the
+        # reversal; we repeat INFO0a with bit 28 set (§9.2.2.2.1), stop once INFO0d
+        # acknowledges it, and range on the genuine reversal that follows.
+        reversal_at = 10_000
+        received = self._digital_info0d_rounds(
+            [(0, 0), (3000, 0), (6000, 1)], reversal_at, 12_000)
+        c, adapter, actions = self._feed_caller(received)
+
+        retries = [a.value for a in actions if a.signal == "info0a"]
+        self.assertEqual(retries, [1], adapter.event_trace)
+        reversals = [row["rx_at"] for row in adapter.event_trace
+                     if row["event"] == "tone_b_reversal"]
+        self.assertEqual(len(reversals), 1, adapter.event_trace)
+        self.assertLessEqual(abs(reversals[0] - reversal_at), 8)
+        self.assertEqual(c.state, c.TX_LOCAL_PROBES)
+
+    def test_repeated_info0d_recovers_at_every_sample_alignment_through_g711(self):
+        # The first fill one of a repeated INFO0d can fit as a reversal before its sync arrives;
+        # it turns back within a bit, a genuine reversal holds 10 ms.
+        base = self._digital_info0d_rounds([(0, 0), (3000, 0), (6000, 1)], 10_000, 12_000)
+        for law, encoder, decoder in (("pcmu", linear_to_ulaw, ulaw_to_linear),
+                                      ("pcma", linear_to_alaw, alaw_to_linear)):
+            for shift in range(20):
+                shifted = np.pad(base, (shift, 0))[:len(base)]
+                coded = np.fromiter((decoder(encoder(int(round(v)))) for v in shifted),
+                                    dtype=np.float64, count=len(shifted))
+                for chunk in (80, 160):
+                    with self.subTest(law=law, shift=shift, chunk=chunk):
+                        c, adapter, actions = self._feed_caller(coded, chunk=chunk)
+                        self.assertEqual([a.value for a in actions if a.signal == "info0a"], [1])
+                        self.assertEqual(c.state, c.TX_LOCAL_PROBES, adapter.event_trace)
+                        second = [a for a in actions if a.signal == "reverse-tone-a"][-1]
+                        self.assertLessEqual(second.at, second.latest)
+
+    def test_tone_b_left_on_after_reversal_is_ranged_within_the_turnaround(self):
+        # A peer that keeps Tone B on after its reversal, slightly off 1200 Hz, is still a
+        # reversal, and our Tone A reversal must go out inside its 40 +/- 1 ms slot (9.2.2.1.4).
+        reversal_at = 10_000
+        for offset_hz in (-3.0, 0.0, 3.0):
+            for chunk in (80, 160):
+                with self.subTest(offset_hz=offset_hz, chunk=chunk):
+                    received = self._digital_info0d_rounds([(0, 0)], reversal_at, 12_000)
+                    t = np.arange(len(received)) - reversal_at
+                    received[7000:] = (np.where(t[7000:] < 0, 1.0, -1.0) * 1000.0
+                                       * np.cos(2 * np.pi * t[7000:] * (1200.0 + offset_hz) / 8000))
+                    c, adapter, actions = self._feed_caller(received, chunk=chunk)
+                    self.assertEqual(c.state, c.TX_LOCAL_PROBES, adapter.event_trace)
+                    second = [a for a in actions if a.signal == "reverse-tone-a"][-1]
+                    self.assertLessEqual(second.at, second.latest)
+                    self.assertLessEqual(abs(second.at - (reversal_at + 320)), 8)
+
+    def test_noise_filled_packet_before_reversal_is_not_an_info0d_opening(self):
+        # A lost packet filled with noise shortly before the reversal can slice to the fill+sync
+        # pattern; it is not the carrier, so it must not veto the reversal.
+        reversal_at = 10_000
+        for span, sigma, seed in ((160, 120, 111), (480, 15, 11)):
+            with self.subTest(span=span, sigma=sigma):
+                received = self._digital_info0d_rounds([(0, 0)], reversal_at, 12_000)
+                received[reversal_at - 320 - span:reversal_at - 320] = (
+                    np.random.default_rng(seed).normal(0, sigma, span))
+                c, adapter, actions = self._feed_caller(received, chunk=160)
+                self.assertEqual(c.state, c.TX_LOCAL_PROBES, adapter.event_trace)
+                second = [a for a in actions if a.signal == "reverse-tone-a"][-1]
+                self.assertLessEqual(second.at, second.latest)
+
     def test_premature_tone_b_is_released_after_info0d_search_window(self):
         c = V90AnalogueCallerPhase2()
         adapter = V90AnaloguePhase2Adapter(c, rx_to_media=lambda sample: sample)
@@ -3817,12 +3969,57 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
                     caller.close()
                     answerer.close()
 
-    def test_paired_missing_phase3_sd_retrain_reaches_phase4_boundary(self):
-        """Paired Phase-3 recovery reaches Phase 4, not just retrain start."""
+    def test_paired_failed_v90_phase3_retrains_into_v34_and_carries_data(self):
+        """V.90's Phase 3 fails (Sd lost), and the one retrain selects V.34 in INFO1a (V.90 9.2.2.1.9). Our digital
+        answerer takes the V.34 call role and both directions carry LAPM data (Neo-Vintage BBS, 2026-12-19, failed
+        V.90 Phase 3 twice where V.34 connects at 31200). Recipe from Codex review 1536."""
+        payloads = (bytes(range(256)) * 2, bytes(range(255, -1, -1)) * 2)
         for law in ("pcmu", "pcma"):
             with self.subTest(law=law):
                 caller, answerer, rtp = self._run_production_paired_phase2(
                     law, echo_delay_samples=120 * 8, echo_gain=0.25,
+                    phase2_late_l2_echo_policy="advance-after-window",
+                    accept_early_peer_recovery=True,
+                    continue_v34_fallback=True,
+                    drop_answerer_phase3_until_caller_retrain=True,
+                    answerer_echo_gain_after_caller_phase3=0.05,
+                    caller_echo_gain_after_phase3=0.0,
+                    answerer_echo_gain_during_phase3_phase2_probe=0.18,
+                    fallback_retrain_caller_echo_gain=0.0,
+                    fallback_retrain_answerer_echo_gain=0.25,
+                    v34_fallback_hold_samples=16000,
+                    cancel_synthetic_echo_after_fallback=True,
+                    fallback_payloads=payloads,
+                    fallback_wait_for_lapm_ack=True,
+                    paired_duration_samples=30 * 8000)
+                try:
+                    caller_events = [name for name, _ in caller.events]
+                    self.assertTrue(caller._test_dropped_phase3_ranges)
+                    self.assertEqual(caller._phase3_retrain_attempts, 1)
+                    self.assertIn("phase2-v34-after-v90-phase3-failure", caller_events)
+                    caller_handoffs = [fields["signal"] for name, fields in caller.events
+                                       if name == "phase2-handoff"]
+                    self.assertEqual(caller_handoffs,
+                                     ["handoff-v90-phase3", "handoff-v34-answer-phase3"])
+                    self.assertTrue(any(name == "retrain-start" and fields.get("reason") == "peer tone"
+                                        for name, fields in answerer.events), answerer.events[-30:])
+                    self.assertIsNotNone(answerer._v34_fallback_engine, answerer.events[-30:])
+                    self.assertIsNotNone(caller._v34_fallback_engine, caller.events[-30:])
+                    self.assertEqual(caller._test_fallback_payload_rx, payloads[1])
+                    self.assertEqual(answerer._test_fallback_payload_rx, payloads[0])
+                finally:
+                    rtp.stop()
+                    rtp._sock.close()
+                    caller.close()
+                    answerer.close()
+
+    def test_paired_missing_phase3_sd_retrain_reaches_phase4_boundary(self):
+        """Paired Phase-3 recovery reaches Phase 4, not just retrain start (V.90 retried by profile)."""
+        for law in ("pcmu", "pcma"):
+            with self.subTest(law=law):
+                caller, answerer, rtp = self._run_production_paired_phase2(
+                    law, echo_delay_samples=120 * 8, echo_gain=0.25,
+                    phase3_failure_retrain_selects_v34=False,
                     phase2_late_l2_echo_policy="bounded",
                     accept_early_peer_recovery=True,
                     continue_v34_fallback=True,
@@ -3970,6 +4167,7 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
         caller, answerer, rtp = self._run_production_paired_phase2(
             "pcmu", echo_delay_samples=120 * 8, echo_gain=0.25,
             phase2_late_l2_echo_policy="bounded",
+            phase3_failure_retrain_selects_v34=False,
             accept_early_peer_recovery=True,
             continue_v34_fallback=True,
             drop_answerer_phase3_until_caller_retrain=True,
@@ -5438,6 +5636,7 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
                                       paired_duration_samples=20 * 8000,
                                       peer_v34_mp_request=None,
                                       info1d_timeout_retrain=False,
+                                      phase3_failure_retrain_selects_v34=True,
                                       v90_fallback_retrain=False,
                                       request_preconnect_v90_retrain=False,
                                       request_postconnect_v90_retrain=False,
@@ -5488,6 +5687,7 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
                 phase2_late_l2_echo_max_samples,
             "phase2_accept_early_peer_recovery": accept_early_peer_recovery,
             "phase2_info1d_timeout_retrain": info1d_timeout_retrain,
+            "phase3_failure_retrain_selects_v34": phase3_failure_retrain_selects_v34,
             "v90_fallback_retrain": v90_fallback_retrain,
             "postconnect_v90_retrain": request_postconnect_v90_retrain,
             "phase2_rtp_gap_policy": "fill_silence",
@@ -6447,8 +6647,13 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
                         dce.connect_modulation = dce_session.modulation_name
                         dce.notify_call_progress("CONNECT")
                         result = dce.take_notifications()
+                        # USR &A3 (default): CONNECT <speed>/ARQ/<modulation><suffix>, e.g. 28800/ARQ/V34/LAPM for
+                        # a V.90 call that fell back to V.34 (Codex 1542).
+                        from modem_dce import usr_modulation_token
+                        token = usr_modulation_token(dce_session.modulation_name)
                         expected = (
-                            f"CONNECT {dce_session.line_speed}"
+                            f"CONNECT {dce_session.line_speed}/ARQ"
+                            f"{'/' + token if token else ''}"
                             f"{dce_session.connect_suffix}").encode("ascii")
                         if expected not in result:
                             raise AssertionError(

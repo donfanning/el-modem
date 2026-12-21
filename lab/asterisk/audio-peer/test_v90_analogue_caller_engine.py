@@ -446,6 +446,129 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ace.prepare_v92_analogue_session({"v92_downstream_drn": 22, "v92_lu": bad}, "pcmu")
 
+    def _pump_v92_training_deadline(self, session_connected, v42_mode="detect", frames=0, at_bound=None):
+        """at_bound: rx_frames_ok when the bound began, on this link ("same", n) or on another one ("other", n)."""
+        engine = self.make_engine()
+        try:
+            link = SimpleNamespace(v42_mode=v42_mode, v42_resolved=v42_mode in ("off", "lapm", "failed", "lost"),
+                                   v42_lost=v42_mode == "lost", _v42=SimpleNamespace(rx_frames_ok=frames))
+            engine._v92_session = SimpleNamespace(connected=session_connected, lapm=link,
+                                                  stage="data" if session_connected else "phase4")
+            engine._phase3_controller = None
+            engine._v92_training_until = 0                                      # the 9.4.2 bound has passed
+            if at_bound is not None:
+                which, count = at_bound
+                engine._v92_training_frames = (link._v42 if which == "same" else SimpleNamespace(), count)
+            with patch.object(engine._adapter, "tick", return_value=[]), \
+                    patch.object(engine, "_retrain_from_v92_phase3") as retrain:
+                engine._pump_timer()
+            return retrain, engine._v92_training_until
+        finally:
+            engine.close()
+
+    def test_v92_training_bound_leaves_a_late_healthy_connect_to_lapms_own_window(self):
+        # Codex 1455: in data with LAPM still establishing and the peer's frames decoding, the training bound does
+        # not retrain; LAPM's own window (N400 + 1 rounds of T401) decides, and the bound stays armed.
+        retrain, until = self._pump_v92_training_deadline(session_connected=True, v42_mode="detect", frames=3)
+        retrain.assert_not_called()
+        self.assertEqual(until, 0)
+
+    def test_v92_training_bound_retrains_a_data_session_that_decodes_no_frame(self):
+        # Live 2026-12-16 21:41: a +40 ms downstream step in training; in data the caller never decoded the answer's
+        # UA. Waiting for LAPM's window ends in "lost", which a retrain cannot carry on: retrain at the bound.
+        retrain, until = self._pump_v92_training_deadline(session_connected=True, v42_mode="detect", frames=0)
+        retrain.assert_called_once()
+        self.assertIsNone(until)
+
+    def test_v92_training_bound_ignores_frames_a_carried_link_decoded_before_this_training(self):
+        # Codex 1458: rx_frames_ok counts over the link's life. A link carried across a retrain with no frame since
+        # this training began is not healthy: retrain at the bound.
+        retrain, until = self._pump_v92_training_deadline(
+            session_connected=True, v42_mode="detect", frames=3, at_bound=("same", 3))
+        retrain.assert_called_once()
+        self.assertIsNone(until)
+
+    def test_v92_training_bound_waits_on_a_carried_link_decoding_new_frames(self):
+        retrain, until = self._pump_v92_training_deadline(
+            session_connected=True, v42_mode="detect", frames=5, at_bound=("same", 3))
+        retrain.assert_not_called()
+        self.assertEqual(until, 0)
+
+    def test_v92_training_bound_counts_a_new_link_from_zero(self):
+        retrain, until = self._pump_v92_training_deadline(
+            session_connected=True, v42_mode="detect", frames=2, at_bound=("other", 5))
+        retrain.assert_not_called()
+        self.assertEqual(until, 0)
+
+    def _arm_v92_training_with_carried_link(self, frames_before, frames_after):
+        """Run the real arming (V.92 Phase 3 start) with a link carried from a retrain, let the session adopt it in
+        data as it does live, then pass the bound with frames_after peer frames on that link."""
+        from v90_analogue_caller_engine import prepare_v92_analogue_session
+        from v90_lapm import V90LapmLink
+        engine = self.make_engine(configured=self.v92_profile())
+        try:
+            carried = V90LapmLink(rate=33600, calling_party=True)
+            carried._v42.rx_frames_ok = frames_before
+            engine._v92_carried_lapm = carried
+            engine._v92_prepared_session = prepare_v92_analogue_session(self.v92_profile(), "pcmu")
+            engine._v92_selected = True
+            engine._controller.state = engine._controller.COMPLETE
+            engine._controller.mode = 6
+            engine._controller.info1d = {"present": True}
+            engine._renderer._completion["info1a-complete"] = 1000
+            engine._maybe_start_phase3()
+            session = engine._v92_session
+            self.assertIs(session.inherited_lapm, carried)
+            session._p4 = SimpleNamespace(sent_e=True, data_rx=SimpleNamespace(qualified=True),
+                                          peer_cp={"rate": 32000})
+            session._tx_bits(1)                                  # adoption, as in data
+            self.assertIs(session.lapm, carried)
+            carried._v42.rx_frames_ok = frames_after
+            session.stage = "data"
+            engine._phase3_controller = None
+            engine._v92_training_until = 0
+            with patch.object(engine._adapter, "tick", return_value=[]), \
+                    patch.object(engine, "_connected_now", return_value=False), \
+                    patch.object(engine, "_retrain_from_v92_phase3") as retrain:
+                engine._pump_timer()
+            return retrain
+        finally:
+            engine.close()
+
+    def test_v92_training_bound_baseline_is_the_carried_link_taken_at_arming(self):
+        # Codex 1477: the carried link waits in session.inherited_lapm until data, so the baseline must come from it
+        # at arming, or after adoption it looks new and its frames from before the retrain count.
+        self._arm_v92_training_with_carried_link(3, 3).assert_called_once()
+        self._arm_v92_training_with_carried_link(3, 5).assert_not_called()
+
+    def test_v92_retrain_before_adoption_carries_the_inherited_link_again(self):
+        from v90_lapm import V90LapmLink
+        engine = self.make_engine(configured=self.v92_profile())
+        try:
+            carried = V90LapmLink(rate=33600, calling_party=True)
+            engine._v92_session = SimpleNamespace(lapm=None, inherited_lapm=carried, stage="phase4")
+            with patch.object(engine, "_start_phase3_retrain"):
+                engine._retrain_from_v92_phase3("V.92 training did not reach data in time", raise_dither=False)
+            self.assertIs(engine._v92_carried_lapm, carried)
+            self.assertIs(engine._v90_carried_lapm, carried)
+        finally:
+            engine.close()
+
+    def test_v92_training_bound_retrains_when_lapm_was_lost_in_data(self):
+        retrain, until = self._pump_v92_training_deadline(session_connected=True, v42_mode="lost", frames=3)
+        retrain.assert_called_once()
+        self.assertIsNone(until)
+
+    def test_v92_training_bound_is_cleared_once_lapm_is_up(self):
+        retrain, until = self._pump_v92_training_deadline(session_connected=True, v42_mode="lapm")
+        retrain.assert_not_called()
+        self.assertIsNone(until)
+
+    def test_v92_training_bound_retrains_a_session_still_in_training(self):
+        retrain, until = self._pump_v92_training_deadline(session_connected=False)
+        retrain.assert_called_once()
+        self.assertIsNone(until)
+
     def test_a_failed_engine_drops_carrier_even_with_a_v92_session_in_data(self):
         engine = self.make_engine()
         try:
@@ -684,6 +807,38 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
             self.assertIn("Table 17", engine.events[-1][1]["reason"])
         finally:
             engine.close()
+
+    def test_digital_tone_b_before_any_connect_retrains_into_v34(self):
+        # Neo-Vintage BBS, 2026-12-19: the digital modem sent Tone B in Phase 4 wait-MP (30.5 s) before any link
+        # was up; the retrain chose V.90 again and spent 15 s failing before V.34 was selected. A digital retrain
+        # before the first connect is V.90's startup failing too: the retrain selects V.34. After a connect it
+        # stays V.90 (the link is carried).
+        import math
+        from types import SimpleNamespace
+        from v90_analogue_caller_engine import _ENCODERS
+        encode = None
+        # An unresolved link made at MP before any connect does not block V.34; only a connect does (Codex 1539).
+        for was_connected, carried, expect_v34 in ((False, False, True), (False, True, True), (True, True, False)):
+            with self.subTest(was_connected=was_connected, carried=carried):
+                engine = self.make_engine()
+                try:
+                    engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+                    encode = _ENCODERS[engine.law]
+                    tone = bytes(int(encode(int(3000 * math.sin(2 * math.pi * 1200 * n / 8000))))
+                                 for n in range(480))
+                    link = SimpleNamespace(v42_resolved=True, v42_lost=False, v42_mode="lapm")
+                    engine._was_connected = was_connected
+                    engine._phase4_controller = SimpleNamespace(
+                        state="wait-mp", FAILED="failed", DATA="data", lapm=None,
+                        carried_lapm=link if carried else None, events=[], renegotiating=False)
+                    engine._phase4_media = None
+                    engine._feed_phase4(tone)
+                    retrain = [v for n, v in engine.events if n == "v90-tone-b-retrain"][-1]
+                    self.assertEqual(retrain["lapm_carried"], carried)
+                    self.assertEqual(engine._v34_after_v90_phase3_failure, expect_v34)
+                finally:
+                    engine._phase4_controller = None
+                    engine.close()
 
     def test_tone_b_in_v90_data_retrains_carries_lapm_and_holds_carrier(self):
         # 2026-11-22: a Patton 3120 sent Tone B (V.90 9.5.1.1) in data; we ignored it and it hung up.
@@ -978,6 +1133,74 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
             self.assertTrue(engine._failed)
             self.assertTrue(any(name == "phase2-failed"
                                 for name, _ in engine.events))
+        finally:
+            engine.close()
+
+    def test_after_v90_phase3_fails_the_retrain_selects_v34(self):
+        # Neo-Vintage BBS, 2026-12-19: V.90 Phase 2 completed, Phase 3 got Jd and timed out, and the one retrain
+        # chose V.90 again and failed the same way: NO CARRIER at 42 s. The same board connects V.34 31200. V.90
+        # 9.2.2.1.9 lets the analogue modem choose V.34 in INFO1a; after V.90's Phase 3 failed, the retrain does.
+        engine = self.make_engine()
+        try:
+            engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+            ja = v90.build_ja_descriptor(
+                N=0, LSP=1, LTP=1, SP=[0], TP=[0], H=[0] * 8,
+                REF=[0] * 8, Ucodes=[])
+            phase3 = V90AnalogueCallerPhase3(
+                baud=3200.0, ja_bits=ja, descriptor=v90.parse_ja_descriptor(ja))
+            phase3.start(0)
+            engine._phase3_controller = phase3
+            blocks = [{"max_rate": 0} for _ in range(5)]
+            blocks.append({"hi_carrier": 0, "preemph": 0, "max_rate": 12})
+            actions = [AnaloguePhase2Action(100, "info1a", 6),
+                       AnaloguePhase2Action(None, "handoff-v90-phase3", 6,
+                                            after="info1a-complete")]
+            # The first Phase 2 on this line selects V.90 at 3429 (INFO0d bit 40 set).
+            engine._controller.info1d = {"blocks": blocks}
+            self.assertEqual(engine._prepare_v90_info1a(list(actions)), actions)
+
+            with patch.object(engine._clock, "tx_now", return_value=phase3._deadline):
+                engine._pump_timer()
+            self.assertFalse(engine._failed)
+            self.assertEqual(engine._phase3_retrain_attempts, 1)
+
+            engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+            engine._controller.info1d = {"blocks": blocks}
+            result = engine._prepare_v90_info1a(list(actions))
+            self.assertEqual(result[0].value, 5)
+            self.assertEqual(result[1].signal, "handoff-v34-answer-phase3")
+            self.assertEqual(engine._controller.mode, 5)
+            self.assertFalse(engine._failed)
+            names = [name for name, _ in engine.events]
+            self.assertIn("phase2-v34-after-v90-phase3-failure", names)
+            self.assertEqual(names[-1], "phase2-v34-fallback-selected")
+        finally:
+            engine.close()
+
+    def test_a_phase3_timeout_after_a_connect_retries_v90(self):
+        # Codex 1539: a data-mode retrain whose Phase 3 times out keeps V.90; V.34 would drop the carried link.
+        engine = self.make_engine()
+        try:
+            engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+            ja = v90.build_ja_descriptor(
+                N=0, LSP=1, LTP=1, SP=[0], TP=[0], H=[0] * 8,
+                REF=[0] * 8, Ucodes=[])
+            phase3 = V90AnalogueCallerPhase3(
+                baud=3200.0, ja_bits=ja, descriptor=v90.parse_ja_descriptor(ja))
+            phase3.start(0)
+            engine._phase3_controller = phase3
+            engine._was_connected = True
+            with patch.object(engine._clock, "tx_now", return_value=phase3._deadline):
+                engine._pump_timer()
+            self.assertFalse(engine._v34_after_v90_phase3_failure)
+            blocks = [{"max_rate": 0} for _ in range(5)]
+            blocks.append({"hi_carrier": 0, "preemph": 0, "max_rate": 12})
+            engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
+            engine._controller.info1d = {"blocks": blocks}
+            actions = [AnaloguePhase2Action(100, "info1a", 6),
+                       AnaloguePhase2Action(None, "handoff-v90-phase3", 6,
+                                            after="info1a-complete")]
+            self.assertEqual(engine._prepare_v90_info1a(list(actions)), actions)
         finally:
             engine.close()
 
@@ -1439,8 +1662,9 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
     def test_peer_recovery_route_defaults_on_and_can_be_disabled(self):
         default_engine = self.make_engine()
         try:
+            # V.90 9.2.2.1.6: the L2-echo window is a ceiling; a path with no echo advances when it ends.
             self.assertEqual(default_engine._controller.late_l2_echo_policy,
-                             "fail")
+                             "advance-after-window")
             self.assertTrue(
                 default_engine._controller.accept_early_peer_recovery)
         finally:

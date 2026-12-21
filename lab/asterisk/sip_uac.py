@@ -9,6 +9,7 @@ single-line modem this project is building.
 """
 
 import logging
+import math
 import os
 import socket
 import sys
@@ -18,7 +19,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
-from sip_uas import parse_message, parse_remote_audio
+from sip_uas import header_tag, parse_cseq, parse_message, parse_remote_audio
 from udp_reset import no_udp_reset
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,24 @@ class _Dialog:
     invite_branch: str
     cseq: int = 1
     to_header: str = ""
+    uri: str = ""                                       # the INVITE's Request-URI and To; a CANCEL repeats it
     from_uri: str = ""
+    remote_target: str = ""                             # the answer's Contact: in-dialog requests go to it (12.1.2)
+
+
+def _contact_uri(headers: dict[str, str]) -> str:
+    """The URI of a Contact header ("<sip:...>;params" or a bare URI), or ""."""
+    value = (headers.get("contact") or headers.get("m") or "").strip()
+    if "<" in value and ">" in value:
+        return value[value.index("<") + 1:value.index(">")].strip()
+    return value.split(";", 1)[0].strip()
+
+
+# RFC 3261 17.1.2.2: a non-INVITE client transaction (our BYE) retransmits at T1, doubling up to T2, and gives up
+# after Timer F = 64*T1. These are the protocol's own bounds, not ours to tune.
+SIP_T1 = 0.5
+SIP_T2 = 4.0
+SIP_TIMER_F = 64 * SIP_T1
 
 
 class SipOriginateCall:
@@ -85,6 +103,14 @@ class SipOriginateCall:
         self._dialog: _Dialog | None = None
         self._answered = False
         self._finished = False
+        # Set once this attempt's signalling worker has finished with the call. For an ANSWERED dialog that means
+        # the dialog is over on the wire: the BYE we sent got its final response (or Timer F ran out), or the far
+        # end's BYE was answered. After a CANCEL it means the INVITE got its final response (or Timer F ran out), and
+        # that an answer which crossed the CANCEL has been hung up.
+        self.cleared = threading.Event()
+        self._bye: tuple[bytes, str, int, float] | None = None   # (request, call-id, cseq, sent at) awaiting a response
+        self._cancel: tuple[bytes, float] | None = None    # (request, sent at): the INVITE's final response is due
+        self.bye_result: str | None = None                 # final status of our BYE, or "timeout"
 
     def _invite_sdp(self) -> str:
         payload_type, codec_name = (0, "PCMU") if self.audio_codec == "pcmu" else (8, "PCMA")
@@ -100,8 +126,11 @@ class SipOriginateCall:
             "a=sendrecv\r\n"
         )
 
-    def dial(self, number: str, timeout: float = 30.0) -> None:
+    def dial(self, number: str, timeout: float | None = None) -> None:
         """Send the INVITE and run this call's signaling to completion.
+
+        ``timeout`` is how long it may ring (the modem passes S7). Then the call is cancelled and reported as
+        "timeout". None rings until the network ends the call.
 
         Intended to run in its own thread; reports outcomes only through the
         on_connected/on_failed/on_hangup callbacks.
@@ -128,7 +157,7 @@ class SipOriginateCall:
         sdp = self._invite_sdp()
         from_user = self.caller_number or self.username or "modem"
         dialog.from_uri = f"sip:{from_user}@{self.target_host if self.username else self.host}"
-        uri = f"sip:{number}@{self.target_host}"
+        uri = dialog.uri = f"sip:{number}@{self.target_host}"
 
         def build_invite(auth_header: str | None = None) -> str:
             lines = (
@@ -154,10 +183,10 @@ class SipOriginateCall:
             sock.close()
             return
         challenged = False
-        heard = False
+        heard, unread = False, None
         first_deadline = time.monotonic() + 8.0            # no reply at all to the INVITE in this time: no line
 
-        deadline = time.monotonic() + timeout
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
         try:
             while time.monotonic() < deadline:
                 with self._lock:
@@ -175,6 +204,10 @@ class SipOriginateCall:
                     return
                 except OSError:
                     return
+                with self._lock:
+                    if self._finished:                     # hung up while we waited: this may be the final response
+                        unread = data
+                        return
                 heard = True
                 start_line, headers, body = parse_message(data)
                 fields = start_line.split(" ", 2)
@@ -192,14 +225,20 @@ class SipOriginateCall:
                     challenged = True
                     from sip_auth import digest_response, parse_challenge  # noqa: PLC0415
 
-                    self._send_ack(sock, dialog, with_route=False)
                     chal = headers.get("www-authenticate") or headers.get("proxy-authenticate", "")
                     name = "Authorization" if code == "401" else "Proxy-Authorization"
-                    dialog.cseq += 1
-                    dialog.invite_branch = "z9hG4bK" + uuid.uuid4().hex
-                    sock.sendto(build_invite(f"{name}: " + digest_response(
-                        self.username, self._password or "", "INVITE", uri, parse_challenge(chal))).encode(),
-                        (self.target_host, self.target_port))
+                    # Under the lock: a hangup either comes first (then the challenge is the INVITE's final response
+                    # and _finish_cancel ACKs it) or sees the new transaction, so its CANCEL names the INVITE we sent.
+                    with self._lock:
+                        if self._finished:
+                            unread = data
+                            return
+                        self._send_ack(sock, dialog, with_route=False)
+                        dialog.cseq += 1
+                        dialog.invite_branch = "z9hG4bK" + uuid.uuid4().hex
+                        sock.sendto(build_invite(f"{name}: " + digest_response(
+                            self.username, self._password or "", "INVITE", uri, parse_challenge(chal))).encode(),
+                            (self.target_host, self.target_port))
                     continue
                 if code.startswith("1"):
                     if "tag=" in to_header:
@@ -211,9 +250,11 @@ class SipOriginateCall:
                     has_audio_media = any(line.strip().startswith("m=audio ") for line in body.splitlines())
                     if has_audio_media and self.audio_codec not in answer_codecs:
                         with self._lock:
-                            if self._finished:
+                            if self._finished:                 # hung up after reading it: _finish_cancel takes it
+                                unread = data
                                 return
                             dialog.to_header = to_header
+                            dialog.remote_target = _contact_uri(headers)
                             self._answered = True
                             self._send_ack(sock, dialog, with_route=False)
                         self.hangup()
@@ -222,34 +263,52 @@ class SipOriginateCall:
                         return
                     self.negotiated_codec = self.audio_codec
                     with self._lock:
-                        if self._finished:
+                        if self._finished:                     # hung up after reading it: _finish_cancel takes it
+                            unread = data
                             return
                         dialog.to_header = to_header
+                        dialog.remote_target = _contact_uri(headers)
                         # Publish answer state before ACK becomes visible to a
                         # peer/control thread; hangup must then choose BYE.
                         self._answered = True
                         self._send_ack(sock, dialog, with_route=False)
-                        if self._finished:
+                        if self._finished:                     # hung up during the ACK: hangup() sent the BYE
                             return
                     self.on_connected(remote_addr or (self.target_host, self.target_port))
                     self._wait_for_hangup(sock, dialog)
                     return
                 # Any other final response (4xx/5xx/6xx) ends the attempt.
+                with self._lock:
+                    if self._finished:                         # hung up after reading it: _finish_cancel ACKs it
+                        unread = data
+                        return
+                    self._finished = True
                 if "tag=" in to_header:
                     dialog.to_header = to_header
                 self._send_ack(sock, dialog, with_route=False)
-                with self._lock:
-                    if self._finished:
-                        return
-                    self._finished = True
                 self.on_failed(f"sip {code}")
                 _sip_trace("failed", reason=f"sip_{code}")
                 return
-            self._fail_once("timeout" if heard else "no response")
-        finally:
+            if not heard:
+                self._fail_once("no response")
+                return
+            # Only we stop waiting: without a CANCEL the far end rings on and answers to silence (Party Bowl,
+            # 2026-12-16, which takes 30 s to answer).
             with self._lock:
-                self._socket = None
-            sock.close()
+                if self._finished:
+                    return
+                self.hangup()
+            _sip_trace("failed", reason="timeout")
+            self.on_failed("timeout")
+        finally:
+            try:
+                self._finish_cancel(sock, unread)
+                self._finish_bye(sock)
+            finally:
+                with self._lock:
+                    self._socket = None
+                sock.close()
+                self.cleared.set()
 
     def _fail_once(self, reason: str) -> None:
         with self._lock:
@@ -261,8 +320,10 @@ class SipOriginateCall:
 
     def _send_ack(self, sock: socket.socket, dialog: _Dialog, with_route: bool) -> None:
         local_port = sock.getsockname()[1]
+        # A 2xx's ACK goes to the answer's Contact; a non-2xx's ACK repeats the INVITE's Request-URI (17.1.1.3).
+        target = dialog.remote_target or dialog.uri or f"sip:{self.target_host}"
         ack = (
-            f"ACK sip:{self.target_host} SIP/2.0\r\n"
+            f"ACK {target} SIP/2.0\r\n"
             f"Via: SIP/2.0/UDP {self.host}:{local_port};branch={dialog.invite_branch};rport\r\n"
             f"From: <{dialog.from_uri}>;tag={dialog.from_tag}\r\n"
             f"To: {dialog.to_header}\r\n"
@@ -287,14 +348,173 @@ class SipOriginateCall:
             request_line, headers, _ = parse_message(data)
             if headers.get("call-id") != dialog.call_id:
                 continue
+            if self._bye_final(request_line, headers):
+                return                                           # our BYE's response arrived before we looked
+            if self._repeated_answer(request_line, headers, dialog):
+                # Our ACK was lost and the answerer retransmits its 200 OK
+                # (RFC 3261 13.2.2.4): ACK it again. Media is already running.
+                with self._lock:
+                    resend = not self._finished
+                    if resend:
+                        try:
+                            self._send_ack(sock, dialog, with_route=False)
+                        except OSError as exc:
+                            # Keep listening: the next retransmission gets another try,
+                            # and the far end's BYE must still be heard.
+                            logger.warning("SIP ACK for a repeated 200 OK not sent: %s", exc)
+                            resend = False
+                if resend:
+                    _sip_trace("ack_resent")
+                continue
             method = request_line.split(" ", 1)[0].upper()
             if method == "BYE":
                 self._send_stateless_ok(sock, source, headers)
                 with self._lock:
                     if self._finished:
+                        if self._bye is not None and self.bye_result is None:
+                            self.bye_result = "crossed"      # both ends hung up: the dialog is over
                         return
                     self._finished = True
                 self.on_hangup()
+                return
+
+    @staticmethod
+    def _repeated_answer(first: str, headers: dict[str, str], dialog: _Dialog) -> bool:
+        """True when this is a retransmitted 2xx to our INVITE, for this dialog."""
+        parts = first.split()
+        if len(parts) < 2 or parts[0].upper() != "SIP/2.0" or not parts[1].startswith("2"):
+            return False
+        number, method = parse_cseq(headers.get("cseq", ""))
+        if method != "INVITE" or number != str(dialog.cseq):
+            return False
+        to_tag = header_tag(headers.get("to", ""))
+        return (headers.get("call-id") == dialog.call_id
+                and header_tag(headers.get("from", "")) == dialog.from_tag
+                and to_tag != "" and to_tag == header_tag(dialog.to_header))
+
+    def _bye_final(self, first: str, headers: dict[str, str]) -> bool:
+        """True (and bye_result recorded) when this message is the final response to the BYE we sent."""
+        with self._lock:
+            bye = self._bye
+        if bye is None or not first.upper().startswith("SIP/2.0"):
+            return False
+        _request, call_id, cseq, _sent = bye
+        parts = first.split()
+        code = parts[1] if len(parts) > 1 else ""
+        cseq_header = headers.get("cseq", "").split()
+        if (headers.get("call-id") == call_id and len(cseq_header) == 2 and cseq_header[1].upper() == "BYE"
+                and cseq_header[0] == str(cseq) and code[:1] in "23456"):
+            self.bye_result = code
+            _sip_trace("bye_final", status=code)
+            return True
+        return False
+
+    def _finish_cancel(self, sock: socket.socket, data: bytes | None = None) -> None:
+        """After hangup() sent a CANCEL: repeat it until it is answered, and take the INVITE's final response.
+
+        That is normally 487. An answer may cross the CANCEL, and then the call is up and needs a BYE (RFC 3261 9.1).
+        ``data`` is a message the dial loop had already read."""
+        with self._lock:
+            cancel, dialog = self._cancel, self._dialog
+        if cancel is None or dialog is None:
+            return
+        request, start = cancel
+        interval, resend_at, confirmed = SIP_T1, start + SIP_T1, False
+        while (now := time.monotonic()) < start + SIP_TIMER_F:
+            if not confirmed and now >= resend_at:
+                try:
+                    sock.sendto(request, (self.target_host, self.target_port))
+                except OSError:
+                    pass
+                interval = min(interval * 2, SIP_T2)
+                resend_at = now + interval
+            wake = start + SIP_TIMER_F if confirmed else min(resend_at, start + SIP_TIMER_F)
+            sock.settimeout(max(0.01, wake - now))
+            try:
+                message, data = data or sock.recvfrom(65535)[0], None
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            first, headers, _ = parse_message(message)
+            fields, cseq = first.split(), headers.get("cseq", "").split()
+            if (headers.get("call-id") != dialog.call_id or not first.startswith("SIP/2.0") or len(fields) < 2
+                    or len(cseq) != 2 or cseq[0] != str(dialog.cseq) or fields[1].startswith("1")):
+                continue
+            if cseq[1].upper() == "CANCEL":
+                confirmed = True
+            elif cseq[1].upper() == "INVITE":
+                _sip_trace("cancel_final", status=fields[1])
+                if "tag=" in headers.get("to", ""):
+                    dialog.to_header = headers["to"]
+                if fields[1].startswith("2"):
+                    dialog.remote_target = _contact_uri(headers)
+                self._send_ack(sock, dialog, with_route=False)
+                if fields[1].startswith("2"):
+                    with self._lock:
+                        self._send_bye(sock, dialog)
+                return
+        _sip_trace("cancel_timeout")
+
+    def _send_bye(self, sock: socket.socket, dialog: _Dialog) -> None:
+        """Send the BYE; _finish_bye then retransmits it and takes its final response. Caller holds the lock."""
+        dialog.cseq += 1
+        branch = "z9hG4bK" + uuid.uuid4().hex
+        request = (
+            f"BYE {dialog.remote_target or dialog.uri or 'sip:' + self.target_host} SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP {self.host}:{sock.getsockname()[1]};branch={branch};rport\r\n"
+            f"From: <{dialog.from_uri}>;tag={dialog.from_tag}\r\n"
+            f"To: {dialog.to_header}\r\n"
+            f"Call-ID: {dialog.call_id}\r\n"
+            f"CSeq: {dialog.cseq} BYE\r\n"
+            "Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        ).encode()
+        self._bye = (request, dialog.call_id, dialog.cseq, time.monotonic())
+        try:
+            sock.sendto(request, (self.target_host, self.target_port))
+        except OSError:
+            pass
+
+    def _finish_bye(self, sock: socket.socket) -> None:
+        """Run the BYE that hangup() sent as a non-INVITE client transaction on this call's own socket."""
+        with self._lock:
+            bye = self._bye
+        if bye is None or self.bye_result is not None:
+            return
+        request, call_id, cseq, start = bye                 # timers run from the BYE's own transmission
+        interval = SIP_T1
+        resend_at = start + interval
+        while True:
+            now = time.monotonic()
+            if now - start >= SIP_TIMER_F:
+                self.bye_result = "timeout"
+                _sip_trace("bye_timeout")
+                return
+            sock.settimeout(max(0.01, min(resend_at, start + SIP_TIMER_F) - now))
+            try:
+                data, source = sock.recvfrom(65535)
+            except socket.timeout:
+                if time.monotonic() >= resend_at:
+                    try:
+                        sock.sendto(request, (self.target_host, self.target_port))
+                    except OSError:
+                        pass
+                    interval = min(interval * 2, SIP_T2)
+                    resend_at = time.monotonic() + interval
+                continue
+            except OSError:
+                self.bye_result = "socket closed"
+                return
+            first, headers, _ = parse_message(data)
+            if headers.get("call-id") != call_id:
+                continue
+            if self._bye_final(first, headers):
+                return
+            if first.upper().startswith("SIP/2.0"):
+                continue
+            if first.split(" ", 1)[0].upper() == "BYE":          # the far end hung up as well: the dialog is over
+                self._send_stateless_ok(sock, source, headers)
+                self.bye_result = "crossed"
                 return
 
     def _send_stateless_ok(
@@ -330,32 +550,23 @@ class SipOriginateCall:
             if sock is None or dialog is None:
                 self._finished = True
                 return
-            local_port = sock.getsockname()[1]
+            self._finished = True
             if answered:
-                dialog.cseq += 1
-                branch = "z9hG4bK" + uuid.uuid4().hex
-                request = (
-                    f"BYE sip:{self.target_host} SIP/2.0\r\n"
-                    f"Via: SIP/2.0/UDP {self.host}:{local_port};branch={branch};rport\r\n"
-                    f"From: <{dialog.from_uri}>;tag={dialog.from_tag}\r\n"
-                    f"To: {dialog.to_header}\r\n"
-                    f"Call-ID: {dialog.call_id}\r\n"
-                    f"CSeq: {dialog.cseq} BYE\r\n"
-                    "Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
-                )
-            else:
-                request = (
-                    f"CANCEL sip:{self.target_host} SIP/2.0\r\n"
-                    f"Via: SIP/2.0/UDP {self.host}:{local_port};branch={dialog.invite_branch};rport\r\n"
-                    f"From: <{dialog.from_uri}>;tag={dialog.from_tag}\r\n"
-                    f"To: <sip:{self.target_host}>\r\n"
-                    f"Call-ID: {dialog.call_id}\r\n"
-                    f"CSeq: {dialog.cseq} CANCEL\r\n"
-                    "Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
-                )
+                # The dial thread, still holding this socket in _wait_for_hangup, completes the transaction
+                # (retransmits, final response or Timer F) and then sets ``cleared``.
+                self._send_bye(sock, dialog)
+                return
+            request = (
+                f"CANCEL {dialog.uri} SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP {self.host}:{sock.getsockname()[1]};branch={dialog.invite_branch};rport\r\n"
+                f"From: <{dialog.from_uri}>;tag={dialog.from_tag}\r\n"
+                f"To: <{dialog.uri}>\r\n"
+                f"Call-ID: {dialog.call_id}\r\n"
+                f"CSeq: {dialog.cseq} CANCEL\r\n"
+                "Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+            ).encode()
+            self._cancel = (request, time.monotonic())     # _finish_cancel does the rest, as for the BYE
             try:
-                sock.sendto(request.encode(), (self.target_host, self.target_port))
+                sock.sendto(request, (self.target_host, self.target_port))
             except OSError:
                 pass
-            finally:
-                self._finished = True

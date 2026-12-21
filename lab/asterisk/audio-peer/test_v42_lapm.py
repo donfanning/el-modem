@@ -107,7 +107,7 @@ class T403ConnectionVerificationTests(unittest.TestCase):
 
 
 class V42LinkParameterBoundsTests(unittest.TestCase):
-    def test_zero_uses_defaults_and_supported_values_are_capped_to_local_defaults(self):
+    def test_zero_uses_defaults_and_an_explicit_window_is_honoured_to_the_modulo_limit(self):
         default = v42_lapm.V42Link(True, detect=False)
         self.assertEqual((default.tx_n401, default.rx_n401,
                           default.tx_k, default.rx_k), (128, 128, 15, 15))
@@ -117,7 +117,7 @@ class V42LinkParameterBoundsTests(unittest.TestCase):
             window=127, receive_window=127,
         )
         self.assertEqual((configured.tx_n401, configured.rx_n401,
-                          configured.tx_k, configured.rx_k), (128, 128, 15, 15))
+                          configured.tx_k, configured.rx_k), (128, 128, 127, 127))
 
     def test_invalid_local_parameters_fail_at_construction(self):
         for name, value in (
@@ -3079,3 +3079,191 @@ class EarlyRejTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LongDelayWindowTests(unittest.TestCase):
+    """The window offered in XID covers the measured round trip (V.42 9.2.4 lets each direction negotiate k).
+
+    A paired V.92 call over a 0.6 s round trip carried 2,350 octets/s each way with the default 15 frames in
+    flight, against 56,000 bit/s down and 38,667 up; with 60 it ran near the line rate (2026-12-17)."""
+
+    RATE, RTT = 28800, 1.2
+
+    def test_the_window_covers_a_round_trip_and_never_drops_below_the_default(self):
+        self.assertEqual(v42_lapm.window_for(56000, 0.6), 35)
+        self.assertEqual(v42_lapm.window_for(2400, 0.6), 15)
+        self.assertEqual(v42_lapm.window_for(56000, None), 15)
+        self.assertEqual(v42_lapm.window_for(56000, 30.0), 127)
+
+    def test_a_responder_selects_between_the_request_and_the_default(self):
+        for own, request, chosen in ((15, 36, 36), (60, 36, 36), (15, 4, 15), (36, 4, 15), (60, 127, 127)):
+            with self.subTest(own=own, request=request):
+                self.assertEqual(v42_lapm._between(own, request), chosen)
+
+    def run_pair(self, rtt_hint, ticks=240000):
+        from collections import deque
+        a = v42_lapm.V42Link(True, detect=False, bit_rate=self.RATE, t403=None, rtt_hint=rtt_hint)
+        b = v42_lapm.V42Link(False, detect=False, bit_rate=self.RATE, t403=None)
+        delay = int(self.RATE * self.RTT / 2)
+        ab, ba = [deque((v42_lapm.FLAG_BITS * (delay // 8 + 1))[:delay]) for _ in range(2)]
+        payload = random.Random(7).randbytes(200000)
+        a.write(payload)
+        b.write(payload[::-1])
+        got_a, got_b = bytearray(), bytearray()
+        for _ in range(ticks):
+            ab.append(a.tx_bit()); ba.append(b.tx_bit())
+            a.rx_bit(ba.popleft()); b.rx_bit(ab.popleft())
+            got_a += a.read(); got_b += b.read()
+        self.assertEqual((a.state, b.state), ("lapm", "lapm"))
+        self.assertEqual(bytes(got_b), payload[:len(got_b)])
+        self.assertEqual(bytes(got_a), payload[::-1][:len(got_a)])
+        return (a.tx_k, a.rx_k, b.tx_k, b.rx_k), len(got_a), len(got_b)
+
+    def test_a_long_round_trip_negotiates_a_window_that_fills_it(self):
+        k = v42_lapm.window_for(self.RATE, self.RTT)
+        self.assertEqual(k, 36)
+        windows, down, up = self.run_pair(self.RTT)
+        self.assertEqual(windows, (k, k, k, k))
+        default_windows, default_down, default_up = self.run_pair(None)
+        self.assertEqual(default_windows, (15, 15, 15, 15))
+        self.assertGreater(down, 1.6 * default_down)
+        self.assertGreater(up, 1.6 * default_up)
+
+    def test_v90_lapm_offers_each_direction_its_own_window(self):
+        from v90_lapm import V90LapmLink
+        link = V90LapmLink(rate=38667, calling_party=True, detect=False, rtt_seconds=0.6, receive_rate=56000)
+        self.assertEqual((link._v42.tx_k, link._v42.rx_k),
+                         (v42_lapm.window_for(38667, 0.6), v42_lapm.window_for(56000, 0.6)))
+        plain = V90LapmLink(rate=38667, calling_party=True, detect=False)
+        self.assertEqual((plain._v42.tx_k, plain._v42.rx_k), (15, 15))
+
+
+class WindowOfferIsOnlyAnOfferTests(unittest.TestCase):
+    """Review 12-18: a window above the default exists only once XID agreed it (V.42 9.2.4)."""
+
+    RATE = 28800
+
+    def delayed(self, a, b, ticks, payload=25600):
+        from collections import deque
+        delay = 8640
+        ab, ba = [deque((v42_lapm.FLAG_BITS * (delay // 8 + 1))[:delay]) for _ in range(2)]
+        data = random.Random(9).randbytes(payload)
+        a.write(data); b.write(data[::-1])
+        got_a, got_b, most = bytearray(), bytearray(), [0, 0]
+        for _ in range(ticks):
+            ab.append(a.tx_bit()); ba.append(b.tx_bit())
+            a.rx_bit(ba.popleft()); b.rx_bit(ab.popleft())
+            got_a += a.read(); got_b += b.read()
+            most = [max(most[0], len(a._unacked)), max(most[1], len(b._unacked))]
+        return bytes(got_a), bytes(got_b), most, data
+
+    def test_a_link_set_up_by_sabme_alone_runs_at_the_default_window(self):
+        for detect in (False, True):
+            with self.subTest(detect=detect):
+                a = v42_lapm.V42Link(True, detect=detect, bit_rate=self.RATE, t403=None, default_parameters=True)
+                b = v42_lapm.V42Link(False, detect=detect, bit_rate=self.RATE, t403=None, rtt_hint=1.2)
+                self.assertGreater(b.tx_k, 15)                       # what it would offer
+                got_a, got_b, most, data = self.delayed(a, b, 200000)
+                self.assertEqual((a.state, b.state), ("lapm", "lapm"))
+                self.assertEqual((b.tx_k, b.rx_k), (15, 15))
+                self.assertLessEqual(max(most), 15)
+                self.assertEqual(got_b, data[:len(got_b)])
+                self.assertEqual(got_a, data[::-1][:len(got_a)])
+                self.assertTrue(any("established without XID" in e for e in b.events))
+
+    def test_lost_xid_replies_fall_back_only_from_a_window_no_smaller_than_the_default(self):
+        for k, falls_back in ((4, False), (14, False), (15, True), (36, True), (127, True)):
+            with self.subTest(k=k):
+                a = v42_lapm.V42Link(True, detect=False, bit_rate=self.RATE, window=k)
+                self.assertEqual(a._xid_fallback_uses_only_defaults(), falls_back)
+
+    def test_a_window_only_offer_below_the_default_does_not_fall_back_when_replies_are_lost(self):
+        with patch.dict(os.environ, {"V42_XID_FALLBACK": "1"}):
+            a = v42_lapm.V42Link(True, detect=True, bit_rate=9600, window=4)
+            b = XidResponseLostAnswerer(False, detect=True, bit_rate=9600, window=4)
+            a.write(bytes(range(256)) * 4)
+            ga, gb = pump(a, b, 9600 * 30, seed=924)
+        self.assertEqual(a.state, "down")
+        self.assertFalse(a._sabme_sent)
+        self.assertEqual(gb, b"")
+        self.assertLessEqual(max(len(a._unacked), 0), 4)
+
+    def test_a_reply_of_the_default_to_a_larger_offer_is_conforming(self):
+        a = v42_lapm.V42Link(True, detect=False, bit_rate=self.RATE, window=36, receive_window=36)
+        a._send_xid_command()
+        a._xid_reply({"rx_n401": 128, "tx_n401": 128, "rx_k": 15, "tx_k": 15})
+        self.assertEqual((a.tx_k, a.rx_k), (15, 15))
+        self.assertFalse(any("non-conforming" in e for e in a.events))
+
+    def test_a_connected_reply_above_both_request_and_default_is_invalid(self):
+        a = v42_lapm.V42Link(True, detect=False, bit_rate=self.RATE, window=4)
+        a._renegotiation = dict(info=b"", tx_n401=128, rx_n401=128, tx_k=4, rx_k=4)
+        a._xid_renegotiation_reply({"rx_n401": 128, "tx_n401": 128, "rx_k": 127, "tx_k": 15})
+        self.assertEqual((a.tx_k, a.rx_k), (15, 15))
+        self.assertTrue(any("invalid connected XID selection rx_k=127" in e for e in a.events))
+
+    def test_a_connected_shrink_with_frames_outstanding_keeps_both_ends_on_one_window(self):
+        # Review 12-18: with 16 outstanding the responder selected tx_k=16 against a request of 4; the initiator called
+        # that invalid and took 15, and the two ends stayed apart for the rest of the call.
+        from collections import deque
+        a, b = [v42_lapm.V42Link(role, detect=False, bit_rate=self.RATE, window=36, t403=None) for role in (True, False)]
+        delay = 8640
+        ab, ba = [deque((v42_lapm.FLAG_BITS * (delay // 8 + 1))[:delay]) for _ in range(2)]
+        got = bytearray()
+
+        def pump_bits(n):
+            nonlocal got
+            for _ in range(n):
+                ab.append(a.tx_bit()); ba.append(b.tx_bit())
+                a.rx_bit(ba.popleft()); b.rx_bit(ab.popleft())
+                got += a.read(); b.read()
+        pump_bits(120000)
+        payload = bytes(range(256)) * 100
+        b.write(payload)
+        pump_bits(8300)
+        self.assertTrue(a.renegotiate_parameters(tx_n401=128, rx_n401=128, tx_k=4, rx_k=4))
+        pump_bits(10000)
+        pump_bits(350000)
+        self.assertEqual((b.tx_k, a.rx_k), (4, 4))
+        self.assertFalse(any("invalid connected XID selection" in e for e in a.events))
+        pump_bits(100000)
+        self.assertLessEqual(len(b._unacked), 4)                    # drained into the new window, and held there
+        self.assertGreater(len(got), 8000)                           # window 4 over 0.6 s: about 770 octets/s
+        self.assertEqual(bytes(got), payload[:len(got)])
+
+    def test_a_connected_shrink_of_window_and_frame_length_with_frames_outstanding(self):
+        # Review 12-18: k may throttle new sends at once, but N401 must still admit the frames already sent; a second
+        # XID after the drain takes N401 down on the same direction.
+        from collections import deque
+        a, b = [v42_lapm.V42Link(role, detect=False, bit_rate=self.RATE, window=36, t403=None) for role in (True, False)]
+        delay = 8640
+        ab, ba = [deque((v42_lapm.FLAG_BITS * (delay // 8 + 1))[:delay]) for _ in range(2)]
+        got = bytearray()
+
+        def pump_bits(n):
+            nonlocal got
+            for _ in range(n):
+                ab.append(a.tx_bit()); ba.append(b.tx_bit())
+                a.rx_bit(ba.popleft()); b.rx_bit(ab.popleft())
+                got += a.read(); b.read()
+        pump_bits(120000)
+        payload = bytes(range(256)) * 20
+        b.write(payload)
+        pump_bits(8300)
+        self.assertGreater(len(b._unacked), 4)
+        self.assertTrue(a.renegotiate_parameters(tx_n401=32, rx_n401=32, tx_k=4, rx_k=4))
+        pump_bits(30000)
+        self.assertEqual((b.tx_k, a.rx_k), (4, 4))
+        self.assertEqual((b.tx_n401, a.rx_n401), (128, 128))         # old frames still fit
+        for _ in range(80):
+            if len(got) == len(payload) and not b._unacked:
+                break
+            pump_bits(10000)
+        self.assertEqual(bytes(got), payload)                        # all of it, the 16 old frames retransmitted
+        self.assertTrue(a.renegotiate_parameters(tx_n401=32, rx_n401=32, tx_k=4, rx_k=4))
+        pump_bits(40000)
+        self.assertEqual((b.tx_n401, a.rx_n401), (32, 32))
+        self.assertEqual((a.state, b.state), ("lapm", "lapm"))
+        b.write(b"after" * 40)
+        pump_bits(60000)
+        self.assertEqual(bytes(got), payload + b"after" * 40)

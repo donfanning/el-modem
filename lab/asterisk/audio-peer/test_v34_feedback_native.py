@@ -8,6 +8,22 @@ from v34_rx import Phase3Rx,SymbolEq,decide4
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_warmup_covers_first_symbol_feedback(self):
+        from unittest.mock import patch
+        import v34_feedback_native as native
+
+        # Record the warm-up signature even if another test has already
+        # compiled both variants in this process.
+        with patch.object(native, 'feedback', wraps=feedback) as warmed:
+            warmup()
+        self.assertEqual(warmed.call_args.args[-1], -1.0)
+        self.assertEqual(len(warmed.call_args.args), 10)
+        if native.njit is not None:
+            signatures = list(feedback.signatures)
+            for energy in (-1.0, 24.0):
+                feedback(*warmed.call_args.args[:-1], energy)
+            self.assertEqual(feedback.signatures, signatures)
+
     def test_feedback_matches_original_expression(self):
         rng=np.random.default_rng(340400)
         warmup()

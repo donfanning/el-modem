@@ -247,7 +247,16 @@ class V90AnalogueCallerPhase2:
             repeated = self.state != self.WAIT_INFO0D
             self.state = self.WAIT_TONE_B
             self._repeat_info0a_until_info0d = False
-            if repeated or self._tone_b_seen:
+            if int(data.get("ack_info0a", 0) or 0):
+                # §9.2.2.2.1: INFO0d with bit 28 set acknowledges our INFO0a.
+                # Stop repeating it: finish the current INFO0a, send Tone A
+                # (already queued behind it) and wait for Tone B (§9.2.2.1.3).
+                # Repeating again would read to the digital modem as one more
+                # failed exchange and restart its INFO0d, round after round.
+                self._tone_b_seen = False
+                if not repeated:
+                    self._clear_deadline()
+            elif repeated or self._tone_b_seen:
                 # V.90 §9.2.2.2.1: recover from a premature Tone B or
                 # repeated INFO0d by repeating INFO0a with bit 28 set once
                 # INFO0d has been validated. Tag the complete retry sequence

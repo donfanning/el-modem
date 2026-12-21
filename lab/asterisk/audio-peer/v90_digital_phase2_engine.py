@@ -400,6 +400,15 @@ class V90DigitalAnswererPhase2Engine:
         self._phase2_pcm_history.clear()
         self._phase2_pcm_history_samples = 0
 
+    def _upstream_unreadable(self) -> bool:
+        """True when the analogue modem's data has been undecodable for a round trip and no delay step explains it.
+        Nothing the peer sends can repair that, and it cannot tell: its own receive direction may be perfect."""
+        if self._retrain is not None or self.retrain_count >= self._max_retrains:
+            return False
+        seconds = getattr(getattr(self._phase3, "upstream", None), "unreadable_seconds", 0.0)
+        measured = self.measured_round_trip()
+        return seconds > 0 and measured is not None and seconds > measured[0]
+
     def request_retrain(self, reason: str = "requested") -> bool:
         """Start a V.90 §9.5.1.1 retrain: drop the data link, send silence, then Tone B, and
         run a full Phase 2 again once the peer's Tone A is heard. Returns False if the engine
@@ -723,6 +732,38 @@ class V90DigitalAnswererPhase2Engine:
         profile = (None if phase4 is None
                    else phase4.transmitter.cp_profile)
         return 0 if not profile else int(round(float(profile["rate"])))
+
+    @property
+    def rx_bit_rate(self) -> int:
+        """Receive-direction rate for the front panel and modem status.
+
+        A digital V.90/V.92 answerer transmits the downstream CPu rate exposed
+        as ``bit_rate``. Its reverse, analogue-upstream rate is selected by the
+        received CPd profile and is not symmetric. The V.92 digital session
+        keeps that profile on its Phase-4 receive path.
+        """
+        if self._v34_fallback_engine is not None:
+            return int(getattr(self._v34_fallback_engine, "rx_bit_rate", 0)
+                       or self._v34_fallback_engine.bit_rate)
+        phase3 = self._phase3
+        if phase3 is None:
+            return 0
+        # The V.90 answerer publishes its measured analogue upstream rate
+        # directly once Phase 3 has selected a profile.
+        rate = getattr(phase3, "analog_upstream_rate", None)
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
+            return int(round(rate))
+        # V.92 stores the selected CPd profile in the PCM Phase-4 receive
+        # path. Each data frame carries 12 symbols at 8 ksymbol/s.
+        p4 = getattr(phase3, "_p4", None)
+        data_rx = getattr(p4, "data_rx", None)
+        rx = getattr(data_rx, "rx", None) or data_rx
+        profile = getattr(rx, "profile", None)
+        bits_per_frame = getattr(profile, "bits_per_frame", None)
+        if (isinstance(bits_per_frame, (int, float))
+                and not isinstance(bits_per_frame, bool) and bits_per_frame > 0):
+            return int(round(bits_per_frame * 8000 / 12))
+        return 0
 
     @property
     def v42_mode(self) -> str:
@@ -1103,6 +1144,9 @@ class V90DigitalAnswererPhase2Engine:
                         return b""
                     self._phase3.feed_pcm(samples, sample_at=self._rx_at)
                     self._rx_at += len(data)
+                    if self._upstream_unreadable():
+                        self.request_retrain("the upstream can no longer be decoded")
+                        return b""
                     take = getattr(self._phase3, "read_received_data", None)
                     return take() if callable(take) else b""
                 self._remember_phase2_pcm(samples)

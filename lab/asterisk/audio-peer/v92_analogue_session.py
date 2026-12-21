@@ -15,6 +15,7 @@ import math
 import numpy as np
 
 import v34_g711
+from pcm_slip import delay_steps
 import v92_cp
 import v92_data_mode as dm
 import v92_fast_parameter_exchange as fpe
@@ -474,6 +475,9 @@ class V92AnalogueSession:
                     self._fpe_rx_base = self._fpe_rx_total = 0
                     self._arm_fpe_listener(p4)
         if self.lapm is not None:
+            slip = getattr(p4.data_rx, "slip", None)
+            if slip is not None:
+                slip.hdlc = getattr(self.lapm, "v42_mode", None) == "lapm"
             bits = p4.data_rx.take_bits()
             fb = getattr(p4.data_rx, "fb", None)
             if self.mark_fill is not None and p4.data_rx is not getattr(self, "_mark_fill_rx", None):
@@ -667,6 +671,7 @@ class V92AnalogueSession:
             "downstream_bps": round((drn + 20) * 8000 / 6),
             "upstream_bps": None if not peer_cp else peer_cp.get("rate"),
             "rate_renegotiations": sum(1 for name, _ in self.events if name == "v92-rate-renegotiated"),
+            "delay_steps": delay_steps(self),
             "mark_fill": None if self.mark_fill is None else {
                 "removed": self.mark_fill.removed,
                 "epochs": [{k: v for k, v in e.items() if k != "open"} for e in self.mark_fill.epochs]},
@@ -981,7 +986,9 @@ class V92AnalogueSession:
                     rate=rate, calling_party=True,
                     detect=self._lapm_detect,
                     compression=self._v42bis_compression,
-                    compression_recovery=self._v42_compression_recovery)
+                    compression_recovery=self._v42_compression_recovery,
+                    rtt_seconds=(self.round_trip_samples / 8000) if self.round_trip_samples else None,
+                    receive_rate=round((int(self._drn_down) + 20) * 8000 / 6))
             if self._queued:
                 self.lapm.feed_bytes(bytes(self._queued))
                 self._queued.clear()

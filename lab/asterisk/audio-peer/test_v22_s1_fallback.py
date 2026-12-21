@@ -18,7 +18,9 @@ def duplex(caller, answerer, seconds, hook=None):
 
 class S1FallbackTests(unittest.TestCase):
     def pair(self):
-        caller, answerer = v22.V22Modem(True, 2400), v22.V22Modem(False, 2400)
+        # The plain V.22 profile run at 2400 (no §6.4/§6.6) with the 1200 floor the chain passes: these tests are about
+        # the fallback, which a 2400 floor (the profile's default min_rate) refuses as RATE_BELOW_MINIMUM.
+        caller, answerer = v22.V22Modem(True, 2400, min_rate=1200), v22.V22Modem(False, 2400, min_rate=1200)
         duplex(caller, answerer, 4)
         self.assertTrue(caller.connected and answerer.connected)
         self.assertEqual(caller.bit_rate, 2400)
@@ -87,6 +89,52 @@ class S1FallbackTests(unittest.TestCase):
         self.assertNotIn("RATE_FALLBACK_1200", [e[0] for e in answerer.events])
 
 
+class V22bisFarEndRetrainTests(unittest.TestCase):
+    """A V.22bis answerer that asks for a §6.4 retrain (S1 while connected at 2400) is answered with a retrain, not a
+    restart. Borderline BBS (2026-12-08) asked once, right after our 2400 start; Heights BBS (2026-12-09) and NIST ACTS
+    (2026-10) repeated S1 every 2.1 s, as §6.4 tells a requester that hears no S1 back."""
+
+    def pair(self):
+        caller = v22.V22Modem(True, 2400, min_rate=1200, profile="v22bis")
+        answerer = v22.V22Modem(False, 2400, min_rate=1200, profile="v22bis")
+        duplex(caller, answerer, 4)
+        self.assertTrue(caller.connected and answerer.connected)
+        return caller, answerer
+
+    def test_the_caller_answers_a_far_end_retrain_at_2400(self):
+        caller, answerer = self.pair()
+        seen = len(caller.events)
+        answerer._start_retrain()
+        duplex(caller, answerer, 3)
+        names = [e[0] for e in caller.events[seen:]]
+        self.assertEqual(names, ["RETRAIN_STARTED", "RETRAIN_SUCCEEDED"])
+        self.assertEqual((caller.bit_rate, caller._state, caller.target_rate), (2400, "bis", 2400))
+        self.assertIn(("RETRAIN_SUCCEEDED", 2400), answerer.events)
+
+    def test_data_after_the_far_end_retrain_arrives_intact_and_nothing_leaks_during_it(self):
+        caller, answerer = self.pair()
+        got = bytearray()
+        answerer._start_retrain()
+        for blk in range(int(4 * 50)):
+            c, a = caller.tx_samples(160), answerer.tx_samples(160)
+            answerer.feed_pcm(np.asarray(c, dtype="<i2").tobytes())
+            got += caller.feed_pcm(np.asarray(a, dtype="<i2").tobytes())
+            if blk == 150:
+                answerer.feed_bytes(b"after the retrain\r\n")
+        self.assertEqual(bytes(got), b"after the retrain\r\n")
+
+
+class ChainV22ProfileTests(unittest.TestCase):
+    def test_the_chain_runs_2400_as_v22bis_and_lower_rates_as_v22(self):
+        from autochain import V8Chain
+        chain = V8Chain(True)
+        chain._choose("v22")
+        self.assertEqual((chain.engine.target_rate, chain.engine.profile), (2400, "v22bis"))
+        low = V8Chain(True, v22_rate=1200)
+        low._choose("v22")
+        self.assertEqual(low.engine.profile, "v22")
+
+
 class BisSettleHoldTests(unittest.TestCase):
     """Opt-in V22_BIS_SETTLE_S: CONNECT is not allowed before the link has been stable for that long; a handshake restart by
     the answerer inside the hold ends the attempt instead of leaving a stale CONNECT 2400."""
@@ -96,7 +144,7 @@ class BisSettleHoldTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, "V22_BIS_SETTLE_S", None)
 
     def locked_pair(self):
-        caller, answerer = v22.V22Modem(True, 2400), v22.V22Modem(False, 2400)
+        caller, answerer = v22.V22Modem(True, 2400, min_rate=1200), v22.V22Modem(False, 2400, min_rate=1200)
         duplex(caller, answerer, 2.5)
         self.assertTrue(caller.connected)
         self.assertEqual(caller.bit_rate, 2400)

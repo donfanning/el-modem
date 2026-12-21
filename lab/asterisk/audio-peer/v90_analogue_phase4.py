@@ -15,6 +15,7 @@ import math
 from numbers import Integral
 
 import v34_tx
+from pcm_slip import FrameSlip
 from v90_cp import build_cp_frame, parse_cp
 from v90_digital_phase4_rx import V90DigitalPhase4Receiver
 from v90_digital_phase4 import ri_codewords
@@ -230,6 +231,8 @@ class V90AnaloguePhase4Controller:
         self._receiver = V90DigitalPhase4Receiver(self.cpt_profile, self.law)
         self._scanner = V90MpScanner()
         self._erasure_discard = 0
+        self._frame_slip: FrameSlip | None = None
+        self._frame_slip_for = None
         self.concealed_codewords = 0
         # After an erasure: B1d frames that may decode wrong while the GPC
         # descrambler and the sign memory refill, and B1d frames an erasure
@@ -508,6 +511,8 @@ class V90AnaloguePhase4Controller:
         while len(self._downstream_pending) >= 6:
             frame = bytes(self._downstream_pending[:6])
             del self._downstream_pending[:6]
+            if self.state in (self.DATA, self.WAIT_MP, self.WAIT_MP_PRIME) and self._follow_frame_slip(frame):
+                continue
             try:
                 if self.state == self.WAIT_ED and self._ed_probe is not None:
                     if self._probe_b1d_after_erasure(frame, output):
@@ -627,6 +632,7 @@ class V90AnaloguePhase4Controller:
                         faulty = 0
                     except ValueError as exc:
                         faulty = 1
+                        self._frame_slip.fault()
                         if self._note_data_frame_fault(1):
                             return self._fail(
                                 "V.90 downstream DATA faults sustained above "
@@ -647,6 +653,7 @@ class V90AnaloguePhase4Controller:
                                 "V.90 downstream DATA invalid for "
                                 f"{self._data_fault_run} frames: {exc}", output)
                         continue
+                    self._frame_slip.bits(bits)
                     self._note_data_frame_fault(0)
                     if self._data_fault_run:
                         self.events.append(("data-fault-end", {
@@ -661,6 +668,7 @@ class V90AnaloguePhase4Controller:
                         bits = self._receiver.decode_codewords(frame)
                         self._mp_fault_run = 0
                     except ValueError as exc:
+                        self._frame_slip.fault()
                         self._receiver._pending.clear()
                         self._scanner = V90MpScanner()
                         self._mp_fault_run = getattr(self, "_mp_fault_run", 0) + 1
@@ -829,6 +837,33 @@ class V90AnaloguePhase4Controller:
         # the erased-sign hypothesis does not uniquely recover B1d.
         return receiver.decode_codewords(frame)
 
+    def _follow_frame_slip(self, frame: bytes) -> bool:
+        """Keep the six-codeword boundary when the network changes its delay (pcm_slip). True: the boundary moved,
+        and ``frame``, which was cut across two frames, is dropped."""
+        data = self.state == self.DATA
+        if self._frame_slip is None or self._frame_slip_for is not data:
+            profile = self.cp_profile if data else self.cpt_profile
+            self._frame_slip_for = data
+            self._frame_slip = FrameSlip(lambda: V90DigitalPhase4Receiver(profile, self.law))
+        slip = self._frame_slip
+        mode = getattr(self.lapm, "v42_mode", None) if data else None
+        slip.hdlc, slip.idle = mode == "lapm", mode == "detect"
+        slip.feed(frame)
+        move = slip.look()
+        if move is None:
+            return False
+        here = min(move, len(self._downstream_pending))
+        del self._downstream_pending[:here]
+        self._erasure_discard = move - here
+        self._receiver.discard_frame()
+        if not data:
+            self._scanner = V90MpScanner()
+        self._mp_fault_run = self._data_fault_run = 0
+        self._fault_window.clear()
+        self._fault_window_sum = 0
+        self.events.append(("downstream-delay-step", {"codewords_mod_6": move, "state": self.state}))
+        return True
+
     def _note_data_frame_fault(self, faulty: int) -> bool:
         """Record one DATA frame; True once faults exceed the allowed share of a full measuring span."""
         window = SUSTAINED_FAULT_WINDOWS * self.data_fault_hold_frames
@@ -960,7 +995,9 @@ class V90AnaloguePhase4Controller:
             else:
                 self.lapm = V90LapmLink(
                     rate=self.upstream_profile.rate, calling_party=True,
-                    detect=self.lapm_detect)
+                    detect=self.lapm_detect,
+                    rtt_seconds=self.round_trip_samples / 8000 if self.round_trip_measured else None,
+                    receive_rate=self.cp_profile.get("rate"))
             self._mp = dict(message)
             symbols = self._encoder.encode_bits(self.cp_bits)
             self.state = self.WAIT_MP_PRIME

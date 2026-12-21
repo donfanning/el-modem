@@ -50,7 +50,7 @@ Source: "{#BundleDir}\driver\virtualserial2um.inf"; DestDir: "{app}\driver"; Fla
 Source: "{#BundleDir}\driver\VirtualSerial2um.dll"; DestDir: "{app}\driver"; Flags: ignoreversion
 Source: "{#BundleDir}\elmodem-drvinst.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundleDir}\LICENSE-driver-MS-PL.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BundleDir}\LICENSE-elmodem-drvinst-GPL-3.0.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BundleDir}\LICENSE-elmodem-drvinst-AGPL-3.0.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundleDir}\PROTOCOL.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundleDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundleDir}\SHA256SUMS"; DestDir: "{app}"; Flags: ignoreversion

@@ -2,7 +2,7 @@
  * elmodem-drvinst: install the El-Modem virtual COM driver without a project signing key.
  *
  * Copyright (C) 2026 Don Fanning
- * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * The driver package ships unsigned. At install time this program signs it for this machine only,
  * the way Zadig/libwdi does (prior art: libwdi pki.c; this is an independent implementation against

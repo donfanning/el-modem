@@ -219,3 +219,109 @@ class OutgoingCallProgressMonitor:
                 self._notify("RING")
             return "RING"
         return None
+
+
+class AnsweredCallVoiceWatch:
+    """Was an answered outgoing call picked up by a voice rather than a modem?
+
+    Call progress before answer (OutgoingCallProgressMonitor) never sees a call that a person, or a voice system,
+    answers: many trunks send no early media, so the first far-end audio arrives after the answer. This watches the
+    received audio from the answer until the first modem answer signal (ANS/ANSam 2100 Hz, Bell 2225 Hz, V.22bis
+    USB1 2250 Hz, V.21 answer channel 1650/1850 Hz, V.32 AC 600+3000 Hz) and stops there for good: modem training
+    that follows is as broadband as speech. Speech heard before any answer signal makes `voice` true; the DCE then
+    reports VOICE instead of NO CARRIER when that call ends without CONNECT. It never shortens or ends a call itself,
+    so a board behind an announcement still gets its full handshake (Particles! and Electronic Chicken, 2026-12-19:
+    both answered with speech and showed NO CARRIER)."""
+
+    ANSWER_HZ = (1650.0, 1850.0, 2100.0, 2225.0, 2250.0)
+    AC_HZ = (600.0, 3000.0)
+    SPEECH_HZ = tuple(float(f) for f in range(300, 3401, 100))
+    TONE_FRACTION = 0.25        # of the frame's power; a pure tone puts 0.5 of it in its own Goertzel bin
+    TONE_FRAMES = 3             # consecutive frames, as the speech detector's run
+    SPEECH_FRAMES = 3           # counted as VoiceActivityDetector counts: a run survives up to two other frames
+    SPEECH_GAP_FRAMES = 3
+    # Speech puts most of its power below 1 kHz; flat noise puts 8 of the 32 bands' worth (0.25) there. Voiced frames
+    # of the two voice answers of 2026-12-19 had a median of 0.72 and 0.83; Gaussian line noise 0.17-0.39.
+    SPEECH_LOW_BAND_HZ = 1000.0
+    SPEECH_LOW_FRACTION = 0.5
+
+    def __init__(self):
+        import numpy as np
+        self._np = np
+        n = np.arange(FRAME_SAMPLES)
+
+        def basis(freqs):
+            return np.exp(-2j * np.pi * np.outer(np.asarray(freqs) / SAMPLE_RATE, n))
+        self._answer = basis(self.ANSWER_HZ)
+        self._ac = basis(self.AC_HZ)
+        self._speech = basis(self.SPEECH_HZ)
+        self._pending = bytearray()
+        self._tone_run = 0
+        self._speech_run = 0
+        self._speech_gap = 0
+        self._low_bands = sum(1 for f in self.SPEECH_HZ if f < self.SPEECH_LOW_BAND_HZ)
+        self.modem_heard = False
+        self.voice_heard = False
+        self.stopped = False
+
+    @property
+    def voice(self) -> bool:
+        return self.voice_heard and not self.modem_heard
+
+    def stop(self) -> None:
+        self.stopped = True
+        self._pending.clear()
+
+    def _powers(self, matrix, x):
+        # The Goertzel power of _goertzel_power at each frequency: |DFT at f|^2 / N^2.
+        return self._np.abs(matrix @ x) ** 2 / (FRAME_SAMPLES * FRAME_SAMPLES)
+
+    def _frame(self, x) -> None:
+        mean_square = float(self._np.mean(x * x))
+        if mean_square < 300 * 300:
+            self._tone_run = 0
+            self._speech_frame(False)
+            return
+        answer = self._powers(self._answer, x)
+        ac = self._powers(self._ac, x)
+        tone = (float(answer.max()) >= self.TONE_FRACTION * mean_square
+                or (float(ac.sum()) >= self.TONE_FRACTION * mean_square
+                    and float(ac.min()) >= 0.1 * mean_square))
+        self._tone_run = self._tone_run + 1 if tone else 0
+        if self._tone_run >= self.TONE_FRAMES:
+            self.modem_heard = True
+            self.stop()
+            return
+        if self.voice_heard:
+            return
+        if mean_square < 450 * 450:
+            self._speech_frame(False)
+            return
+        bands = self._powers(self._speech, x)
+        total = float(bands.sum())
+        strongest = float(bands.max())
+        # VoiceActivityDetector._frame_has_speech_like_energy, on the same bands, and a speech-like tilt.
+        speech = (total > 0 and int((bands >= strongest * 0.035).sum()) >= 7 and strongest / total < 0.65
+                  and float(bands[:self._low_bands].sum()) >= self.SPEECH_LOW_FRACTION * total)
+        self._speech_frame(speech)
+
+    def _speech_frame(self, speech: bool) -> None:
+        if speech:
+            self._speech_run += 1
+            self._speech_gap = 0
+        else:
+            self._speech_gap += 1
+            if self._speech_gap >= self.SPEECH_GAP_FRAMES:
+                self._speech_run = 0
+        if self._speech_run >= self.SPEECH_FRAMES:
+            self.voice_heard = True
+
+    def feed_pcm(self, pcm: bytes) -> None:
+        if self.stopped:
+            return
+        self._pending.extend(pcm)
+        frame_bytes = FRAME_SAMPLES * 2
+        while len(self._pending) >= frame_bytes and not self.stopped:
+            x = self._np.frombuffer(bytes(self._pending[:frame_bytes]), dtype="<i2").astype(float)
+            del self._pending[:frame_bytes]
+            self._frame(x)

@@ -15,8 +15,10 @@ from clocks counted since the call began:
 * AC (V.32) or USB1 (V.22bis) heard before any of that: that modulation.
 * Nothing at all: `patience` seconds from the far end's first sound, then the legacy fallback.
 
-Legacy answerers probe V.32 AC for two seconds after V.8 times out, then fall back to V.22 when it is allowed. The
-opt-in Bell 103 fallback is separate; legacy V.21 without a completed V.8 exchange is not selected by this chain.
+Legacy answerers probe V.32 AC for two seconds after V.8 times out, then fall back to V.22 when it is allowed. While
+that V.22 answer has not connected, a caller heard sending only a pure FSK calling mark (Bell 103 1270 Hz, V.21 980 Hz)
+is answered at 300 bit/s when the range allows it. A V.21 caller that waits for the answerer's 1650 Hz mark before
+sending is not reached: this chain never sends it.
 """
 import math
 import threading
@@ -37,6 +39,41 @@ ANSWER_TONE_GRACE_S = 8.0
 # The far end's "first sound" must last this long: one loud 20 ms block (a click) moved the patience clock
 # and still fell back before a late ANSam (review #992).
 SUSTAINED_SOUND_S = 0.1
+# "Is anything there" is judged against the line as measured, not a fixed loudness (v32_stream: tone detection is
+# judged by purity; the only absolute floor is the V-series detector OFF level). A block is sound when it clears both
+# that OFF level and the line's own noise floor by the ON/OFF hysteresis the V-series carrier detectors use
+# (V.23 8.3 / V.25: RLSD ON above -43 dBm0, OFF below -48 dBm0).
+_OFF_DBM0 = -48.0
+_DBM0_POWER = (32124 / 10 ** (3.17 / 20)) ** 2 / 2       # mean power of a 0 dBm0 sine, 16-bit linear (G.711 mu-law)
+OFF_LEVEL_POWER = _DBM0_POWER * 10 ** (_OFF_DBM0 / 10)
+DETECT_HYSTERESIS = 10 ** ((-43.0 - _OFF_DBM0) / 10)     # 5 dB, as a power ratio
+# Answer-tone frequency tolerance (V.25: ANS 2100 +-15 Hz; the others are tighter); the classifier's window adds the
+# Hann main-lobe half-width of its 10 Hz bins.
+ANSWER_FREQ_TOLERANCE_HZ = 15.0
+
+
+class LineFloor:
+    """The line's noise floor: the quietest block power heard within the last ``window`` seconds (minimum
+    statistics). Until a whole window has been heard, the OFF level stands in for the part not yet measured, so a
+    tone that starts the call is not mistaken for the floor."""
+
+    def __init__(self, window: float):
+        self.window = float(window)
+        self._blocks = deque()                               # (time, power)
+        self._start = None
+
+    def update(self, t: float, power: float) -> None:
+        if self._start is None:
+            self._start = t
+        self._blocks.append((t, power))
+        while self._blocks and self._blocks[0][0] < t - self.window:
+            self._blocks.popleft()
+
+    def power(self, t: float) -> float:
+        floor = min((p for _, p in self._blocks), default=OFF_LEVEL_POWER)
+        if self._start is None or t - self._start < self.window:
+            floor = min(floor, OFF_LEVEL_POWER)
+        return floor
 # V.32 bis A.2.1.2: a calling automode modem that hears USB1 takes V.22bis only if USB1 is still there after Tc > 3100 ms;
 # an automode answerer sends USB1 for Ta = 3000 +- 50 ms and then AC. Both clocks run from the same USB1, so the window
 # needs no round trip.
@@ -68,6 +105,51 @@ class _LegacyUSB1:
             if self.votes >= 2:
                 return True
         return False
+
+    @property
+    def present(self) -> bool:
+        """USB1 filled the last two 200 ms blocks."""
+        return self.votes >= 2
+
+    def run_samples(self) -> int:
+        """Samples since the first block of the current USB1 run began (its onset is at least this far back)."""
+        return self.votes * 1600 + len(self.pending)
+
+
+class _BellMark:
+    """Two independent 200 ms blocks of an unmodulated 2225 Hz tone.
+
+    A Bell 212A answerer sends it as its answer tone and a Bell 103 answerer
+    as its idle mark; neither offers V.8. A 212A answerer leaves the pure tone
+    for its 2400 Hz DPSK carrier once it qualifies our 1200 bit/s calling
+    signal, so ``present`` still being true after that shows an answerer that
+    did not answer 1200 bit/s. ``qualified`` (two consecutive blocks) is that
+    measurement. The 2215-2235 Hz bins match the V.22 engine's own 2225 Hz
+    qualifier and keep V.22 USB1 (2250 Hz) out.
+    """
+    def __init__(self, hz: float = 2225.0):
+        self.pending = []
+        self.votes = 0
+        self.present = False
+        # 5 Hz bins of a 1600-sample block, +/-10 Hz around the mark (2225: bins 443-447, as the V.22 qualifier)
+        self._bins = slice(round((hz - 10) / 5), round((hz - 10) / 5) + 5)
+
+    def feed(self, samples):
+        self.pending.extend(samples)
+        while len(self.pending) >= 1600:
+            x = np.asarray(self.pending[:1600], dtype=float)
+            del self.pending[:1600]
+            x -= x.mean()
+            power = float(x @ x)
+            spectrum = np.abs(np.fft.rfft(x)) ** 2
+            fraction = float(spectrum[self._bins].sum()) / (800 * power + 1e-30)
+            self.present = power / 1600 > 40 ** 2 and fraction > .8
+            self.votes = self.votes + 1 if self.present else 0
+        return self.qualified
+
+    @property
+    def qualified(self):
+        return self.votes >= 2
 
 
 class _LegacyAC:
@@ -164,6 +246,9 @@ class V8Chain:
         # None means V.8 has not completed (or was not used); zero means it
         # completed and the peers did not negotiate a common protocol.
         self.negotiated_protocols: int | None = None
+        # The completed V.8 result (JM: the common modulation set of our CM and the far end's JM), kept after the
+        # negotiator is closed: what the far end said it supports is what a fallback call may offer (TODO item 15).
+        self.v8_result: dict | None = None
         self.engine = None
         # What this call has measured (step 2 of the dynamic adaptation plan), shared by every engine it runs.
         from call_measurements import CallMeasurements  # noqa: PLC0415
@@ -195,6 +280,7 @@ class V8Chain:
         # than to the receive thread's arbitrary selection time.
         self._tx_media_deadline: float | None = None
         self._tx_media_sample = 0
+        self._rx_media_deadline = None
         self._queued = bytearray()
         self._queued_bits: list = []
         if invalid_v34_no_v8_env:
@@ -202,11 +288,22 @@ class V8Chain:
         self._legacy_probe_at = None
         self._tone_gate: AnsGate | None = None      # set when plain ANS (not ANSam) ended V.8: hide the 2100 Hz tone
         self._choose_t = 0
-        self.b103_fallback = b103_fallback if b103_fallback is not None else os.environ.get('V8CHAIN_B103_FALLBACK') == '1'
+        # Bell 103 fallback: True always takes it after a failed V.22 attempt (the October opt-in), False never;
+        # None (the default) takes it only when the answerer is measured to be a Bell 103 one (_check_b103_fallback).
+        env = os.environ.get('V8CHAIN_B103_FALLBACK')
+        self.b103_fallback = (b103_fallback if b103_fallback is not None
+                              else True if env == '1' else False if env == '0' else None)
         self.v22_attempt_seconds = v22_attempt_seconds if v22_attempt_seconds is not None else float(os.environ.get('V8CHAIN_V22_ATTEMPT_S', '8'))
         self._no_common_logged = False
         self._ac = _LegacyAC() if calling_party and allow & V8_MOD_V32 and np is not None else None
         self._usb1 = _LegacyUSB1() if calling_party and allow & V8_MOD_V22 and np is not None else None
+        self._bell = _BellMark() if calling_party and allow & V8_MOD_V22 and np is not None else None
+        # Answering: a caller with no V.8 that sends only an FSK calling mark (Bell 103 1270 Hz, V.21 980 Hz) while
+        # our V.22 answer waits is a 300 bit/s modem. The same two-block pure-tone measurement as _BellMark.
+        self._fsk_answer_pending = False
+        self._caller_marks = ({"b103": _BellMark(1270.0), "v21": _BellMark(980.0)}
+                              if not calling_party and allow & V8_MOD_V22 and allow & V8_MOD_V21 and np is not None
+                              else None)
         self._plain_ans_aa = os.environ.get("V8CHAIN_PLAIN_ANS_AA", "1") != "0"
         self._aa_probe = False          # V.32 AA sent on plain ANS; USB1 from the answerer still switches to V.22bis
         # USB1 answering a CM that drew no JM: offer V.32 (AA) first, and accept V.22bis only if USB1 outlasts Tc
@@ -221,6 +318,7 @@ class V8Chain:
         self._aa_probe_t = 0            # received samples since the AA probe started
         self._usb1_onset = None         # _aa_probe_t when USB1 was first detected in the probe
         self._usb1_onset_detector = None
+        self._usb1_immediate_s1 = False   # the AA probe answers USB1 after a CM: S1 at once when Tc passes (A.2.1.2)
 
     # -- helpers ---------------------------------------------------------------------------------------------------
     def _log(self, text: str) -> None:
@@ -262,12 +360,32 @@ class V8Chain:
                                             (times[end] - times[start]) / 8000)
 
     def _check_b103_fallback(self) -> None:
-        """Opt-in (``b103_fallback`` / ``V8CHAIN_B103_FALLBACK=1``): a V.22 attempt that has not connected after
-        ``v22_attempt_seconds`` gives way to Bell 103 at 300 bit/s. Bell 103 is not a V.8 modulation, so only this step reaches it."""
-        if (self.b103_fallback and self.kind == "v22" and self.engine is not None and not self.engine.connected
-                and self._t - self._choose_t >= self.v22_attempt_seconds * 8000):
+        """A V.22 attempt that has not connected after ``v22_attempt_seconds`` gives way to Bell 103 at 300 bit/s.
+        Bell 103 is not a V.8 modulation, so only this step reaches it. By default the step needs the answerer to be
+        measured as a Bell 103 one: it is still sending the unmodulated 2225 Hz mark it answered with, so it never
+        answered our 1200 bit/s calling signal (a 212A answerer leaves that tone for its DPSK carrier), and 300 bit/s
+        is inside the AT+MS range. ``b103_fallback=True`` (``V8CHAIN_B103_FALLBACK=1``) takes it without that
+        measurement, ``False`` (``=0``) never."""
+        if self.b103_fallback is False or self.kind != "v22" or self.engine is None or self.engine.connected:
+            return
+        if self._t - self._choose_t < self.v22_attempt_seconds * 8000:
+            return
+        if self.b103_fallback is None:
+            if not (self.allow & V8_MOD_V21 and self._bell is not None and self._bell.qualified):
+                return
+            self._log("V.22 attempt did not connect and the answerer still sends only its 2225 Hz Bell mark: "
+                      "it is a Bell 103 answerer; falling back to Bell 103 (300 bit/s)")
+        else:
             self._log("V.22 attempt did not connect: falling back to Bell 103 (300 bit/s)")
-            self._choose("b103")
+        self._choose("b103")
+
+    def set_v34_event_sink(self, sink):
+        if sink is not None and not callable(sink):
+            raise TypeError("V.34 event sink must be callable or None")
+        self._v34_event_sink = sink
+        setter = getattr(self.engine, "set_v34_event_sink", None)
+        if setter is not None:
+            setter(sink)
 
     def _choose(self, kind: str, *, probe=False, v90_role: str | None = None,
                 v8_result: dict | None = None) -> None:
@@ -348,7 +466,12 @@ class V8Chain:
         else:
             from v22 import V22Modem  # noqa: PLC0415
 
-            self.engine = V22Modem(calling, self.v22_rate, min_rate=self.v22_min_rate)
+            # 2400 bit/s is V.22bis: its §6.4 retrain and §6.6 rate signalling live in the "v22bis" profile. Without
+            # it a far end's retrain request (S1 while connected) went unanswered and was decoded as data: Borderline
+            # BBS (12-08) leaked its one retrain as ~150 garbage bytes; Heights BBS (12-09) repeated S1 every 2.1 s
+            # from 1200 while we kept deciding 16-QAM. modem_dce.py's direct V.22bis line mode makes the same choice.
+            self.engine = V22Modem(calling, self.v22_rate, min_rate=self.v22_min_rate,
+                                   profile="v22bis" if self.v22_rate >= 2400 else "v22")
         try:
             self.engine.call_measurements = self.measurements
         except AttributeError:
@@ -361,9 +484,13 @@ class V8Chain:
             # Collect any receive-preroll diagnostics only after resetting the
             # per-engine event cursor; syncing earlier duplicates the event.
             self._sync_engine_events()
-        if self._queued and not probe:
+        if self._queued and not probe and not self._provisional_answer():
             self.engine.feed_bytes(bytes(self._queued))
             self._queued.clear()
+
+        setter = getattr(self.engine, "set_v34_event_sink", None)
+        if setter is not None:
+            setter(getattr(self, "_v34_event_sink", None))
 
     def _pick(self, mods: int) -> str | None:
         mods &= self.allow
@@ -389,20 +516,72 @@ class V8Chain:
         if self._live_at is None and self.calling and not plain_ans:
             # Calling, nothing sustained heard yet: a separate, longer no-signal bound. Counting silence as
             # patience fell back at 6 s on a line whose ANSam came after 8 s of quiet (review #992). The answering
-            # side and a caller that has already heard plain ANS keep counting from the call's start.
-            return now > self.patience + ANSWER_TONE_GRACE_S
+            # side and a caller that has already heard plain ANS keep counting from the call's start. While the
+            # network still plays call progress (ringback), the answerer has not picked up: count from the last
+            # non-modem sound heard (ringback, chime), so a board that rings several times is not abandoned at 14 s.
+            return now > (getattr(self, "_progress_at", None) or 0.0) + self.patience + ANSWER_TONE_GRACE_S
         since = now - (self._live_at if self._live_at is not None else 0.0)
         if since <= self.patience:
             return False
         return not self._answer_tone_now() or since > self.patience + ANSWER_TONE_GRACE_S
 
+    # Where an answering modem's first signal lies: ANS/ANSam 2100, Bell 103/212A answer 2225, V.22bis USB1 2250,
+    # V.32 AC 600+3000, V.21 answer channel 1650/1850, V.23 1300 (Hz).
+    MODEM_ANSWER_HZ = (600.0, 1300.0, 1650.0, 1850.0, 2100.0, 2225.0, 2250.0, 3000.0)
+
     def _heard_signal(self) -> bool:
+        """Sustained sound that is plausibly the answering modem. Other sound (in-band ringback, a provider's
+        connecting chime, an announcement) does not start the V.8 patience clock; it only marks the far end as
+        still connecting, which extends the no-signal bound. TuxedoCat BBS (2026-12-08): its provider answered the
+        SIP leg at 2 s, played a chime and ringback while it rang the modem, and the modem sent ANSam at 9.35 s.
+        The chime had started patience at 1.94 s, so the chain gave up on V.8 at 7.96 s, listened silently in legacy
+        mode through the ANSam and landed on V.22bis 2400."""
         rx = getattr(self._v8, "_rx", None)
         buf = getattr(rx, "buf", None)
         if buf is None or len(buf) < 160:
             return False
         x = np.asarray(buf[-160:], dtype=float)
-        return math.sqrt(float(np.mean(x * x))) > 100              # well above a silent G.711 line
+        now = self._t / 8000.0
+        floor = getattr(self, "_line_floor", None)
+        if floor is None:
+            floor = self._line_floor = LineFloor(self.patience)
+        power = float(np.mean(x * x))
+        floor.update(now, power)
+        if power <= max(OFF_LEVEL_POWER, floor.power(now) * DETECT_HYSTERESIS):
+            return False
+        if not self._modem_answer_sound(floor.power(now)):
+            self._progress_at = self._t / 8000.0
+            v8neg = getattr(self, "_v8", None)
+            if v8neg is not None and hasattr(v8neg, "ans_wait_from"):
+                v8neg.ans_wait_from = v8neg.rx_t          # the far end is still connecting: restart V.8's 12 s wait
+            return False
+        return True
+
+    def _modem_answer_sound(self, noise_power: float = 0.0) -> bool:
+        """Most of the last 100 ms's energy above the line's noise floor lies at a modem answer frequency (within
+        the answer tolerance plus the analysis resolution). The measured floor is taken off as white noise spread
+        over every bin, so a faint answer tone on a noisy line is still judged by its purity."""
+        rx = getattr(self._v8, "_rx", None)
+        buf = getattr(rx, "buf", None)
+        if buf is None or len(buf) < 800:
+            return True                    # too little to classify: keep the old behaviour (any sound counts)
+        x = np.asarray(buf[-800:], dtype=float)
+        x = x - x.mean()
+        spectrum = np.abs(np.fft.rfft(x * np.hanning(800))) ** 2
+        total = float(spectrum.sum()) + 1e-30
+        bin_hz = 8000.0 / 800
+        half = int(math.ceil((ANSWER_FREQ_TOLERANCE_HZ + 2 * bin_hz) / bin_hz))   # Hann main lobe: +-2 bins
+        bins = set()
+        for hz in self.MODEM_ANSWER_HZ:
+            centre = int(round(hz / bin_hz))
+            bins.update(range(max(0, centre - half), min(len(spectrum), centre + half + 1)))
+        block_power = float(np.mean(x * x)) + 1e-30
+        noise = total * min(1.0, max(0.0, noise_power) / block_power)
+        signal_total = total - noise
+        if signal_total <= 0.0:
+            return False
+        signal_in = float(spectrum[sorted(bins)].sum()) - noise * len(bins) / len(spectrum)
+        return signal_in / signal_total > 0.5
 
     def _answerer_in_v8(self) -> bool:
         """The answerer is still in V.8: its answer tone, or the V.21 high channel (1650/1850 Hz) that carries JM,
@@ -463,11 +642,13 @@ class V8Chain:
                 self._aa_probe_wait = self._usb1_aa_window
                 self._aa_probe_t, self._usb1_onset = 0, None
                 self._usb1_onset_detector = _LegacyUSB1()
+                self._usb1_immediate_s1 = False
             return
         if st == 2:
             self._note_v8_response()
             self.negotiated_protocols = int(self._v8.result.get("protocols", V8_PROTOCOL_NONE))
             result = self._v8.result
+            self.v8_result = dict(result)
             kind = self._pick(result["modulations"])
             pcm_role = int(result.get("pcm_negotiated_bits", 0))
             self._log(f"V.8 complete: {result}")
@@ -670,6 +851,10 @@ class V8Chain:
                     return self._qc_answerer.tx_samples_pcm(count)
                 if self.engine is None:
                     return self._v8.tx(count)
+                if self.kind == 'v34' and self._tx_media_deadline is not None:
+                    setter = getattr(self.engine, 'set_tx_media_deadline', None)
+                    if setter is not None:
+                        setter(self._tx_media_deadline + (self._t-count-self._tx_media_sample)/8000)
                 out = self.engine.tx_samples(count)
                 self._sync_engine_events()
                 return out
@@ -701,17 +886,26 @@ class V8Chain:
     def note_transport_discontinuity_rx(self, n: int = 0) -> None:
         self._note_receive_transport('note_transport_discontinuity_rx', n)
 
+    def set_rx_media_deadline(self, deadline: float) -> None:
+        """Bind only the next RX chunk, never a later V8-selected engine."""
+        with self._rx_lock:
+            self._rx_media_deadline = float(deadline)
+
     def feed_pcm(self, pcm: bytes) -> bytes:
         # Keep receive and shutdown serialized, but do not hold the dispatch
         # lock through V.34's DSP. Match the selected engine's direct-DCE
         # TX/RX concurrency; the caller protects its own waveform splices.
         # Blocking TX here stalls RTP during expensive training.
         with self._rx_lock:
+            deadline, self._rx_media_deadline = self._rx_media_deadline, None
             with self._lock:
                 if self._failed:
                     return b""
                 engine = self.engine if self.kind == 'v34' else None
             if engine is not None:
+                setter = getattr(engine, 'set_rx_media_deadline', None)
+                if deadline is not None and setter is not None:
+                    setter(deadline)
                 out = engine.feed_pcm(pcm)
                 with self._lock:
                     self._sync_engine_events()
@@ -800,16 +994,29 @@ class V8Chain:
                                   f"(V.22bis if USB1 outlasts {self._usb1_aa_window / 8000:.1f} s)")
                         self._choose("v32")
                         self.engine.state, self.engine._tone_n = "aa", 0
+                        # Tc is counted from USB1's onset, which the detector's two qualifying blocks put at least
+                        # run_samples() before now. V.32 bis A.2.1.2 starts the timer on detection; counting from the
+                        # onset is an interoperability choice: the 0.4 s of qualification came on top of Tc, and
+                        # Heights BBS (12-19) dropped its USB1 after 4.1 s, just as the late window closed.
+                        run = self._usb1.run_samples()
                         self._usb1 = _LegacyUSB1()
                         self._aa_probe = True
-                        self._aa_probe_wait = self._usb1_aa_window
-                        self._aa_probe_t, self._usb1_onset = 0, 0   # AA answers USB1: its onset is now
+                        self._aa_probe_wait = max(0, self._usb1_aa_window - run)
+                        self._aa_probe_t, self._usb1_onset = 0, -run
                         self._usb1_onset_detector = None
+                        self._usb1_immediate_s1 = True        # short ANS or V.8: A.2.1.2, not A.2.1.3
                         return b""
                     if self._v8.status in (1, 4):
                         self._log("legacy V.22 USB1 detected after our CM drew no JM: the answerer chose V.22bis")
                     else:
                         self._log("legacy V.22 USB1 detected: sustained 2250 Hz")
+                    self._choose("v22")
+                    return b""
+                # A pure 2225 Hz tone is a Bell 212A answer tone or a Bell 103 mark: a modem that will never offer
+                # V.8, so start V.22 now (its engine takes 2225 Hz as the national answer tone, V.22 6.3.1.1) rather
+                # than after the V.8 timeout. The detector keeps running in V.22 for the Bell 103 decision.
+                if self._bell is not None and usb1_open and self._bell.feed(samples):
+                    self._log("Bell answer tone (unmodulated 2225 Hz, no V.8): starting V.22 for a Bell 212A answerer")
                     self._choose("v22")
                     return b""
                 # ANS phase reversals can look like ANSam. A dominant AC
@@ -844,22 +1051,50 @@ class V8Chain:
                     # from our AA had already run out and the chain took V.22bis (a V.22 call that never trained).
                     if (self._usb1_onset is None and self._usb1_onset_detector is not None
                             and self._usb1_onset_detector.feed(block)):
-                        self._usb1_onset = self._aa_probe_t
+                        self._usb1_onset = self._aa_probe_t - self._usb1_onset_detector.run_samples()
+                    # USB1 is tracked continuously, so once Tc has passed "USB1 is again detected" (A.2.1.2) is its
+                    # presence in the latest blocks, not a fresh 0.4 s qualification started after the window.
+                    self._usb1.feed(block)
                     if self._aa_probe_wait > 0:
                         self._aa_probe_wait -= len(block)    # AA still on its way: USB1 here is the old offer
-                    elif self._usb1.feed(block):
-                        onset = self._usb1_onset if self._usb1_onset is not None else self._aa_probe_t
-                        if self._aa_probe_t - onset < self._usb1_aa_window:
-                            self._usb1 = _LegacyUSB1()       # USB1 has not yet lasted Tc: keep offering AA
-                        else:
+                    elif self._usb1.present:
+                        onset = (self._usb1_onset if self._usb1_onset is not None
+                                 else self._aa_probe_t - self._usb1.run_samples())
+                        if self._aa_probe_t - onset >= self._usb1_aa_window:
                             self._aa_probe = False
                             self._log("legacy V.22 USB1 detected after our AA: the answerer chose V.22bis")
                             self._choose("v22")
+                            # A.2.1.2: S1 (or 1200's scrambled ones) now; the USB1 wait was the automode wait itself.
+                            # The plain-ANS probe does not measure the ANS that remained after its first second, so it
+                            # cannot tell A.2.1.2 from A.2.1.3 (long ANS: 456 ms silence before S1) and keeps the
+                            # V.22 bis 6.3.1.1.1 start.
+                            if self._usb1_immediate_s1:
+                                self.engine.begin_after_automode_usb1()
                             return b""
             if selected_engine is None:
                 out = self.engine.feed_pcm(pcm)
                 self._sync_engine_events()
+                if self.kind == "v22" and self._bell is not None and not self.engine.connected:
+                    self._bell.feed(list(struct.unpack(f"<{len(pcm) // 2}h", pcm)))
                 self._check_b103_fallback()
+                if self.engine.connected and (self._fsk_answer_pending
+                                              or self.kind == "v22" and self._caller_marks is not None):
+                    self._caller_marks = None                   # trained: the answer is no longer provisional
+                    self._fsk_answer_pending = False
+                    if self._queued:
+                        self.engine.feed_bytes(bytes(self._queued))
+                        self._queued.clear()
+                if self.kind == "v22" and self._caller_marks is not None and not self.engine.connected:
+                    samples = list(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+                    for kind, mark in self._caller_marks.items():
+                        if mark.feed(samples):
+                            self._caller_marks = None
+                            self._fsk_answer_pending = True     # hold bytes until the caller has our idle mark
+                            self._log(f"answering V.22, the caller sends only its "
+                                      f"{'Bell 103' if kind == 'b103' else 'V.21'} calling mark: "
+                                      f"answering it at 300 bit/s")
+                            self._choose(kind)
+                            return b""
                 if self._legacy_probe_at is not None:
                     if self.engine.state not in ("gap", "ac"):
                         self._legacy_probe_at = None
@@ -879,11 +1114,18 @@ class V8Chain:
             self._sync_engine_events()
         return out
 
+    def _provisional_answer(self) -> bool:
+        """Hold terminal bytes while answering V.22 that a 300-bit/s caller could still replace, and after switching to
+        that caller until our FSK engine has carrier: the caller only decodes once it has our idle mark."""
+        if self.engine is None or self.engine.connected:
+            return False
+        return (self.kind == "v22" and self._caller_marks is not None) or self._fsk_answer_pending
+
     def feed_bytes(self, data: bytes) -> None:
         with self._lock:
             if self._failed:
                 return
-            if self.engine is None or self._legacy_probe_at is not None:
+            if self.engine is None or self._legacy_probe_at is not None or self._provisional_answer():
                 self._queued += data
             else:
                 self.engine.feed_bytes(data)

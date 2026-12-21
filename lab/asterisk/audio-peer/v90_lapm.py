@@ -28,7 +28,14 @@ class V90LapmLink(V42Layer):
                  xid_fallback: bool | None = None,
                  compression: tuple[int, int, int] | None = None,
                  compression_recovery: bool = False,
-                 detect: bool = True):
+                 detect: bool = True,
+                 rtt_seconds: float | None = None,
+                 receive_rate: int | None = None):
+        # What the window offered in XID should cover (v42_lapm.window_for): the training's round trip, and the rate
+        # of the direction we receive (``rate`` is the one we send).
+        if rtt_seconds:
+            self.v42_rtt_hint_seconds = float(rtt_seconds)
+        self.v42_receive_rate = int(receive_rate) if receive_rate else None
         self._plain_bits: deque[int] = deque()
         self._plain_rx_framer = _Framer()
         self._rx_application = bytearray()

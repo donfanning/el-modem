@@ -37,7 +37,7 @@ from v32_caller import (is_e_word,
 )
 from v42_layer import V42Layer
 from v32_rx import (
-    Equalizer, ViterbiStream, expected_trn, slice4, slice_to,
+    TRN_AC, Equalizer, ViterbiStream, expected_trn, slice4, slice_to,
 )
 
 BAUD = 2400
@@ -214,6 +214,7 @@ class EchoCanceller:
         self.delay = 0
         self.enabled = False
         self.tx: list[complex] = []
+        self._tx_peak = 0.0                # peak power of our transmit samples so far (our level is fixed in a call)
         self.base = 0                      # absolute index of tx[0]
         self.keep = history
         self.p_in = 0.0
@@ -363,6 +364,8 @@ class EchoCanceller:
         self.jumps.append(shift)
         return shift
 
+    REGULARISE = 0.01               # our own transmit power, relative, below which a tap window carries nothing to learn
+
     def push_tx(self, s: complex) -> None:
         if self._native_frozen:
             position = (self.base+len(self.tx)) % self._ring_capacity
@@ -370,6 +373,9 @@ class EchoCanceller:
             if position < self.L-1:
                 self._ring[self._ring_capacity+position] = s
         self.tx.append(s)
+        p = s.real * s.real + s.imag * s.imag
+        if p > self._tx_peak:
+            self._tx_peak = p
         if len(self.tx) > 2 * self.keep:
             del self.tx[:self.keep]
             self.base += self.keep
@@ -395,7 +401,12 @@ class EchoCanceller:
             return e
         x = tx[j0:j0 + L][::-1]                                # newest first: x[i] = tx[m-delay-i]
         y = 0j
-        energy = 1e-6
+        # NLMS normalised by the taps' input energy alone runs away when our own signal there is near silence while
+        # the far end's is not: a tiny input divides a full-size error (paired V.32 answerer, 2026-12-14: silent
+        # between its two trainings while the caller trained, taps grew past 500 and its second training then
+        # received our own estimate at 2000 times the caller's level). Regularise by our own transmit level, 20 dB
+        # down: at full transmit the step changes by 1 %, in near silence adaptation all but stops.
+        energy = 1e-6 + self.REGULARISE * L * self._tx_peak
         for ci, xi in zip(self.c, x):
             y += ci * xi
             energy += xi.real * xi.real + xi.imag * xi.imag
@@ -491,7 +502,7 @@ class V32Modem(V42Layer):
         self.tx = V32CallerTx(my_rates=self.my_rates, sample_rate=fs, amplitude=amplitude,
                               rolloff=tx_rolloff, span=12, s_length=s_length, trn_length=trn_length)
         self._configured_rates = self.my_rates
-        self._rate_cap = None                # lowered by a loss of sync; holds for the rest of the call
+        self._rate_cap = None                # lowered by a step-down; held until a later training measures more
         self._retrain_kwargs = dict(fs=fs, echo=echo, debug=debug,
             amplitude=amplitude, tx_rolloff=tx_rolloff, s_length=s_length)
         self.bb = Baseband(fs)
@@ -654,7 +665,7 @@ class V32Modem(V42Layer):
     @property
     def echo_stats(self):
         return dict(requested=bool(self.use_echo), enabled=self.ec.enabled,
-                    policy='training-only' if self._echo_safe else 'continuous',
+                    policy='training-only',
                     detection_backend='numpy',
                     frozen_backend='numpy' if self.ec._native_frozen else 'python',
                     detected_delay=self._echo_detected_delay,filter_delay=self.ec.delay,
@@ -1341,16 +1352,24 @@ class V32Modem(V42Layer):
     def _on_baseband(self, pos: float, v: complex) -> None:
         mu = 0.0
         if self._echo_state == "done" and self._tx_started:
-            # fast adaptation only while nothing but our echo can arrive, then a trickle: our training, and one echo
-            # delay after it (the answerer answers our R2 no sooner than a round trip, and a far echo is still
-            # returning our TRN until then)
+            # Adapt only while nothing but our echo can arrive: our training, and one echo delay after it (the
+            # answerer answers our R2 no sooner than a round trip, and a far echo is still returning our TRN until
+            # then). Afterwards the far end's signal is in the error, and NLMS turns it into misadjustment noise of
+            # about mu/2 of its power: the old 0.005 trickle left a paired caller's second TRN at an error floor of
+            # 0.040 (-24 dB) under a -20 dB echo and its 14400 data corrupt, against 0.000 and exact data frozen
+            # (2026-12-14). The echo path does not change shape in a call (one clock both ways); its bulk moves are
+            # follow()'s job.
             echo_s = (self._echo_detected_delay or 0) / (2 * BAUD)
             training = (self._txn - self._tx_tm0) / self.fs < self._tx_train_symbols / BAUD + echo_s
-            mu = 0.1 if training else (0.0 if self._echo_safe else 0.005)
-        if self._fcorr_step:
-            v *= cmath.exp(-1j * self._phi)
-            self._phi += self._fcorr_step
+            mu = 0.1 if training else 0.0
+        # Cancel our echo before correcting the far end's carrier offset. The offset belongs to the far transmitter;
+        # our own echo comes back on our carrier, so derotating first spun the echo at the far offset and the
+        # canceller chased that rotation instead of the path (NIST ACTS 2026-12-14: -0.07 Hz turned a static
+        # 31 dB echo path into 2 dB of cancellation, and the answerer's second TRN trained under our own echo).
         clean = self.ec.process(v, self.ubase + len(self.u), mu) if self.ec.enabled else v
+        if self._fcorr_step:
+            clean *= cmath.exp(-1j * self._phi)
+            self._phi += self._fcorr_step
         if self.ec.enabled and (self.ubase + len(self.u)) % 256 == 0:
             self.ec.recenter()
         if self.ec.enabled and self._echo_state == "done" and (self.ubase + len(self.u)) % (EchoCanceller.FOLLOW_WINDOW // 2) == 0:
@@ -1524,6 +1543,33 @@ class V32Modem(V42Layer):
         trn = expected_trn(upto, tap)
         n = self.eq.n
         c = self._ph + n // 2 + self._cofs
+        if getattr(self, "_train_acquire", False) and self._k == self._s0:
+            # The answerer restarts its transmitter for its second sequence, so its carrier phase and level start
+            # afresh against the taps trained on the first. Left to the training loops, a large rotation makes LMS
+            # shrink the taps while the phase loop turns (NIST ACTS 2026-12-14: 171 degrees; the gain fell to
+            # 0.15 and the equaliser retrained from scratch, ending the minimum 1280-symbol TRN at a floor of
+            # 0.23). Measure the one complex gain of the reused taps on the known AC segment and remove it first.
+            span = min(TRN_AC, upto)
+            if self._uidx(c + 2 * (self._s0 + span)) >= len(self.u):
+                return                                   # wait until the AC segment has arrived
+            # Fit the correction itself, c = sum(conj(y) trn) / sum(|y|^2), not the gain to divide by: a concealed
+            # packet loss inside the segment gives y = 0, which then adds nothing to either sum, where dividing by a
+            # gain fitted against every reference symbol attenuated the estimate (a paired call with 90 ms concealed at the
+            # start of a paired second TRN measured |g| 0.15 and the caller decoded 1855 bytes of 21).
+            num, den = 0j, 0.0
+            for i in range(span):
+                end = self._uidx(c + 2 * (self._s0 + i))
+                x = self.u[end - n + 1: end + 1][::-1]
+                y = sum(w * v for w, v in zip(self.eq.w, x))
+                num += y.conjugate() * trn[i]
+                den += abs(y) ** 2
+            self._train_acquire = False
+            corr = num / den if den > 0 else 0j
+            if corr != 0 and math.isfinite(abs(corr)):
+                self.eq.w = [w * corr for w in self.eq.w]
+                g = 1 / corr
+                self._ev(f"second TRN: reused taps rescaled by measured gain {abs(g):.2f} at "
+                         f"{math.degrees(cmath.phase(g)):+.0f} degrees over {span} symbols")
         while self._k - self._s0 < upto:
             c = self._ph + n // 2 + self._cofs
             end = self._uidx(c + 2 * self._k)
@@ -1680,6 +1726,7 @@ class V32Modem(V42Layer):
         self._reset_training_error()
         self._retune(f_hz)
         self._ev(f"second TRN located (corr {score:.2f})")
+        self._train_acquire = True          # reused taps meet a restarted transmitter (_train_known)
         self._rx_mode = "train2"
 
     # -- decision-directed decode -------------------------------------------------------
@@ -1880,6 +1927,24 @@ class V32Modem(V42Layer):
                                    f"offering {max(allowed)} bps and below", connected=self.connected,
                                    stepdown=max(allowed))
                 return
+            # A cap set by an earlier training's step-down holds only until a later training measures otherwise.
+            # This one's own error on the answerer's second TRN (our echo on the line) allows more than the cap and
+            # the rate just agreed: the cap was a transient's verdict, not the line's (NIST ACTS 2026-12-14: one
+            # training right after a 160 ms media gap read 0.737 and capped the call at 4800; the next read 0.004,
+            # good for 14400, but its R2 could offer only 4800). Lift the cap and retrain at what was measured, on
+            # the ordinary retrain budget only, so a line that keeps failing still settles through the step-downs.
+            measured = self._rates_training_allows(self._configured_rates)
+            cap = getattr(self, "_rate_cap", None)
+            from call_ladder import ladder_of
+            ladder = ladder_of(self)
+            if (cap is not None and measured and max(measured) > max(cap, self._rate)
+                    and ladder.budget.used < ladder.budget.limit):
+                self._rate_cap = None
+                self._e_deadline = None
+                self._restart_line(f"training error {self._trained_floor:.3f} allows {max(measured)} bps, above the "
+                                   f"{cap} bps an earlier training's step-down set; retraining at the measured "
+                                   f"rates", connected=self.connected)
+                return
             self._connect_after_e(f"E received: connected at {self._rate} bps")
         elif self._e_deadline is not None and self._t > self._e_deadline:
             # No E from the answerer: the burst left our receiver unable to decode it (decision error stayed ~3x
@@ -1926,6 +1991,7 @@ class V32Modem(V42Layer):
             self._ev(f"V32 data distance backend: {self._trellis.backend}")
             self._dd_points = ZTAB4 if self._rate == 7200 else list(V32_TCM[self._rate].values())
         self._deframe = _AsyncDeframer()
+        self.v42_rx_discard()                               # nor may the V.42 layer's held line bits
         self.state = "data"
 
     def _emit(self, bits) -> None:

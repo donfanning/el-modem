@@ -27,7 +27,7 @@ not included in this public project or its executable. SmartLink serves as an
 independent interoperability peer; it is not part of El-Modem's implementation.
 Third-party recordings and ITU PDFs are also excluded from distribution.
 
-The community license for original El-Modem work is GPL-3.0-or-later. Dependency
+The community license for original El-Modem work is AGPL-3.0-or-later. Dependency
 licenses remain their own. This record preserves attribution and the remaining
 review boundary; it does not create a license grant for somebody else's work.
 See [redistribution review](REDISTRIBUTION.md) for binary dependencies and source

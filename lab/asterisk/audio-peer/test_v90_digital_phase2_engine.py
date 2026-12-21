@@ -201,25 +201,27 @@ class V90DigitalAnswererPhase2EngineTests(unittest.TestCase):
         self.assertEqual(
             clocks[40].last_fit["persistent_offset_step_samples"], 40)
 
-    def test_clock_offset_step_candidate_replays_retained_failed_fit(self):
-        fixture_path = (Path(__file__).parent / "testdata" /
-                        "v90_phase2_clock_offset_step_20261106.json")
-        fixture = json.loads(fixture_path.read_text())
-        anchors = fixture["anchors"]
-        origin = 200.0
-        media_at = anchors[0][1]
+    def test_small_playout_step_is_not_fitted_as_a_clock_rate_error(self):
+        """Generated timing: exact 8 kHz packets whose playout delay steps by 50 samples (6 ms) and stays there.
+
+        The step is under the default 80-sample detector, so the fit runs across it and reports an impossible
+        sample rate. A 40-sample detector starts a new epoch at the step instead.
+        """
+        origin, packet, before_step, step = 200.0, 160, 5, 50
         results = {}
         for threshold in (80, 40):
             clock = RtpMediaClock(
-                origin=origin, media_at=media_at, max_anchors=64,
+                origin=origin, media_at=0, max_anchors=64,
                 max_rate_error_ppm=2000,
                 offset_step_samples=threshold)
             failure = None
-            for rx_sample, media_sample in anchors:
-                deadline = origin + (media_sample - media_at) / 8000.0
+            for index in range(64):
+                # 0-3 samples of arrival jitter in a fixed pattern; the early packets have none.
+                delay = 0 if index < before_step else step + index * 7 % 4
                 try:
-                    clock.observe(int(rx_sample), {
-                        "packet_playout_deadline_monotonic": deadline})
+                    clock.observe(index * packet, {
+                        "packet_playout_deadline_monotonic":
+                            origin + (index * packet + delay) / 8000.0})
                 except ValueError as exc:
                     failure = str(exc)
                     break
@@ -227,16 +229,7 @@ class V90DigitalAnswererPhase2EngineTests(unittest.TestCase):
 
         baseline, baseline_failure = results[80]
         self.assertIsNotNone(baseline_failure)
-        self.assertIn("fit=1.020240", baseline_failure)
-        self.assertAlmostEqual(
-            baseline.last_fit["error_ppm"], fixture["saved_fit_error_ppm"],
-            delta=0.5)
-        # The fixture stores the already-admitted fit anchors. Feeding them
-        # back through observe() applies the live jitter-admission filter a
-        # second time, so the replay can retain fewer rows while reproducing
-        # the same fitted slope and rejection.
-        self.assertLess(baseline.last_fit["anchor_count"],
-                        fixture["saved_anchor_count"])
+        self.assertGreater(abs(baseline.last_fit["error_ppm"]), 5000)
 
         candidate, candidate_failure = results[40]
         self.assertIsNone(candidate_failure)
@@ -279,18 +272,18 @@ class V90DigitalAnswererPhase2EngineTests(unittest.TestCase):
                     "packet_playout_deadline_monotonic": deadline})
 
     def test_clock_violation_epochs_discard_one_bent_fit_but_reject_a_wrong_rate(self):
-        # Arm 12d (local SmartLink, 256 KiB): ~40-sample arrival-delay steps bent one fit to -2.2 % and killed the call.
-        fixture = json.loads((Path(__file__).parent / "testdata" /
-                              "v92_arm12d_clock_delay_steps_20261117.json").read_text())
+        # Arrival delay falls by 40 samples, 4 per packet, too gradually for the 40-sample step detector, then
+        # settles: one fit bends to about -2.5 % although the sample clock is exact.
+        anchors = [(i * 160, (i * 160 - 4 * min(max(i - 100, 0), 10)) / 8000) for i in range(400)]
 
         def feed(clock, anchors):
             for rx_sample, deadline in anchors:
                 clock.observe(int(rx_sample), {"packet_playout_deadline_monotonic": 200.0 + deadline})
 
         with self.assertRaisesRegex(ValueError, "exceeds configured V.90 timing"):
-            feed(RtpMediaClock(origin=200.0, media_at=0, offset_step_samples=40), fixture["anchors"])
+            feed(RtpMediaClock(origin=200.0, media_at=0, offset_step_samples=40), anchors)
         tolerant = RtpMediaClock(origin=200.0, media_at=0, offset_step_samples=40, violation_epochs=3)
-        feed(tolerant, fixture["anchors"])
+        feed(tolerant, anchors)
         self.assertEqual(len(tolerant.discarded_fits), 1)
         self.assertLess(abs(tolerant.last_fit["error_ppm"]), 1000)
         # A sample clock that is really 3 % fast fails every fresh epoch, so it is still rejected.
@@ -383,6 +376,19 @@ class V90DigitalAnswererPhase2EngineTests(unittest.TestCase):
             engine._v34_fallback_engine = Fallback()
             self.assertEqual(engine.v42_mode, "lost")
             self.assertTrue(engine.v42_ever_established)
+        finally:
+            engine.close()
+
+    def test_v92_receive_rate_comes_from_selected_cpd_profile(self):
+        engine = self.engine(v92=True)
+        try:
+            profile = SimpleNamespace(bits_per_frame=48)
+            rx = SimpleNamespace(profile=profile)
+            phase3 = SimpleNamespace(
+                _p4=SimpleNamespace(data_rx=SimpleNamespace(rx=rx)),
+                analog_upstream_rate=None)
+            engine._phase3 = phase3
+            self.assertEqual(engine.rx_bit_rate, 32000)
         finally:
             engine.close()
 

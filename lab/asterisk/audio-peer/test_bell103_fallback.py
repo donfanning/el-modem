@@ -6,6 +6,7 @@ import numpy as np
 
 import v22
 from autochain import V8Chain
+from v8 import V8_MOD_V21, V8_MOD_V22, V8_MOD_V32, V8_MOD_V34
 from audio_path_impairment import AudioPathImpairment
 from bell103_engine import Bell103Engine, SoftwareFskAudioLoop
 
@@ -130,7 +131,7 @@ class ChainFallbackTests(unittest.TestCase):
     def test_opt_in_falls_back_from_a_failed_v22_attempt_to_300(self):
         chain, got_c, got_a = self.run_chain(b103_fallback=True, v22_attempt_seconds=4.0)
         texts = [str(e) for e in chain.events]
-        self.assertTrue(any("falling back to V.22/V.22bis" in t for t in texts), texts)
+        self.assertTrue(any("Bell answer tone" in t for t in texts), texts)     # V.22 starts on the 2225 Hz tone
         self.assertTrue(any("falling back to Bell 103" in t for t in texts), texts)
         self.assertEqual(chain.kind, "b103")
         self.assertTrue(chain.connected)
@@ -139,7 +140,7 @@ class ChainFallbackTests(unittest.TestCase):
         self.assertTrue(got_a.endswith(b"ping\r\n"), got_a)
         self.assertTrue(got_c.endswith(b"pong\r\n"), got_c)
 
-    def test_default_never_leaves_v22(self):
+    def test_default_never_leaves_v22_when_300_is_outside_the_range(self):
         chain, _, _ = self.run_chain()
         self.assertEqual(chain.kind, "v22")
         self.assertFalse(any("Bell 103" in str(e) for e in chain.events))
@@ -150,6 +151,68 @@ class ChainFallbackTests(unittest.TestCase):
         duplex(caller, answerer, 30)
         self.assertEqual(caller.kind, "v22")
         self.assertTrue(caller.connected)
+
+    def test_a_bell_103_answerer_gets_300_by_default(self):
+        # NE BBS, 2026-12-18: a 300 bit/s-only answerer sent its 2225 Hz mark for 28 s while we waited out V.8 and
+        # then offered only V.22. 300 bit/s is inside the default AT+MS range, which allows V8_MOD_V21.
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21)
+        answerer = Bell103Engine(False)
+        seen = {"v22": None, "done": False}
+
+        def hook(blk):
+            if chain.kind == "v22" and seen["v22"] is None:
+                seen["v22"] = blk / 50
+            if chain.kind == "b103" and chain.connected and not seen["done"]:
+                chain.feed_bytes(b"ping\r\n")
+                answerer.feed_bytes(b"pong\r\n")
+                seen["done"] = True
+        got_c, got_a = duplex(chain, answerer, 20, hook)
+        texts = [str(e) for e in chain.events]
+        self.assertTrue(any("Bell answer tone" in t for t in texts), texts)
+        self.assertLess(seen["v22"], 1.0)              # the tone ends the V.8 wait; no 7.75 s timeout
+        self.assertTrue(any("it is a Bell 103 answerer" in t for t in texts), texts)
+        self.assertEqual((chain.kind, chain.connected, chain.bit_rate), ("b103", True, 300))
+        self.assertTrue(got_a.endswith(b"ping\r\n"), got_a)
+        self.assertTrue(got_c.endswith(b"pong\r\n"), got_c)
+
+    def test_a_bell_212a_answerer_stays_at_1200(self):
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21)
+        answerer = v22.V22Modem(False, 1200, profile="bell212a")
+        duplex(chain, answerer, 20)
+        self.assertEqual((chain.kind, chain.connected, chain.bit_rate), ("v22", True, 1200))
+        self.assertFalse(any("Bell 103" in str(e) for e in chain.events))
+
+    def test_a_v22bis_answerer_is_not_pushed_to_300_by_default(self):
+        chain = V8Chain(True, allow=V8_MOD_V22 | V8_MOD_V21)
+        answerer = v22.V22Modem(False, 2400)
+        duplex(chain, answerer, 20)
+        self.assertEqual((chain.kind, chain.connected, chain.bit_rate), ("v22", True, 2400))
+
+    def run_tone(self, tone_from_s, hz=2225.0, echo_db=None, seconds=14):
+        """Caller chain against a bare unmodulated tone (an answerer that never answers), optionally with an
+        echo of the caller's own signal at ``echo_db`` relative to the tone."""
+        chain = V8Chain(True, allow=V8_MOD_V22 | V8_MOD_V21)
+        chain._choose("v22")
+        amp, prev = 4000.0, np.zeros(160)
+        for blk in range(int(seconds * 50)):
+            t = (blk * 160 + np.arange(160)) / 8000
+            rx = amp * np.sin(2 * np.pi * hz * t) * (t >= tone_from_s)
+            if echo_db is not None and np.any(prev):
+                rx = rx + prev / np.sqrt(np.mean(prev ** 2)) * amp / np.sqrt(2) * 10 ** (echo_db / 20)
+            prev = np.asarray(chain.tx_samples(160), dtype=float)
+            chain.feed_pcm(pcm(np.round(rx)))
+        return chain
+
+    def test_a_short_late_2225_burst_is_not_a_bell_103_answerer(self):
+        # Codex 1524: silence for the whole attempt, then 2225 Hz only in its last 200 ms.
+        chain = self.run_tone(tone_from_s=7.8, seconds=8.0)
+        self.assertEqual(chain.kind, "v22")
+        self.assertFalse(any("Bell 103" in str(e) for e in chain.events))
+
+    def test_an_off_bin_mark_under_our_own_echo_still_takes_300(self):
+        # Codex 1524: 2227.5 Hz with our echo at -9 dB stayed at V.22 with 5 Hz-wide bins of 2220-2230 Hz.
+        chain = self.run_tone(tone_from_s=0.0, hz=2227.5, echo_db=-9)
+        self.assertEqual(chain.kind, "b103")
 
     def test_the_v22_test_hook_mutes_the_transmitter(self):
         os.environ["V22_TEST_MUTE_TX"] = "1"

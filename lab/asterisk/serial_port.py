@@ -221,19 +221,29 @@ class PtySerial:
         self._open = False
         self._pending = bytearray()
         self._next_probe = 0.0
+        self._probe_polled = False
         self._link = link
         if link:
             os.symlink(self.name, link)
 
     def fds(self):
         if self._open or time.monotonic() >= self._next_probe:
+            self._probe_polled = not self._open
             return [self.master]
+        self._probe_polled = False
         return []
 
     def service(self, readable, writable=()):
         if self.master in writable:
             self._flush()
-        probing = not self._open and time.monotonic() >= self._next_probe
+        # Only a select that actually watched the master can show that its EIO
+        # has gone. If the probe came due after fds() left the master out, the
+        # master is missing from `readable` because nobody asked, not because a
+        # terminal opened the port; counting that as open made the next real
+        # probe report a DTR drop, which hung up calls dialled from the
+        # dashboard with no terminal attached (demo finding 3).
+        probing = not self._open and self._probe_polled
+        self._probe_polled = False
         if probing:
             self._next_probe = time.monotonic() + 0.1
             if self.master not in readable:

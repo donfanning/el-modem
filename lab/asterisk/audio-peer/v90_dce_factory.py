@@ -192,7 +192,9 @@ def install_v90_digital_answerer(chain_options: dict, *, tx_role: str,
         raise ValueError(
             "V.90 profile phase2_l2_echo_tolerance_samples must be an integer in 0..80")
     l2_echo_policy = configured.get(
-        "phase2_l2_echo_window_policy", "require")
+        # V.90 9.2.1.1.7: the digital modem receives its L2 echo "for a period of time not to exceed 550 ms plus a
+        # round-trip delay"; with no echo on a digital path it proceeds when the window ends (as the analogue side).
+        "phase2_l2_echo_window_policy", "advance-after-window")
     if l2_echo_policy not in ("require", "advance-after-window", "on-tone-a"):
         raise ValueError(
             "V.90 profile phase2_l2_echo_window_policy must be "
@@ -336,7 +338,8 @@ def install_v90_analogue_caller(chain_options: dict, *, tx_role: str,
         raise ValueError("V.90 caller profile cannot override existing V.8 PCM availability")
     if not isinstance(profile, Mapping):
         raise TypeError("v90_analogue_caller must be a profile mapping")
-    from v90_analogue_caller_engine import build_v90_analogue_caller_engine
+    from v90_analogue_caller_engine import (DEFAULT_LATE_L2_ECHO_POLICY,
+                                            build_v90_analogue_caller_engine)
     from v90_info_reference import build_info1a_v90
 
     required = {"info0a_fields", "info1a_fields", "nominal_peak", "probe_rms"}
@@ -376,7 +379,7 @@ def install_v90_analogue_caller(chain_options: dict, *, tx_role: str,
         recovery = configured.get("v92_v42_compression_recovery", False)
         if type(recovery) is not bool:
             raise ValueError("v92_v42_compression_recovery must be boolean")
-    late_l2_echo_policy = profile.get("phase2_late_l2_echo_policy", "fail")
+    late_l2_echo_policy = profile.get("phase2_late_l2_echo_policy", DEFAULT_LATE_L2_ECHO_POLICY)
     if late_l2_echo_policy not in (
             "fail", "bounded", "continue", "advance-after-window"):
         raise ValueError(

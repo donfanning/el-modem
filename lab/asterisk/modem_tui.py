@@ -409,16 +409,19 @@ class TerminalScreen(Screen):
 
 
 class DialPrompt(ModalScreen):
-    """F2: one line for the number, Enter dials, Esc cancels."""
+    """F2: one line for the number, Enter dials, Esc cancels. The last number is offered as the placeholder and
+    Enter on an empty line redials it. It used to be pre-filled, and typing appended to it, so "105" became the last
+    PSTN number with 105 on the end."""
     BINDINGS=[Binding('escape','cancel','Cancel')]
     def __init__(self,number,callback):super().__init__();self.number=number;self.callback=callback
     def compose(self):
         with Vertical(id='dial-window'):
             yield Static('DIAL  number, then Enter; Esc cancels',id='dial-title')
-            yield Input(self.number,id='dial-number',placeholder='number or extension')
+            hint=f'Enter alone redials {self.number}' if self.number else 'number or extension'
+            yield Input('',id='dial-number',placeholder=hint)
     def on_mount(self):self.query_one('#dial-number',Input).focus()
     def on_input_submitted(self,event):
-        number=event.value.strip()
+        number=event.value.strip() or self.number
         self.dismiss()
         if number:self.callback(number)
     def action_cancel(self):self.dismiss()

@@ -37,7 +37,7 @@ def is_native(name,data):
 
 def project_license_notice(name, license_expression, project_root):
     """Locate the repository license for the packaged project-owned extension."""
-    if name.lower() == 'el-modem-iax' and license_expression == 'GPL-3.0-or-later':
+    if name.lower() == 'el-modem-iax' and license_expression == 'AGPL-3.0-or-later':
         path = project_root / 'LICENSE'
         if path.is_file():
             return path
@@ -89,7 +89,7 @@ def inventory(executable,output,lineage=None):
                 relative=Path(component)/Path(*[re.sub(r'[^A-Za-z0-9._-]','_',part) for part in Path(file).parts if part not in ('..','.')])
                 notice(path,name,relative);paths.append(str(Path('licenses')/relative))
         # maturin's wheel metadata currently contains the SPDX expression but
-        # not a license file. The extension is this repository's own GPL
+        # not a license file. The extension is this repository's own AGPL
         # component, so retain the exact project license alongside the
         # installed distribution record rather than report a false missing
         # notice (or silently treating the metadata string as the notice).
@@ -97,7 +97,7 @@ def inventory(executable,output,lineage=None):
             project_license = project_license_notice(
                 name, dist.metadata.get('License-Expression'), Path(__file__).resolve().parents[1])
             if project_license is not None:
-                relative = Path('el-modem-iax') / 'GPL-3.0.txt'
+                relative = Path('el-modem-iax') / 'AGPL-3.0.txt'
                 notice(project_license, name, relative)
                 paths.append(str(Path('licenses') / relative))
         records.append(dict(name=name,version=dist.version,license_expression=dist.metadata.get('License-Expression'),declared_license=dist.metadata.get('License'),notices=paths))

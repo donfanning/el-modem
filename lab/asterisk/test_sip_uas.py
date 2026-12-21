@@ -3,12 +3,15 @@
 
 import socket
 import threading
+import time
 import unittest
 from unittest.mock import Mock
 import uuid
 
 from modem_dce import AtDce
-from sip_uas import SipIncomingCallServer, parse_caller, parse_message, parse_remote_audio
+from sip_uac import SipOriginateCall
+from sip_uas import (SipIncomingCallServer, SipInvite, header_tag, parse_caller, parse_cseq, parse_message,
+                     parse_remote_audio)
 
 
 class SipIncomingCallTests(unittest.TestCase):
@@ -234,6 +237,198 @@ class SipIncomingCallTests(unittest.TestCase):
         self.assertEqual(bye_status, "SIP/2.0 200 OK")
         self.assertEqual(self.dce.take_notifications(), b"\r\nNO CARRIER\r\n")
         self.assertFalse(self.dce.online)
+
+
+    def test_unacknowledged_answer_is_retransmitted_then_ended(self) -> None:
+        # A caller that gives up after our 200 OK never sends ACK. Retransmit
+        # the 200 OK, then end the call with BYE and report NO CARRIER; the
+        # modem must not go on ringing and answering a call that is gone.
+        self.server.ack_timeout_s = 1.6
+        self.client.sendto(self._invite(), self.target)
+        while not self.dce.incoming_ringing:
+            self._recv()
+        self.dce.take_notifications()
+        answer_result: list[bytes] = []
+        answer_thread = threading.Thread(target=lambda: answer_result.append(self.dce.feed(b"ATA\r")))
+        answer_thread.start()
+        oks = 0
+        bye = False
+        self.client.settimeout(4.0)
+        try:
+            while not bye:
+                data, _ = self.client.recvfrom(65535)
+                if data.startswith(b"SIP/2.0 200"):
+                    oks += 1
+                elif data.startswith(b"BYE "):
+                    bye = True
+        except socket.timeout:
+            pass
+        answer_thread.join(timeout=3)
+        self.assertFalse(answer_thread.is_alive())
+        self.assertGreaterEqual(oks, 2, "200 OK was not retransmitted")
+        self.assertTrue(bye, "no BYE after the ACK timeout")
+        self.assertFalse(self.dce.online)
+        self.assertFalse(self.dce.incoming_ringing)
+        self.assertIn(b"NO CARRIER", self.dce.take_notifications())
+
+
+    def test_failed_bye_after_ack_timeout_still_ends_the_call_once(self) -> None:
+        self.server.ack_timeout_s = 0.6
+        self.server.ack_retransmit_s = 0.2
+        self.server._send_in_dialog = Mock(side_effect=OSError("network is unreachable"))
+        hangups = []
+        original = self.server.on_hangup
+        self.server.on_hangup = lambda: (hangups.append(True), original())
+        self.client.sendto(self._invite(), self.target)
+        while not self.dce.incoming_ringing:
+            self._recv()
+        self.dce.take_notifications()
+        self.assertFalse(self.server.answer())
+        self.assertEqual(len(hangups), 1)
+        self.assertIsNone(self.server._invite)
+        self.assertFalse(self.dce.incoming_ringing)
+        self.assertIn(b"NO CARRIER", self.dce.take_notifications())
+
+
+class PairedLossTests(unittest.TestCase):
+    """El-Modem calling El-Modem over SIP through a relay that loses one datagram."""
+
+    @staticmethod
+    def _free_udp_port() -> int:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        return port
+
+    def _call_through_relay(self, drop, prepare=None) -> dict:
+        counts = {"200": 0, "ACK": 0, "dropped": 0}
+        relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        relay.bind(("127.0.0.1", 0))
+        relay.settimeout(0.05)
+        caller_port = self._free_udp_port()
+        ringing = threading.Event()
+        server = SipIncomingCallServer("127.0.0.1", 0, "127.0.0.1", 16100,
+                                       ringing.set, lambda: None, lambda: None, ring_interval=0.2)
+        server.ack_retransmit_s = 0.1
+        server.ack_timeout_s = 2.0
+        server.start()
+        server_addr = ("127.0.0.1", server._socket.getsockname()[1])
+        stop = threading.Event()
+
+        def run_relay() -> None:
+            while not stop.is_set():
+                try:
+                    data, source = relay.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                first = data.split(b"\r\n", 1)[0]
+                if first.startswith(b"SIP/2.0 200") and b"INVITE" in data.split(b"CSeq:", 1)[-1][:20]:
+                    counts["200"] += 1
+                if first.startswith(b"ACK "):
+                    counts["ACK"] += 1
+                if drop(first, counts):
+                    counts["dropped"] += 1
+                    continue
+                relay.sendto(data, server_addr if source[1] == caller_port else ("127.0.0.1", caller_port))
+
+        connected: list = []
+        hung_up: list = []
+        failed: list = []
+        call = SipOriginateCall("127.0.0.1", caller_port, "127.0.0.1", relay.getsockname()[1],
+                                "127.0.0.1", 16200, connected.append, failed.append,
+                                lambda: hung_up.append(True))
+        if prepare is not None:
+            prepare(call)
+        threads = [threading.Thread(target=run_relay, daemon=True),
+                   threading.Thread(target=call.dial, args=("202",), daemon=True)]
+        try:
+            for thread in threads:
+                thread.start()
+            self.assertTrue(ringing.wait(3), "the answerer never saw the INVITE")
+            counts["answered"] = server.answer()
+            time.sleep(0.5)                         # let any late retransmission land
+            counts["connected"] = len(connected)
+            counts["hung_up"] = len(hung_up)
+            counts["failed"] = list(failed)
+        finally:
+            call.hangup()
+            stop.set()
+            threads[1].join(timeout=3)
+            server.close()
+            relay.close()
+        return counts
+
+    def test_lost_200_ok_is_retransmitted(self) -> None:
+        counts = self._call_through_relay(
+            lambda first, c: first.startswith(b"SIP/2.0 200") and c["200"] == 1)
+        self.assertEqual(counts["dropped"], 1)
+        self.assertTrue(counts["answered"])
+        self.assertEqual((counts["connected"], counts["hung_up"], counts["failed"]), (1, 0, []))
+        self.assertGreaterEqual(counts["200"], 2)
+
+    def test_lost_ack_is_resent_for_the_repeated_200_ok(self) -> None:
+        counts = self._call_through_relay(lambda first, c: first.startswith(b"ACK ") and c["ACK"] == 1)
+        self.assertEqual(counts["dropped"], 1)
+        self.assertTrue(counts["answered"], "the answerer gave up although the caller re-ACKed")
+        self.assertEqual((counts["connected"], counts["hung_up"], counts["failed"]), (1, 0, []))
+        self.assertGreaterEqual(counts["ACK"], 2)
+
+
+    def test_failed_re_ack_keeps_listening_and_the_next_one_recovers(self) -> None:
+        def prepare(call) -> None:
+            original = call._send_ack
+            sends = []
+            def flaky(sock, dialog, with_route):
+                sends.append(True)
+                if len(sends) == 2:                      # the first re-ACK fails to send
+                    raise OSError("network is unreachable")
+                original(sock, dialog, with_route)
+            call._send_ack = flaky
+        counts = self._call_through_relay(
+            lambda first, c: first.startswith(b"ACK ") and c["ACK"] == 1, prepare)
+        self.assertTrue(counts["answered"])
+        self.assertEqual((counts["connected"], counts["hung_up"], counts["failed"]), (1, 0, []))
+
+
+class DialogMatchingTests(unittest.TestCase):
+    def test_tag_and_cseq_parsing_follow_the_grammar(self) -> None:
+        self.assertEqual(header_tag("<sip:a@b>;TAG=AbC1"), "AbC1")
+        self.assertEqual(header_tag("<sip:a@b> ; tag = xY9 ;foo=1"), "xY9")
+        self.assertEqual(header_tag("<sip:a@b;tag=inside>"), "", "a URI parameter is not the header's tag")
+        self.assertEqual(header_tag("<sip:a@b>"), "")
+        self.assertEqual(header_tag("sip:a@b;tag=bare"), "bare")
+        self.assertEqual(parse_cseq("1\tACK"), ("1", "ACK"))
+        self.assertEqual(parse_cseq("  01   invite "), ("1", "INVITE"))
+        self.assertEqual(parse_cseq("1"), ("", ""))
+        self.assertEqual(parse_cseq("x ACK"), ("", ""))
+
+    def test_ack_must_be_an_ack_for_the_answered_invite(self) -> None:
+        server = SipIncomingCallServer("127.0.0.1", 0, "127.0.0.1", 16000, lambda: None, lambda: None, lambda: None)
+        invite = SipInvite(("127.0.0.1", 5060),
+                           {"call-id": "c1", "from": "<sip:caller@x>;tag=F1", "cseq": "7 INVITE",
+                            "to": "<sip:modem@y>"}, "sip:modem@y", "")
+        invite.to_tag = "T1"
+        server._invite = invite
+
+        def ack(**changes) -> bool:
+            invite.acked.clear()
+            headers = {"call-id": "c1", "from": "<sip:caller@x>;TAG=F1", "to": "<sip:modem@y> ; tag = T1",
+                       "cseq": "7\tACK"}
+            headers.update(changes)
+            server._handle_ack(headers)
+            return invite.acked.is_set()
+
+        self.assertFalse(ack(), "ACK accepted before we answered")
+        invite.answered = True
+        self.assertTrue(ack())
+        self.assertFalse(ack(cseq="7 BYE"))
+        self.assertFalse(ack(cseq="8 ACK"))
+        self.assertFalse(ack(to="<sip:modem@y>;tag=t1"), "tag values are case-sensitive")
+        self.assertFalse(ack(**{"from": "<sip:caller@x>;tag=F2"}))
+        self.assertFalse(ack(**{"call-id": "c2"}))
 
 
 class WindowsUdpListenerTests(unittest.TestCase):

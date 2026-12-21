@@ -20,10 +20,12 @@ from v34_retrain_budget import RetrainBudget, observe as observe_retrain_budget
 from call_ladder import ladder_of
 
 FS = 8000
+from v34_cycles import TrainingCycles
 SETUP_TIMEOUT = 90.0                                        # seconds from the start to data mode
 
 
 class V34Modem(V42Layer):
+    v42_physical_establishment_recovery = True
     is_v32 = False
     is_v34 = True
     capture_detect_bits = False
@@ -41,6 +43,7 @@ class V34Modem(V42Layer):
         syms = os.environ.get("V34_SYMS")
         self.fs = fs
         self.debug = debug
+        self._rtp_media_timing = os.environ.get("V34_RTP_MEDIA_TIMING", "0") == "1"
         self.events: list[tuple[float, str]] = []
         self._ev_seen = 0
         self._caller_args = dict(rms=rms, data_rate=rate, min_data_rate=min_data_rate,
@@ -55,6 +58,7 @@ class V34Modem(V42Layer):
         self._retraining = False
         self._retrain_t0 = 0
         self.caller = self._new_caller()
+        self._cycles = TrainingCycles()                     # what each training cycle sent and where it stopped
         self._v8 = V8Negotiator(True, modulations=V8_MOD_V34, protocols=v8_protocols)
         self._v8_mod_v34 = V8_MOD_V34
         self._phase = "v8"                                  # v8 -> p2 (V34Caller) -> failed
@@ -65,7 +69,6 @@ class V34Modem(V42Layer):
         self.rx_bit_rate = 0
         self._t = 0
         self._rx_power = 0.0
-        self._rtp_media_timing = os.environ.get("V34_RTP_MEDIA_TIMING", "0") == "1"
         self._rx_media_deadline: float | None = None
         self._tx_media_deadline: float | None = None
         self._plain_bits: deque[int] = deque()
@@ -100,6 +103,12 @@ class V34Modem(V42Layer):
         self._rate_epoch_seen = 0
         old = getattr(self, "caller", None)
         caller = V34Caller(**self._caller_args)
+        # The media path's measured packet gap, for the carrier watch's loss hold (v34_carrier).
+        caller._path_max_gap = self._path_max_gap_samples
+        # First-B media timing is a production requirement. Other optional
+        # Phase-2 media timing paths keep their existing opt-in policy.
+        caller._first_b_only_media_timing = not self._rtp_media_timing
+        caller._trn_measured.update(getattr(old, "_trn_measured", {}))      # what this call's TRNs measured
         if getattr(old, "_rx_p4_max", 16) == 4:
             caller._rx_p4_max = 4          # a 16-point MP failed to decode in this call: keep asking for 4 points
         rates=getattr(self,'_rate_fallback_rates',None)
@@ -113,6 +122,8 @@ class V34Modem(V42Layer):
         self.receive_dsp = configured(caller)
         caller.bit_sink = self._bit_sink
         self._ev_seen = 0
+        from v34_evidence import attach
+        attach(self, caller, "call")
         return caller
 
     def begin_v90_v34_fallback(self, info1a: dict) -> None:
@@ -131,15 +142,21 @@ class V34Modem(V42Layer):
     RETRAIN_MAX = 2                                          # retrains before sustained qualified LAPM recovery
     RETRAIN_TIMEOUT = 45.0                                   # seconds for a retrain to reach data mode again
 
+    def _path_max_gap_samples(self):
+        """Longest packet-arrival gap the DCE has measured on this call's media path, in samples (None unmeasured)."""
+        m = getattr(self, 'call_measurements', None)
+        gap = getattr(m, 'max_gap', None) if m is not None else None
+        return None if not gap else gap * self.fs
+
     def _carrier_stream_lost(self) -> None:
-        """The freeze guard saw the receive stream lost for longer than V34_FREEZE_LIMIT_S (default 1 s): initiate a retrain
+        """The peer's signal is gone (v34_carrier's measured carrier watch, or the opt-in freeze guard): initiate a retrain
         (V.34 11.5.1.1) with a fresh caller under the unchanged V.42 layer, or end the call if retraining is off or used up.
         ``connected`` stays True through the retrain, as a real modem's DCD does, so the host does not see a carrier loss; V.42
         retransmits what the gap cost. V34_FREEZE_RETRAIN=0 turns the retrain off."""
         if (os.environ.get("V34_FREEZE_RETRAIN", "1") == "0"
                 or self._ladder.admit_retrain("carrier stream lost", t=self._t / self.fs) is None):
             self._fail("carrier stream lost for longer than the limit" +
-                       ("" if self._retrains == 0 else f" (after {self._retrains} retrains)"))
+                       ("" if self._retrains == 0 else f" (after {self._retrains} retrains)"), kind="carrier-lost")
             return
         self._retrains += 1
         self._retrain_counts['automatic_started'] += 1
@@ -152,8 +169,11 @@ class V34Modem(V42Layer):
         """Phase 4 broke after the answerer's MP (its MP'/E never decoded): retrain (11.5.1.1) from a fresh caller rather
         than wait out the connect timeout. Shares RETRAIN_MAX with the other retrains, and may start while a retrain is
         in progress, since that is where a broken phase 4 happens."""
+        from v34_evidence import emit
+        emit(getattr(self, "caller", self), "recovery-decision", initiator="local", condition=why, action="_phase4_stall_retrain")
+        self.p4_stall_seen = True                            # Phase 4 broke on the far end's side at least once
         if self._ladder.admit_retrain(why, t=self._t / self.fs) is None:
-            self._fail(f"{why} (after {self._retrains} retrains)")
+            self._fail(f"{why} (after {self._retrains} retrains)", kind="phase4-stall")
             return
         self._retrains += 1
         self._retrain_counts['automatic_started'] += 1
@@ -169,12 +189,14 @@ class V34Modem(V42Layer):
         loss burst or a bad equalizer fit during the first training costs one retrain, not the call. Shares the RETRAIN_MAX
         budget with the other retrains; works before the first connect too (the retrain then completes as the connect).
         dialup.world 2026-11-23 (0404b): MP agreed 33600, then B1 errors=122 after a lost RTP packet in its TRN, and we hung up."""
+        from v34_evidence import emit
+        emit(getattr(self, "caller", self), "recovery-decision", initiator="local", condition=why, action="_b1_retrain")
         import v34_rate_select
         stepping = self._step_down_receive()
         # A retrain that lowers the rate always makes progress, so a few run beyond the shared budget.
         if self._ladder.admit_retrain(why, t=self._t / self.fs, lowers_rate=bool(stepping),
                                       max_stepdowns=v34_rate_select.B1_STEPDOWNS) is None:
-            self._fail(f"{why} (after {self._retrains} retrains)")
+            self._fail(f"{why} (after {self._retrains} retrains)", kind="b1-qualification")
             return
         self._retrains += 1
         self._retrain_counts['automatic_started'] += 1
@@ -210,7 +232,7 @@ class V34Modem(V42Layer):
         if not self.connected or self._retraining:
             raise RuntimeError('not in connected data mode')
         if self._ladder.admit_retrain(reason, t=self._t / self.fs) is None:
-            self._fail(f'{reason} (after {self._retrains} retrains)')
+            self._fail(f'{reason} (after {self._retrains} retrains)', kind="retrain-budget")
             return
         self._retrains += 1
         self._retrain_counts['local_started'] += 1
@@ -231,10 +253,12 @@ class V34Modem(V42Layer):
     def _answerer_retrain(self) -> None:
         """The answerer started a retrain with tone A (11.5.2.1): answer it with silence then tone B (11.5.1.2) from a fresh caller,
         under the unchanged V.42 layer. Shares the RETRAIN_MAX budget with the lost-stream retrain."""
+        from v34_evidence import emit
+        emit(getattr(self, "caller", self), "recovery-decision", initiator="peer", condition="answerer tone A detected", action="respond")
         how = self._ladder.admit_retrain("answerer initiated a retrain", t=self._t / self.fs,
                                          peer_after_stable=self._peer_retrain_after_stable_data())
         if how is None:
-            self._fail(f"answerer retrained again (after {self._retrains} retrains)")
+            self._fail(f"answerer retrained again (after {self._retrains} retrains)", kind="peer-retrain-loop")
             return
         if how == "stable":
             self._ev(f"answerer retrained again after {(self._t - self._retrain_done_t) / self.fs:.1f} s of data mode "
@@ -278,6 +302,15 @@ class V34Modem(V42Layer):
     def feed_bytes(self, data: bytes) -> None:
         self.v42_feed_bytes(data)
 
+    @property
+    def v42_peer_left_renegotiation(self) -> bool:
+        """V.42 may ask for a connected rate exchange (11.6) only where this call runs them (V34_CONNECTED_RATE)."""
+        return bool(getattr(getattr(self, 'caller', None), '_connected_rate_enabled', False))
+
+    def v42_rate_exchange_active(self) -> bool:
+        rate = getattr(getattr(self, 'caller', None), '_connected_rate', None)
+        return getattr(rate, 'exchange', None) is not None
+
     def request_rate_change(self, cap=None, *, resync=False, rates=None):
         from v34_rate_live import request
         request(self.caller, 'call', cap, resync=resync, rates=rates)
@@ -306,8 +339,25 @@ class V34Modem(V42Layer):
         self._rx_plain += self.v42_rx_bits(bits)
 
     # -- audio ---------------------------------------------------------------------------------------
+    @property
+    def training_restarts(self) -> int:
+        """Training restarts so far: this wrapper's retrains plus the current core's INFO1 retries (each a §11.5
+        retrain answered during startup). The DCE restarts its connect deadline when this rises, as it does for V.32
+        and V.90. Without it, a V.34 call that retrained twice was cut off by the 45 s deadline 2.4 s after reaching
+        data mode (Particles BBS, 2026-12-08). The core is replaced on each wrapper retrain, so the sum can fall back;
+        the DCE only acts on increases."""
+        core = getattr(self, "caller", None)
+        return int(getattr(self, "_retrains", 0) or 0) + int(getattr(core, "_info1_retries", 0) or 0)
+
+    def set_v34_event_sink(self, sink):
+        """Install a per-call structured evidence callback, or None to disable."""
+        from v34_evidence import set_sink
+        set_sink(self, sink)
+
     def _ev(self, text: str) -> None:
         self.events.append((round(self._t / self.fs, 3), text))
+        from v34_evidence import semantic
+        semantic(getattr(self, "caller", self), text)
 
     def _sync_events(self) -> None:
         ev = self.caller.events
@@ -333,11 +383,11 @@ class V34Modem(V42Layer):
 
     def set_tx_media_deadline(self, deadline: float) -> None:
         """Set the scheduled media time of the next transmit block."""
-        self._tx_media_deadline = float(deadline) if self._rtp_media_timing else None
+        self._tx_media_deadline = float(deadline)
 
     def set_rx_media_deadline(self, deadline: float) -> None:
         """Set the first-sample media time of the next received block."""
-        self._rx_media_deadline = float(deadline) if self._rtp_media_timing else None
+        self._rx_media_deadline = float(deadline)
 
     def note_concealed_rx(self, n: int) -> None:
         """The next ``feed_pcm`` chunk (``n`` samples) is the DCE's concealment of a lost RTP stretch, not received audio."""
@@ -356,14 +406,14 @@ class V34Modem(V42Layer):
             if self._v8.status == 2:
                 self._ev("V.8 complete: " + str(self._v8.result))
                 if not (int((self._v8.result or {}).get("modulations", 0)) & self._v8_mod_v34):
-                    self._fail("V.8: no common modulation (peer JM does not select V.34)")
+                    self._fail("V.8: no common modulation (peer JM does not select V.34)", kind="v8")
                     self._rx_media_deadline = None
                     return b""
                 self._phase = "p2"
                 self.caller.rx_t = 0
                 self.caller.t = 0
             elif self._v8.status in (3, 4) or self._t / self.fs > SETUP_TIMEOUT:
-                self._fail("V.8 failed")
+                self._fail("V.8 failed", kind="v8")
             # The V.8 block cannot anchor the fresh phase-2 sample counters.
             self._rx_media_deadline = None
             return b""
@@ -380,8 +430,12 @@ class V34Modem(V42Layer):
                 self._rate_epoch_seen = epoch
                 self.bit_rate, self.rx_bit_rate = self.caller.data_rate, self.caller.rx_rate
                 self.set_v42_rate(self.bit_rate)
+                self.v42_restart_establishment()
                 self._ev(f'connected rate changed: tx={self.bit_rate} rx={self.rx_bit_rate}')
             reason = getattr(self.caller, '_rate_retrain_reason', None)
+            if reason and getattr(self.caller, '_rate_cleardown', False):
+                self._fail('far end cleared down the connection (V.34 11.7): ' + reason, kind='cleardown')
+                return b''
             if reason and not self._retraining:
                 self.request_retrain('connected rate failed: ' + reason)
                 return b''
@@ -396,13 +450,17 @@ class V34Modem(V42Layer):
                 if self._phase == "failed":
                     return b""
             if self.caller.failed_reason:
-                self._fail(self.caller.failed_reason)
+                self._fail(self.caller.failed_reason, kind=getattr(self.caller, "failure_kind", None) or "training-failed")
                 return b""
             if self.caller.answerer_retrain and not self._retraining:
                 self._answerer_retrain()
                 if self._phase == "failed":
                     return b""
             if self.state == "data" and not self._retraining:
+                if self.v42_recover_peer_left():
+                    return b''
+                if self.v42_recover_establishment():
+                    return b''
                 lost = self.v42_receive_lost()
                 if lost:
                     self.request_retrain(lost)
@@ -419,23 +477,47 @@ class V34Modem(V42Layer):
                     self.bit_rate = self.caller.data_rate
                     self.rx_bit_rate = self.caller.rx_rate
                     self.set_v42_rate(self.bit_rate)
+                    self.v42_restart_establishment()
                     self._ev(f"retrain complete: data mode again at {self.bit_rate} bit/s")
                 elif (self._t - self._retrain_t0) / self.fs > self.RETRAIN_TIMEOUT:
-                    self._fail(f"retrain did not reach data mode within {self.RETRAIN_TIMEOUT:g} s")
+                    self._fail(f"retrain did not reach data mode within {self.RETRAIN_TIMEOUT:g} s", kind="retrain-timeout")
                     return b""
             if self.caller.stage == "data" and getattr(self.caller, "_rx_state", None) is not None and self.state != "data":
                 self.state = "data"
                 self.bit_rate = self.caller.data_rate
                 self.rx_bit_rate = self.caller.rx_rate
+                self.reached_data = True
                 self._ev(f"connected at {self.bit_rate} bit/s")
             elif self.state != "data" and self._t / self.fs > SETUP_TIMEOUT:
-                self._fail("start-up timed out")
+                self._fail("start-up timed out", kind="startup-timeout")
+        if self._phase != "failed" and self._cycles.observe(self.caller, self._retrains):
+            same = self._cycles.repeated()
+            if same is not None:
+                # The same INFO1c, stopped at the same stage: another cycle would run the same experiment again.
+                self._fail(f"training repeated without change: stopped at {same['stage']} again after sending "
+                           f"the same INFO1c (cycle {len(self._cycles.cycles)})", kind="training-repeated")
         out = bytes(self._rx_plain) + self.v42_read()
         self._rx_plain.clear()
         observe_retrain_budget(self, self.caller, len(x), out, concealed=bool(concealed))
         return out
 
-    def _fail(self, why: str) -> None:
+    # Typed ends of a V.34 start-up that say the modulation itself did not train with this far end (TODO item 15):
+    # an automode caller may then try the other modulations the far end's JM offered, on a new call.
+    TRAINING_FAILURE_KINDS = frozenset({
+        "training-repeated", "training-failed", "phase4-no-mp", "phase4-mp-changed", "phase4-mp-unusable",
+        "phase4-stall", "b1-qualification", "startup-timeout", "retrain-timeout", "peer-retrain-loop",
+        "info1c-no-projection", "unsupported-symbol-rate"})
+
+    @property
+    def training_failed(self) -> bool:
+        """This V.34 start-up ended before data mode for a reason about V.34 training (TRAINING_FAILURE_KINDS)."""
+        return (self._phase == "failed" and not getattr(self, "reached_data", False)
+                and getattr(self, "failure_kind", None) in self.TRAINING_FAILURE_KINDS)
+
+    def _fail(self, why: str, kind: str | None = None) -> None:
+        self.failure_kind = kind
+        if self._v42_establishment_request is not None:
+            self.v42_mode = 'lost'
         self._ladder.clear_down(why, t=self._t / self.fs)
         if self._retraining:
             self._retrain_counts['failed'] += 1

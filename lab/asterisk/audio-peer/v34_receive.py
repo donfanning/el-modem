@@ -132,6 +132,66 @@ def calibrate(observed, linear, nonlinear, *, fit_indices=None):
     return g,e,nmse,ref
 
 
+def _align_wide_b1(eq, windows, centers, phase, freq, prior, receiver):
+    """Fit one static sample offset, preserving the TRN filter and clock rate.
+
+    Project out complex gain before fitting delay. Use the same interpolator
+    as SymbolEq, including the absolute origin of its trimmed baseband. Never
+    search a different symbol or use qualification bits to select timing.
+    """
+    n = len(receiver.linear) // 2
+    if len(prior) < n:
+        return windows, 0.
+    offsets = (np.arange(len(prior)) - eq.span) * eq.R.spl / 2
+    positions = np.asarray(centers)[:, None] - getattr(eq.R, '_bb_origin', 0) + offsets
+    # A trimmed capture cannot support this fit. Avoid extrapolating either edge.
+    if positions.min() < 6 or positions.max() >= len(eq.R._z) - 7:
+        return windows, 0.
+    rotation = np.exp(-1j * (phase + freq * np.arange(len(windows))))[:, None]
+
+    def sample(delta, rows):
+        z = eq._interpolate((positions[rows] + delta).ravel())
+        return z.reshape(-1, len(prior)) * rotation[rows]
+
+    y = windows[:n] @ prior
+    x = receiver.linear[:n]
+    if receiver.profile.nonlinear:
+        try:
+            _, _, _, x = calibrate(y, x, True, fit_indices=np.arange(n))
+        except ValueError:
+            return windows, 0.
+    power = np.vdot(x, x).real
+
+    def residual(values):
+        return values - x * (np.vdot(x, values) / power)
+
+    # Same central difference as data-mode gradient timing. The linear
+    # estimate is local. Reject large steps rather than clipping to a limit.
+    fit = slice(0, n)
+    slope = residual((sample(.05, fit) - sample(-.05, fit)) @ prior / .1)
+    energy = np.vdot(slope, slope).real
+    error = residual(y)
+    if not energy > 0:
+        return windows, 0.
+    delta = float(-np.vdot(slope, error).real / energy)
+    if not 0 < abs(delta) <= .25:
+        return windows, 0.
+    # A single extra real parameter must pay for itself (BIC) and improve
+    # both quarters of the fit. No held-out rows enter either comparison.
+    aligned = sample(delta, fit)
+    new = aligned @ prior
+
+    def loss(values):
+        return abs(residual(values))**2 / max(np.vdot(values, values).real, 1e-30)
+
+    old_loss, new_loss = loss(y), loss(new)
+    if not (new_loss.sum() * (2*n)**(1/(2*n)) < old_loss.sum()
+            and all(new_loss[s].sum() < old_loss[s].sum()
+                    for s in (slice(None, n//2), slice(n//2, None)))):
+        return windows, 0.
+    return np.vstack((aligned, sample(delta, slice(n, None)))), delta
+
+
 def refine_taps(receiver, windows, observed, prior, *, fit_symbols=None,
                 ridge_scale=1e-4):
     """Refine equalizer taps against known B1 waveform observations.
@@ -720,12 +780,21 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         convention_policy=policy.label,boundary_offset=shift-margin,calibration_nmse=score,
         rate_candidates=len(profiles),state_candidates=len(states),boundary_candidates=len(policy.boundary_offsets))
     refined_h=None
+    timing_delta=0.
     stage_started = time.thread_time_ns() if timing_enabled else 0
     if score>1e-4:
         # Train taps on the calibration half only. Re-fit radial energy jointly
         # with the linear channel; a channel mismatch must not masquerade as
         # nonlinear expansion. Held-out windows are never used in the fit.
         W=windows[shift:shift+len(receiver.linear)]
+        if len(snapshot['h']) >= len(receiver.linear)//2:
+            W,timing_delta=_align_wide_b1(eq,W,centers[shift:shift+len(W)],
+                snapshot['phase']+(shift-margin)*snapshot['freq'],snapshot['freq'],snapshot['h'],receiver)
+            receiver.diagnostics['b1_timing_delta_samples']=timing_delta
+            if timing_delta:
+                observed=W@snapshot['h']
+                if getattr(engine,'_receive_trace',False):
+                    engine._b1_inputs.update(aligned_windows=W,timing_delta_samples=timing_delta)
         refined_score,refined_h=refine_taps(receiver,W,observed,snapshot['h'])
         observed=W@refined_h
         receiver.diagnostics['tap_calibration_nmse']=refined_score
@@ -781,6 +850,7 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         engine.failed_reason='B1 receive qualification failed'
         return False
     eq.h=(refined_h if refined_h is not None else eq.h)/g
+    eq.dt += timing_delta  # once, after restoring and advancing the frozen oscillator
     eq.begin_data_tracking(precoded=bool(any(receiver.h)))
     engine._decide=receiver.decide
     eq.adapt=True

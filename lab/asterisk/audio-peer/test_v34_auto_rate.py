@@ -52,6 +52,31 @@ class AutomaticRateTests(unittest.TestCase):
         for _ in range(8):self.observe(owner,policy,.1)
         self.assertEqual(owner.calls[-1],(5,dict(origin='automatic',rates=(33600,33600))))
 
+    def test_upward_trial_respects_latest_peer_receive_direction(self):
+        for role, attr, key in [('call','mp_ans','max_a2c'), ('answer','mp_call','max_c2a')]:
+            with self.subTest(role=role):
+                owner,policy=self.setup_policy(role=role,tx=24000,rx=31200)
+                peer=getattr(owner.rx,attr)
+                peer[key]=13
+                for _ in range(12): self.observe(owner,policy,.1)
+                self.assertEqual(owner.calls,[])
+                setattr(owner.rx,attr,dict(peer,**{key:14}))
+                self.observe(owner,policy,.1)
+                self.assertEqual(owner.calls,[(5,dict(origin='automatic',rates=(24000,33600)))])
+
+    def test_upward_trial_filters_peer_mask_and_symmetric_tx_limit(self):
+        owner,policy=self.setup_policy(tx=28800,rx=28800)
+        peer=owner.rx.mp_ans
+        peer['mask'] &= ~(1<<12)  # no 31200
+        peer['max_c2a']=12
+        self.assertEqual(policy._next_rx(owner.rx,1),33600)
+        owner.rx.negotiated=replace(owner.rx.negotiated,asymmetric=False)
+        self.assertIsNone(policy._next_rx(owner.rx,1))
+        peer['max_c2a']=13
+        self.assertIsNone(policy._next_rx(owner.rx,1))
+        peer['max_c2a']=14
+        self.assertEqual(policy._next_rx(owner.rx,1),33600)
+
     def setup_policy(self,**kw):
         owner=Owner(**kw)
         cfg=RatePolicyConfig(bad_seconds=.5,up_seconds=2.,trial_seconds=1.,cooldown_seconds=.2,
@@ -220,6 +245,34 @@ class MeasuredLadderTests(unittest.TestCase):
         owner, policy = self.setup()
         for _ in range(3): self.window(owner, policy, 0.001, ceiling=0.0011)
         self.assertEqual([c[0] for c in owner.calls], [1])
+
+    def test_every_window_and_the_request_leave_evidence_and_unmeasurable_is_unknown(self):
+        # Party Bowl Telnyx 2026-12-12: an "unmeasurable" retrain with no retained windows to explain it.
+        owner, policy = self.setup()
+        events = []
+        owner.rx._v34_event_sink = events.append
+        self.window(owner, policy, .5 * nmse_for(33600))
+        for _ in range(3): self.window(owner, policy, 0.001, ceiling=0.0011)
+        windows = [e['details'] for e in events if e['event'] == 'auto-rate-window']
+        self.assertEqual(len(windows), 3)                # the request (after bad_seconds) ends the reading
+        first, past = windows[0], windows[1]
+        self.assertTrue(first['measurable'])
+        self.assertGreaterEqual(first['supported_rate'], 33600)
+        self.assertIsNone(first['raw_estimate_rate'])
+        self.assertFalse(past['measurable'])
+        self.assertIsNone(past['supported_rate'])                # unknown, not a measured zero
+        self.assertIsNone(past['unfolded_nmse'])
+        self.assertEqual(past['decision_nmse'], 0.001)
+        self.assertEqual(past['decision_ceiling'], 0.0011)
+        self.assertTrue(past['poor'])
+        for key in ('now', 'mode', 'loaded', 'tx_rate', 'rx_rate', 'end_interval', 'symbols', 'path_cost_per_symbol',
+                    'hdlc_good', 'hdlc_bad', 'crc_bad', 'bad_seconds', 'good_seconds', 'policy_supports'):
+            self.assertIn(key, past)
+        requests = [e['details'] for e in events if e['event'] == 'auto-rate-request']
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]['parameter'], 1)
+        self.assertEqual(requests[0]['reason'], 'line worse than this constellation measures; retrain')
+        self.assertTrue(requests[0]['accepted'])
 
     def test_a_clean_line_under_the_current_rate_asks_nothing(self):
         owner, policy = self.setup(rx=33600)

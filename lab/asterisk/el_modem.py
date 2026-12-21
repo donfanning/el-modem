@@ -198,7 +198,9 @@ def main():
         for spec in supervisor.specs:
             if not spec.enabled: continue
             try: supervisor.start(spec.id)
-            except (OSError,ValueError) as exc: supervisor.states[spec.id]=dict(state='failed',error=str(exc),lights={})
+            except (OSError,ValueError) as exc:
+                supervisor.states[spec.id]=dict(state='failed',error=str(exc),lights={})
+                if a.headless: print(f'el-modem: {spec.id}: {exc}',file=sys.stderr,flush=True)
         if a.headless:
             import signal
             signal.signal(signal.SIGTERM,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
@@ -207,7 +209,9 @@ def main():
             while True:
                 supervisor.poll()
                 keeper.tick()
-                if not keeper.alive(): raise RuntimeError('no modem workers running')
+                if not keeper.alive():
+                    # Each modem's reason was already printed when it failed; exit plainly, not with a traceback.
+                    print('el-modem: no modem workers running',file=sys.stderr);raise SystemExit(1)
                 time.sleep(.05)
         else:
             from modem_tui import ModemApp

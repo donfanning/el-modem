@@ -8,7 +8,7 @@ import unittest
 
 ROOT=Path(__file__).parent
 BUNDLE=('driver/virtualserial2um.inf','driver/VirtualSerial2um.dll','elmodem-drvinst.exe','LICENSE-driver-MS-PL.txt',
-        'LICENSE-elmodem-drvinst-GPL-3.0.txt','PROTOCOL.md','README.md','SHA256SUMS')
+        'LICENSE-elmodem-drvinst-AGPL-3.0.txt','PROTOCOL.md','README.md','SHA256SUMS')
 
 
 def expand(compiler,iss,defines,folder,name):

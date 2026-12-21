@@ -9,6 +9,7 @@ V.34 answerer; the stages implemented so far are listed in ``stage``:
 
 from __future__ import annotations
 
+import pcm_slip
 import copy
 import math
 import os
@@ -22,12 +23,15 @@ from v34_echo import FarEchoCanceller
 import v34_data
 import v34_receive
 import v34_datarx
+import v34_carrier
+import v34_evidence
 import v34_negotiation
 import v34_mp
 import v34_rx
 import v34_viterbi
 import v34_tx
 import v34_rate_select
+from v34_transport import mark_lost, register_concealed_ranges
 
 FS = 8000
 WIN = 20                                                   # analysis window: 2.5 ms = 6 cycles of 2400 Hz
@@ -68,8 +72,34 @@ def l1_onset_by_spectrum(seg) -> int | None:
     need = (3 * span) // 4
     for m in hits:
         if m + span < n and sum(resid[m + q] > 0.4 * total[m + q] for q in range(1, span + 1)) >= need:
-            return int(m * L1_STEP + L1_WIN // 2)
+            onset = int(m * L1_STEP + L1_WIN // 2)
+            return onset if l1_repeats(seg[onset:]) else None
     return None
+
+
+L1_PERIOD = FS // 50                                      # 160 samples: Table 17's tones are all multiples of 50 Hz
+
+
+def l1_repeats(seg) -> bool:
+    """True when ``seg`` (from a candidate L1 onset) repeats every 20 ms, as L1 does on any linear channel.
+
+    The spectral onset only shows that energy outside 900/1200/1800/2400 Hz appeared. On a VoIP path the line can
+    go quiet instead (the answerer stops tone A) and the comfort noise or idle code that follows is broadband too:
+    Shurato's retrain took that for L1 and probed silence. Noise does not repeat; L1 does. The tones L1 leaves out are
+    removed first, and so is any DC offset (L1 has none; Shurato's idle line sat at +100), so a remnant of tone A,
+    the echo of our tone B or a constant (all periodic at 20 ms too) cannot pass.
+    More of what remains repeating than not decides; with fewer than two periods there is nothing to judge."""
+    seg = np.asarray(seg, dtype=float)
+    n = min(len(seg) - L1_PERIOD, 2 * L1_PERIOD)
+    if n < L1_PERIOD:
+        return False
+    t = np.arange(n + L1_PERIOD)
+    basis = np.column_stack([np.ones(len(t))] + [op(2 * math.pi * f * t / FS) for f in (2400.0, 1800.0, 1200.0, 900.0)
+                                                 for op in (np.cos, np.sin)])
+    x = seg[:n + L1_PERIOD]
+    x = x - basis @ np.linalg.lstsq(basis, x, rcond=None)[0]
+    a, b = x[:n], x[L1_PERIOD:]
+    return float(a @ b) > 0.5 * math.sqrt(float(a @ a) * float(b @ b)) + 1e-12
 L_TONES = {150: 0, 300: 180, 450: 0, 600: 0, 750: 0, 1050: 0, 1350: 0, 1500: 0, 1650: 180, 1950: 0, 2100: 0,
            2250: 180, 2550: 0, 2700: 180, 2850: 0, 3000: 180, 3150: 180, 3300: 180, 3450: 180, 3600: 0, 3750: 0}
 
@@ -262,6 +292,35 @@ P4_16PT_MAX_MSE = mp_clean_mse(16)
 # peer's TRN has already ended or this many symbols have passed (TRN may run 2000 ms, 11.4.1.1.2; this is ~260 ms).
 P4_MP_RATE_MAX_SYMBOLS = 896
 
+# Maximum wait for the answerer's Phase-4 TRN and its first MP. 11.4.1.2.2
+# bounds answerer TRN at 2000 ms plus round-trip delay. After that it sends MP;
+# allow one complete Type-1 MP frame to arrive before diagnosing no-MP. This
+# is measured from the first TRN symbol, not the inferred TRN-end estimate:
+# that estimate can be a false early transition while a peer is still sending
+# a clean TRN (Wizard's Rainbow, 2026-12-13).
+P4_ANSWER_TRN_MAX_S = 2.0
+P4_MP_TYPE1_BITS = 188
+
+
+def p4_no_mp_symbol_limit(baud: float, rtd_samples: int | None, constellation: int) -> int:
+    """Maximum TRN plus one Type-1 MP frame, counted from the first TRN symbol.
+
+    Phase4Receiver.idx starts at the first TRN symbol (its equalizer starts at
+    k_trn=16 after the acquired S-bar), so this is directly comparable with
+    len(rcv.idx). The caller must have a measured RTD before using this bound.
+    """
+    if baud <= 0:
+        raise ValueError("Phase-4 baud must be positive")
+    if rtd_samples is None:
+        raise ValueError("Phase-4 no-MP bound requires a measured round-trip delay")
+    if constellation not in (4, 16):
+        raise ValueError("Phase-4 constellation must be 4 or 16 points")
+    rtd_s = max(0, int(rtd_samples)) / FS
+    trn_symbols = math.ceil((P4_ANSWER_TRN_MAX_S + rtd_s) * baud)
+    bits_per_symbol = 4 if constellation == 16 else 2
+    mp_symbols = math.ceil(P4_MP_TYPE1_BITS / bits_per_symbol)
+    return trn_symbols + mp_symbols
+
 
 def _trn_rate_ready(rcv) -> bool:
     if not hasattr(rcv, "trn_rate_window"):
@@ -274,7 +333,7 @@ P4_TRN_SYMBOLS = 1500                                    # the caller's phase-4 
 
 
 def p4_stall_reason(*, got_ack: bool, e_sent: bool, b1_seen: bool, idle_samples: int, baud: float,
-                    rtd_samples: int | None, frames: int) -> str | None:
+                    rtd_samples: int | None, frames: int, peer: str = "answerer") -> str | None:
     """Why phase 4 has stalled after the answerer's MP, or None while it is still progressing.
 
     The answerer repeats MP back to back until it sends E, so a stream that stops decoding after its MP (no MP',
@@ -290,7 +349,7 @@ def p4_stall_reason(*, got_ack: bool, e_sent: bool, b1_seen: bool, idle_samples:
     if idle_samples <= bound:
         return None
     missing = waiting_for or "MP' or E"
-    return (f"answerer MP stream stopped decoding after {frames} frames without {missing} "
+    return (f"{peer} MP stream stopped decoding after {frames} frames without {missing} "
             f"({idle_samples / FS:.2f} s)")
 
 
@@ -329,6 +388,30 @@ def mp_acknowledged(frames) -> bool:
         elif f == "E" and seen:
             return True
     return seen
+
+
+def acquire_phase4(R, x, trn, channel, tried=None):
+    """Find the answerer's S-bar + TRN in ``x``: the first 200 TRN symbols tell it from anything else. 20 ms lost there
+    can take more than half of them at 3429 baud, and what is left is then too little to go by, so a search that failed
+    over lost audio is repeated on 400. TRN is at least 512T (11.4.1.2.1), and the caller has 700 in hand already.
+
+    Only if the audio was lost where the first search came closest, and once for each such place (``tried``): the caller
+    asks again every 100 ms, and a stretch already searched whole gives the same answer."""
+    def find(count):
+        return R.acquire(x, search=int(3.0 * FS), seq=np.concatenate([v34_tx.s_signal(16, True), trn[:count]]),
+                         min_metric=0.7, channel=channel, opening=16)
+
+    got = find(200)
+    near = getattr(R, "last_best", None)
+    if got is not None or near is None or not R.lost_within(near["lag"], 416 + 2 * R.LEAD):
+        return got
+    if len(x) < near["lag"] + (416 + 2 * R.LEAD) * R.spl:
+        return None                                     # not all of it is in yet
+    tried = set() if tried is None else tried
+    if near["lag"] in tried:
+        return None
+    tried.add(near["lag"])
+    return find(400)
 
 
 class V34Caller:
@@ -403,8 +486,12 @@ class V34Caller:
         self.l2_start_t = 1 << 60
         self.l2_planned_end_t = 1 << 60                           # tx sample at which the planned L2 ends
         self._b2_win = None                               # receive analysis window of the second tone B reversal
+        self._b2_emitted: tuple[float | None, int] | None = None   # (media time, rx sample) our second B reversal left
+        self._rerange_checked: float | None = None        # the last answerer reversal judged for re-ranging
         self._p3_j_at: int | None = None             # rx_t when the peer's J was first decoded
         self.info1a = None
+        self._p4_long_tried = set()                       # places acquire_phase4 has searched at length
+        self._trn_measured = {}                           # symbol rate -> receive rate (x2400) its TRN last measured
         self._concealed = []                              # (start sample, length) of concealed rx audio, in rx_t units
         self.l1_start = None
         self._probe_retries = 0
@@ -413,6 +500,14 @@ class V34Caller:
         self.e_sent = False
         self._tx_underrun_seen = 0
         self._tx_lock = threading.RLock()                  # the DCE's sender thread calls tx() while rx() splices the TX queue
+        self._callback_trace = None
+        if os.environ.get('V34_CALLBACK_TRACE') == '1':
+            from v34_evidence import CallbackTrace
+            try:
+                limit = int(os.environ.get('V34_CALLBACK_TRACE_MAX_RECORDS', '20000'))
+            except ValueError:
+                limit = 20000
+            self._callback_trace = CallbackTrace(self, limit)
         # Set when the handshake cannot continue (e.g. the peer picked a symbol rate we do not
         # implement). V34Modem reads this and fails the call; nothing else should advance.
         self.failed_reason: str | None = None
@@ -420,6 +515,8 @@ class V34Caller:
     # -- helpers ----------------------------------------------------------------------------------------------
     def _ev(self, text: str) -> None:
         self.events.append((self.rx_t, text))
+        from v34_evidence import semantic
+        semantic(self, text)
         if self._log:
             self._log(f"[{self.rx_t / FS:7.3f}s] {text}")
 
@@ -429,6 +526,15 @@ class V34Caller:
 
     # -- transmit ---------------------------------------------------------------------------------------------
     def tx(self, n: int) -> np.ndarray:
+        trace = getattr(self, '_callback_trace', None)
+        if trace is None:
+            return self._tx_callback(n)
+        with trace.scope('tx', n):
+            return self._tx_callback(n)
+
+    def _tx_callback(self, n: int) -> np.ndarray:
+        work = getattr(self,'_info1c_work',None) if self.stage=='info1c_preparing' else None
+        started = time.perf_counter() if work is not None else None
         with self._tx_lock:
             out = self._tx_locked(n)
             u = getattr(self._qam, 'underrun_symbols', 0) if getattr(self, '_qam', None) is not None else 0
@@ -437,6 +543,8 @@ class V34Caller:
                 self._tx_underrun_seen = u
             if self._ec is not None:
                 self._ec.push_tx(out)
+            if work is not None:
+                work.record_tx(time.perf_counter()-started,n)
             return out
 
     def _tx_locked(self, n: int) -> np.ndarray:
@@ -542,9 +650,19 @@ class V34Caller:
             self._ev(f'answerer sent tone A for {self._tone_a_run / FS * 1000:.0f} ms in data mode: it initiated a retrain (11.5.2.1)')
 
     def rx(self, x) -> None:
+        trace = getattr(self, '_callback_trace', None)
+        if trace is None:
+            return self._rx_callback(x)
+        with trace.scope('rx', len(x)):
+            return self._rx_callback(x)
+
+    def _rx_callback(self, x) -> None:
+        # Preparation shares this callback with filtering and tone analysis;
+        # account for that service before spending its work allowance.
+        startup_started = time.perf_counter() if self.stage == 'info1c_preparing' else None
         x = np.asarray(x, dtype=float)
         if self._ec is not None:
-            x = self._ec.process(x, self.rx_t)
+            x = self._ec.process(x, self.rx_t, data=self if getattr(self, "_rx_state", None) is not None else None)
         if self._freeze is not None and getattr(self, '_rx_state', None) is not None:
             x = self._freeze.filter(x, self.rx_t)
             event, self._freeze.pending_event = self._freeze.pending_event, None
@@ -556,6 +674,10 @@ class V34Caller:
                     >= float(os.environ.get('V34_FREEZE_LIMIT_S', '1.0')) * FS):
                 self.lost_too_long = True
                 self._ev(f'carrier stream lost for more than {os.environ.get("V34_FREEZE_LIMIT_S", "1.0")} s: this data link is gone')
+        if getattr(self, '_rx_state', None) is not None:
+            v34_carrier.watch(self, x)          # receiver-owned carrier presence (v34_carrier)
+        elif self.stage == 'data':
+            v34_carrier.reference(self, x)      # the peer's E/B1, received before data: the qualified baseline
         rate_active = getattr(self, '_connected_rate', None) is not None
         if getattr(self, '_rx_state', None) is not None or rate_active:
             self._watch_for_answerer_retrain(x)
@@ -563,7 +685,24 @@ class V34Caller:
         self.rx_t += len(x)
         if getattr(self,'_rx_state',None) is None and not rate_active:
             self._analyze()
-        self._step()
+        if startup_started is None:
+            self._step()
+        else:
+            self._info1c_callback_started = startup_started
+            self._info1c_packet_samples = len(x)
+            work = self._info1c_work
+            preparation_before = work.total_seconds
+            try:
+                self._step()
+            finally:
+                # Includes publication and its logging; the final summary's
+                # own serialization is outside this service-time measurement.
+                work.record_callback(work.total_seconds-preparation_before,
+                                     time.perf_counter()-startup_started,len(x),'core-rx-before-summary')
+                self._info1c_callback_started = None
+                self._info1c_packet_samples = None
+                if work.done:
+                    self._report_info1c_work(work)
 
     def _analyze(self) -> None:
         total = len(self._rx) // WIN
@@ -635,6 +774,20 @@ class V34Caller:
         self.a_reversals.append(float(t_rev))
         self._ev(f"tone A phase reversal #{len(self.a_reversals)} at sample {t_rev}")
 
+    def _restart_ranging(self) -> None:
+        """11.2.2.1.3: no second Tone A reversal within 2000 ms; start the INFO0c/Tone B exchange again."""
+        self.a_reversals.clear()
+        self.b_reversal_t = self._b_reversal_rx = None
+        self._forget_b2()
+        self._probe_retries = 0
+        self._info0_ack_sent = True
+        self._send_info0(ack=1)
+        self.stage = "info0_ack"
+
+    def _forget_b2(self) -> None:
+        """Drop what belonged to the last second B reversal; the next probing exchange starts its own."""
+        self._b2_win = self._b2_emitted = self._rerange_checked = None
+
     # -- the state machine ----------------------------------------------------------------------------------
     def _step(self) -> None:
         if self.failed_reason:
@@ -656,29 +809,27 @@ class V34Caller:
                 and isinstance(self._src, ToneSrc) and self.a_reversals):
             # Duplex 11.2.1.1.3: respond to the FIRST A reversal after 40 ms.
             first = int(self.a_reversals[0])
-            delay = max(0, first + int(0.040 * FS) - self.rx_t)
-            self.b_reversal_t = self.t + delay
-            self._b_reversal_rx = self.rx_t + delay
-            self._at(self.b_reversal_t, self._do_b_reversal)
-            self._ev(f"scheduled B reversal at tx sample {self.b_reversal_t}")
-            self.stage = "b_reversal_wait"
+            self._schedule_first_b(first)
         if self.stage == "b_done" and len(self.a_reversals) >= 2:
             t_ar = int(self.a_reversals[1])
-            self.rtd_samples = max(0, t_ar - self._b_reversal_rx - int(0.040 * FS))
+            received_at = self._rx_sample_media_time(t_ar)
+            emitted_at = getattr(self, '_first_b_emitted_media', None)
+            self.rtd_samples = (max(0, int(round((received_at-emitted_at-.040)*FS)))
+                                if received_at is not None and emitted_at is not None else
+                                max(0, t_ar - self._b_reversal_rx - int(0.040 * FS)))
             self._ev(f"round trip delay estimate {self.rtd_samples / FS * 1000:.1f} ms")
             self.stage = "probing"
             self.probe_start = t_ar
+            self._ranging_confirmed = False
         elif self.stage == "b_done" and self.rx_t - self._b_reversal_rx >= 2 * FS:
             self._ev("second A reversal timeout: restarting INFO0c exchange")
-            self.a_reversals.clear()
-            self.b_reversal_t = self._b_reversal_rx = None
-            self._info0_ack_sent = True
-            self._send_info0(ack=1)
-            self.stage = "info0_ack"
+            self._restart_ranging()
         if self.stage == "probing":
             self._probing()
         if self.stage == "toneB2":
             self._toneB2()
+        if self.stage == "info1c_preparing":
+            self._advance_info1c()
         if (self.stage in self.PHASE_RETRAIN_STAGES or self._awaiting_b1_after_e()) and self._phase_retrain_due():
             return
         if self.stage == "info1c_sent":
@@ -722,6 +873,8 @@ class V34Caller:
 
     def _send_info0(self, ack: int) -> None:
         bits = vi.build_info0(**{**self._info0, "ack": ack})
+        from v34_evidence import info_tx
+        info_tx(self, bits)
         sig = vi.InfoModulator("call", amplitude=self.amp, guard=False).modulate(bits, tail_bits=2)
         self._play(ArraySrc(sig), [ToneSrc(1200.0, self.amp)])
         self._tone_b = None
@@ -732,7 +885,7 @@ class V34Caller:
             return
         self._info_checked = self.rx_t
         lo = max(0, self.rx_t - int(1.5 * FS))
-        got = vi.InfoDemodulator("answer", phases=8).decode(self._rx[lo:], "info0")
+        got = __import__("v34_evidence").info_decoder(self, "answer", lo).decode(self._rx[lo:], "info0")
         if got:
             for frame in sorted(got, key=lambda f: f["_bit_index"]):
                 at = lo + (frame["_bit_index"] + frame["_phase"] / 8) * FS / vi.BAUD
@@ -770,7 +923,57 @@ class V34Caller:
                             self._send_info0(ack=1)
                             self._info0_ack_sent = True
 
+    def _schedule_first_b(self, first: int) -> None:
+        # RX detection and TX generation run on different threads. The
+        # desired point belongs to the shared media clock, not to whichever
+        # TX cursor RX happens to observe before taking this lock.
+        with self._tx_lock:
+            if self.b_reversal_t is not None:
+                return
+            detected_at = self._rx_sample_media_time(first)
+            desired = (self._tx_sample_for_media_time(detected_at + .040)
+                       if detected_at is not None else None)
+            self._first_b_emitted_media = None
+            if desired is None:
+                delay = max(0, first + int(.040*FS) - self.rx_t)
+                due = self.t + delay
+                self._b_reversal_rx = self.rx_t + delay
+                mode = 'sample-fallback'
+                self._ev('first B reversal timing fallback: missing RX or TX media anchor; using sample counters')
+            else:
+                due = max(self.t, desired)
+                mode = 'media-clock'
+            self._first_b_timing = dict(mode=mode, detected_a_media_time=detected_at,
+                                        desired_tx_sample=desired)
+            self.b_reversal_t = due
+            self._at(due, self._do_b_reversal)
+            self.stage = 'b_reversal_wait'
+            self._ev(f"scheduled B reversal at tx sample {due}")
+            from v34_evidence import emit
+            emit(self, 'first-b-turnaround', 'tx', status='scheduled',
+                 **self._first_b_timing, scheduled_tx_sample=due,
+                 shortfall_samples=None if desired is None else due-desired)
+
     def _do_b_reversal(self) -> None:
+        timing = getattr(self, '_first_b_timing', None)
+        if timing is not None:
+            desired = timing['desired_tx_sample']
+            emitted_at = None
+            if desired is not None and self._tx_media_anchor is not None:
+                origin, deadline = self._tx_media_anchor
+                emitted_at = deadline + (self.t-origin)/FS
+                self._first_b_emitted_media = emitted_at
+                # Keep the probe-ranging sample-domain consumer consistent
+                # with the actual emission, including a late-target clamp.
+                if self._rx_media_anchor is not None:
+                    rx_origin, rx_deadline = self._rx_media_anchor
+                    self._b_reversal_rx = rx_origin + int(round((emitted_at-rx_deadline)*FS))
+            from v34_evidence import emit
+            emit(self, 'first-b-turnaround', 'tx', status='emitted', **timing,
+                 emitted_tx_sample=self.t, emitted_media_time=emitted_at,
+                 shortfall_samples=None if desired is None else max(0,self.t-desired),
+                 turnaround_ms=None if emitted_at is None else
+                 1000*(emitted_at-timing['detected_a_media_time']))
         if isinstance(self._src, ToneSrc):
             self._src.reverse()
         else:                                              # the tone source may still be queued behind INFO0c
@@ -790,7 +993,7 @@ class V34Caller:
             return
         self._info_checked = self.rx_t
         lo = max(0, self.info1c_sent_t - FS // 2)
-        got = vi.InfoDemodulator("answer", phases=8).decode(self._rx[lo:], "info1a")
+        got = __import__("v34_evidence").info_decoder(self, "answer", lo).decode(self._rx[lo:], "info1a")
         if not got and self._info1_retrain_due():
             return
         if not got and os.environ.get("V34_INFO_HOLE_TOLERANT") == "1":
@@ -853,6 +1056,7 @@ class V34Caller:
         self.probe_start = self.l1_start = None
         self._toneb2_t0 = None
         self.b2_reversal_t = None
+        self._forget_b2()
         self.l_started = False
         self._probe_retries = 0
         self._actions.clear()
@@ -924,6 +1128,7 @@ class V34Caller:
         for key, label in (("sym_call", "call"), ("sym_ans", "answer")):
             idx = a[key]
             if idx not in v34_tx.SYMBOL_RATES:
+                self.failure_kind = "unsupported-symbol-rate"
                 self.failed_reason = (
                     f"peer chose symbol rate index {idx} for the {label} direction "
                     f"({'V.90 4000 baud' if idx == 6 else 'reserved'}); V.34 supports 0-5 "
@@ -983,6 +1188,7 @@ class V34Caller:
         # object, and the latched J of the attempt before let it transmit before the new J was read and keep the old
         # pattern: on V.56bis 8a the answerer's retry asked for 4 points and we sent 16-point TRN (75 % mismatches).
         self._p3_j_at = None
+        self._p4_long_tried = set()
         self.ans_j_pattern = None
         self._p3_min_metric = 0.6                      # raised past a false lock (see _phase3_rx)
         self._p3_false_locks = 0
@@ -996,6 +1202,22 @@ class V34Caller:
         self._ev(f"phase 3: answerer {self.ans_baud} baud @ {self.ans_fc} Hz, caller {self.call_baud} baud @ {self.call_fc} Hz")
         return True
 
+    def _p3_search_due(self) -> bool:
+        """Whether the receiver is up to date enough for another S/PP search.
+
+        Each search correlates everything heard since INFO1c, so its cost grows with the wait. On Shurato's (a false
+        lock raised the bar past what its S/PP reached) the search ran every 100 ms of audio and took far longer than
+        that: the receiver fell 6 s behind and the socket dropped 488 packets. The DCE anchors each packet's samples to
+        the time it arrived (the kernel's receive stamp, on the media clock), so how long ago the audio in hand arrived
+        is the receive backlog. More than one search interval of it: take in the queued audio first. A search then
+        never starts on a backlog, and a lasting change of network delay moves the arrivals too, so it cannot stop
+        the search. Without a media clock (offline) the audio is never behind and every interval searches."""
+        held = self._rx_sample_media_time(self.rx_t)
+        if held is None:
+            return True                                        # no media clock (offline): audio is never behind
+        import media_time
+        return media_time.CLOCK.now() - held <= (FS // 10) / FS   # the search interval itself (FS // 10 below)
+
     def _phase3_rx(self) -> None:
         if (not (getattr(self, '_tracking_packet_poll', False) and self._p3_trained)
                 and self.rx_t - self._p3_last < FS // 10):
@@ -1004,9 +1226,12 @@ class V34Caller:
         x0 = self.info1c_sent_t
         x = self._rx[x0:]
         R = self._p3
+        mark_lost(R, x0, self._concealed)
         timing_profile = R._startup_stage_profile is not None
         if not self._p3_locked:
             if len(x) < int(P3_ACQUIRE_MIN_SECS * FS):
+                return
+            if not self._p3_search_due():
                 return
             wall_started = time.perf_counter_ns() if timing_profile else 0
             cpu_started = time.thread_time_ns() if timing_profile else 0
@@ -1056,7 +1281,8 @@ class V34Caller:
                 # the real start is before it, not after. Search the same stretch again, accepting only a lock that
                 # clearly beats this one (a whole S/PP correlates ~0.84, a partial one ~0.6).
                 self._p3_false_locks += 1
-                self._p3_min_metric = max(self._p3_min_metric, float(getattr(self, "_p3_lock_metric", 0.6)) + 0.1)
+                self._p3_min_metric = max(self._p3_min_metric,
+                                          p3_relock_bar(float(getattr(self, "_p3_lock_metric", 0.6))))
                 self._p3 = v34_rx.Phase3Rx(self.ans_baud, self.ans_fc, "answer")
                 self._p3_locked = False
                 self._ev(f"phase 3 training failed (mse {mse:.3f}) at lag {getattr(self, '_p3_lock_abs', '?')}: "
@@ -1068,6 +1294,7 @@ class V34Caller:
                          f"using {trn_role} instead")
             self._p3_trained = True
             self._p3_rcv = v34_rx.Phase3Receiver(R, role=trn_role)
+            register_concealed_ranges(self, self._concealed, self._p3_rcv.eq)
             self._p3_mse = float(mse)
             self._ev(f"equalizer trained, mse {mse:.3f}")
         rcv = self._p3_rcv
@@ -1347,8 +1574,16 @@ class V34Caller:
         TRN: without it every call offered the probe's ceiling (33600 on lines that carry 24000) and spent its first
         retrains finding the rate by B1 failures."""
         est = v34_rate_select.trn_estimate(rcv, role)
+        key = "max_a2c" if role == "call" else "max_c2a"
         if est is None:
-            self._ev("receive capability from TRN: no estimate (TRN too short)")
+            # Nothing measured this time says nothing about the line. Offer what it last measured in this call, not
+            # the most the modem can do (Level 29 2026-12-16: 33600 offered on a line that had measured 31200, B1
+            # failed and the retrain cost 12 s).
+            cap = self._trn_measured.get(baud)
+            if cap:
+                V34Caller._cap_offer(self, role, key, cap)
+            self._ev("receive capability from TRN: no estimate (TRN too short)"
+                     + (f"; offering at most the {cap * 2400} bit/s measured earlier in this call" if cap else ""))
             return
         nmse, floor, gap_db, kind = est
         prefix = os.environ.get("EL_MODEM_DSP_CAPTURE")
@@ -1361,30 +1596,51 @@ class V34Caller:
         window = rcv.trn_rate_window()
         running = rcv.trn_nmse(*window) if kind == "fitted" else None
         cap = v34_rate_select.rate_from_trn(nmse, baud, floor, gap_db)
-        key = "max_a2c" if role == "call" else "max_c2a"
-        before = getattr(self, "_retrain_local_mp", None) or self._local_mp
-        if cap and cap < before.get(key, 14):
-            # remembered so a later connected rate exchange can offer what data mode then measures, up to here
-            self._trn_cap_ceiling = max(getattr(self, "_trn_cap_ceiling", 0) or 0, int(before.get(key, 14)))
-            self._local_mp = v34_rate_select.cap_mp(self._local_mp, role, cap)
-            if getattr(self, "_retrain_local_mp", None) is not None:
-                self._retrain_local_mp = v34_rate_select.cap_mp(self._retrain_local_mp, role, cap)
+        if cap:
+            self._trn_measured[baud] = cap
+            V34Caller._cap_offer(self, role, key, cap)
         after = (getattr(self, "_retrain_local_mp", None) or self._local_mp).get(key)
         self._ev(f"receive capability from TRN: {kind} NMSE {nmse:.5g}"
                  + (f" (running {running:.5g})" if running is not None else "")
                  + f" over symbols {window[0]}-{window[1]} -> "
                  f"{cap * 2400 if cap else 'no cap'} bit/s; offering {after * 2400 if after else '?'} bit/s")
 
+    def _p4_unheard(self, since: int) -> None:
+        """The answerer's S came but its S-bar + TRN were never found. They follow its S directly (11.4.1.2.1); the
+        further 100 ms + RTD allow for one that waits for our J'. Its MP follows within p4_no_mp_symbol_limit. Past all
+        of that it is waiting for an MP exchange we cannot join, and
+        one lost packet over S-bar left both ends waiting for the rest of the call (training-gap matrix, 2026-12-16)."""
+        if self.rtd_samples is None or getattr(self, "p4_stalled", None) is not None:
+            return
+        allowed = int(0.1 * FS) + self.rtd_samples + p4_no_mp_symbol_limit(
+            self.ans_baud, self.rtd_samples, 16 if self._rx_p4_c == 16 else 4) / self.ans_baud * FS
+        if self.rx_t - since > allowed:
+            self.p4_stalled = f"answerer S-bar/TRN not found {(self.rx_t - since) / FS:.1f} s after its S"
+            self._ev(self.p4_stalled)
+
+    def _cap_offer(self, role: str, key: str, cap: int) -> None:
+        before = getattr(self, "_retrain_local_mp", None) or self._local_mp
+        if cap < before.get(key, 14):
+            # remembered so a later connected rate exchange can offer what data mode then measures, up to here
+            self._trn_cap_ceiling = max(getattr(self, "_trn_cap_ceiling", 0) or 0, int(before.get(key, 14)))
+            self._local_mp = v34_rate_select.cap_mp(self._local_mp, role, cap)
+            if getattr(self, "_retrain_local_mp", None) is not None:
+                self._retrain_local_mp = v34_rate_select.cap_mp(self._retrain_local_mp, role, cap)
+
     def _fill_mp(self, qam) -> None:
         """Queue one MP (MP' once the answerer's MP has been received) frame; after the answerer's MP' / E, send E and
         switch to data mode (B1, then data frames)."""
         if self.e_sent and self._mp_ack_sent:
+            from v34_evidence import emit
+            emit(self, "E", "tx", raw_bits=[1] * 20, timing="queued")
             sy, self._mp_z = v34_tx.bit_symbols([1] * 20, "call", self._mp_sc, self._mp_z, constellation=self._p4_c)
             qam.push(sy)
             self._start_data_mode(qam)
             return
         # Capability fields remain stable through MP/MP'; only ACK changes.
         bits = v34_mp.build_mp(1, ack=self._mp_ack, **getattr(self,'_retrain_local_mp',self._local_mp))
+        from v34_evidence import mp
+        mp(self, bits, "tx", timing="queued")
         sy, self._mp_z = v34_tx.bit_symbols(bits, "call", self._mp_sc, self._mp_z, constellation=self._p4_c)
         qam.push(sy)
         self._mp_ack_frames = getattr(self, "_mp_ack_frames", 0) + (1 if self._mp_ack else 0)
@@ -1471,15 +1727,15 @@ class V34Caller:
             # concealment ranges are stored in the caller's absolute rx_t
             # coordinates. Keep the slice origin attached from construction;
             # data-phase streaming sets it later, but Phase-4 TRN needs it now.
-            R._pcm_source_offset = x0
+            mark_lost(R, x0, self._concealed)
             # Our J requests the answerer's phase-4 constellation. Its J
             # independently requests ours; the two preferences may differ.
             c = self._rx_p4_c
             trn, _ = v34_tx.trn_symbols(800, "answer", constellation=c)
-            seq = np.concatenate([v34_tx.s_signal(16, True), trn[:200]])
             channel = channel_from_probe(getattr(self, "probe_result", None))
-            got = R.acquire(x, search=int(3.0 * FS), seq=seq, min_metric=0.7, channel=channel)
+            got = acquire_phase4(R, x, trn, channel, self._p4_long_tried)
             if got is None:
+                self._p4_unheard(x0)
                 return
             R._z = R.update_baseband(x)
             # k_start is the symbol index, within the matched sequence, at which ref begins. The
@@ -1501,7 +1757,6 @@ class V34Caller:
             # receiver (and its transport guard) exists. note_concealed()
             # retained their absolute RX sample spans; apply them before the
             # first Phase-4 TRN window can train the timing/equalizer loops.
-            from v34_transport import register_concealed_ranges
             register_concealed_ranges(self, self._concealed)
             if self.data_rate >= 24000 and not __import__("os").environ.get("V34_NOTL"):   # dense constellations need the timing loop (see README)
                 self._p4rcv.eq.ktp, self._p4rcv.eq.kti, self._p4rcv.eq.mu = 0.003, 5e-8, 0.1
@@ -1510,7 +1765,10 @@ class V34Caller:
         R = self._p4R
         x = self._rx[self._p4_x0:]
         R._z = R.update_baseband(x)
+        from v34_evidence import phase4_state
+        phase4_state(self, rcv)
         rcv.observer=getattr(self,'receive_dsp',None)
+        rcv.evidence_sink = (lambda event, **details: __import__("v34_evidence").emit(self, event, "rx", **details)) if getattr(self, "_v34_event_sink", None) else None
         if self._tone_a_steady(self.PHASE4_TONE_SKIP_S):
             # The answerer has left phase 4 for tone A (a retrain, answered by _phase_retrain_due once the tone has lasted
             # PHASE_RETRAIN_TONE_S). There is nothing to track: the decision-directed equalizer only diverges on a tone and the
@@ -1535,15 +1793,28 @@ class V34Caller:
         if rcv.trn_end is None:
             if self.stage == "p4_trn":
                 self._ev(f"answerer TRN tracked ({len(rcv.idx)} symbols, slips {rcv.eq.slips}), waiting for its MP")
-            # Watchdog: once the answerer's TRN has clearly ended (mismatch run found) but no MP
-            # frame has decoded past a generous bound, the peer is not sending a decodable V.34 MP
-            # (the real Astound V.90 bank sends ~41 clean 16-point symbols then switches; those are
-            # not a valid MP under any bit ordering/split).  Failing here ends the call cleanly with a
-            # reason instead of tracking TRN forever.  The bound is far beyond any MP/MP'/E exchange
-            # (a Type-1 MP is 47 symbols, E is 5), so it cannot fire on a slow-but-valid peer.
-            if rcv._end_est is not None and len(rcv.idx) > rcv._end_est + 3000 and self.failed_reason is None:
-                why = (f"answerer ended TRN at symbol {rcv._end_est} but sent no decodable MP frame "
-                       f"({len(rcv.idx) - rcv._end_est} symbols past it; slips {rcv.eq.slips})")
+            # 11.4.1.2.2 permits the answerer to keep sending TRN for
+            # 2000 ms + RTD before MP. _end_est is only a mismatch-based
+            # estimate and can land early while valid TRN continues; it must
+            # not be the origin of a shorter failure timeout. Count from the
+            # first TRN symbol and allow one maximum-length Type-1 MP frame
+            # after the legal TRN deadline. Keep the old estimate-relative
+            # grace only when it would extend this standards-based deadline.
+            # If RTD is unavailable, no standards-based upper bound can be
+            # computed; leave cleanup to the enclosing connect timeout rather
+            # than guessing a shorter peer allowance.
+            no_mp_limit = None
+            if self.rtd_samples is not None:
+                no_mp_limit = p4_no_mp_symbol_limit(self.ans_baud, self.rtd_samples,
+                                                    16 if rcv.c16 else 4)
+                if rcv._end_est is not None:
+                    no_mp_limit = max(no_mp_limit, rcv._end_est + 3000)
+            if (no_mp_limit is not None and len(rcv.idx) >= no_mp_limit
+                    and self.failed_reason is None):
+                end_text = (f"estimated TRN end {rcv._end_est}" if rcv._end_est is not None
+                            else "no TRN-end estimate")
+                why = (f"answerer sent no decodable MP by the Phase-4 bound ({end_text}; "
+                       f"{len(rcv.idx)} TRN symbols, limit {no_mp_limit}; slips {rcv.eq.slips})")
                 if rcv.c16 and getattr(self, "p4_stalled", None) is None:
                     # We asked for 16 points and could not read them: phase 3 measured the line on 4 points, which a
                     # nonlinear or dispersive path flatters (V.56bis 8a at -13.5 dBm0: phase-3 mse 0.004, the cold
@@ -1553,6 +1824,7 @@ class V34Caller:
                     self.p4_stalled = why + "; we asked for 16 points: retraining on 4"
                     self._ev(self.p4_stalled)
                     return
+                self.failure_kind = "phase4-no-mp"
                 self.failed_reason = why
                 self._ev("FAILED: " + self.failed_reason)
             return
@@ -1567,6 +1839,7 @@ class V34Caller:
                     self._ev("peer changed MP precoder after local E; keeping negotiated profile (opt-in)")
                     selected_mp = None
                 else:
+                    self.failure_kind = "phase4-mp-changed"
                     self.failed_reason = "peer changed MP parameters after E"
                     self.stage = "failed"
                     return
@@ -1576,6 +1849,7 @@ class V34Caller:
                 try:
                     self._prepare_data_mode()
                 except ValueError as exc:
+                    self.failure_kind = "phase4-mp-unusable"
                     self.failed_reason = str(exc)
                     self.stage = "failed"
                     return
@@ -1725,6 +1999,7 @@ class V34Caller:
         if pending_intervals:
             vit.feed_many(pending_intervals);publish_decided()
         if vit is not None and not block_size:publish_decided()
+        pcm_slip.watch_v34_data(self, st, eq)
         if profile_enabled:
             profile_stages['equalize_and_trellis_ns'] = time.thread_time_ns() - stage_started
         stage_started = time.thread_time_ns() if profile_enabled else 0
@@ -1747,6 +2022,7 @@ class V34Caller:
         st["frames"] += 1
         raw = v34_datarx.descramble_stream(bits, st["hist"][-23:], "answer")
         st["hist"] = (st["hist"] + bits)[-23:]
+        v34_evidence.rx_data_bits(self, st, raw)
         if self.bit_sink is not None:
             self.bit_sink(raw)
         else:
@@ -1770,6 +2046,25 @@ class V34Caller:
         del b[:i]
 
     # -- probing (11.2.1.1.4 / 11.2.1.1.5) ----------------------------------------------------------------
+    def _confirm_probe_ranging(self) -> None:
+        """Commit ranging only after L1 corroborates the selected A reversal.
+
+        The existing bounded search can replace a false second reversal. Its
+        probe origin and RTT must describe the same exchange; never use the
+        time this method runs as the protocol timeout origin.
+        """
+        origin = getattr(self, "_b_reversal_rx", None)
+        if origin is None:
+            return
+        old = self.rtd_samples
+        selected = int(self.probe_start)
+        confirmed_rtd = max(0, selected - origin - int(0.040 * FS))
+        self._ranging_reversal_rx, self.probe_start, self.rtd_samples, self._ranging_confirmed = (
+            selected, selected, confirmed_rtd, True)
+        if old != self.rtd_samples:
+            self._ev(f"L1 confirmed ranging reversal at sample {self._ranging_reversal_rx}; "
+                     f"round trip delay corrected from {old} to {self.rtd_samples} samples")
+
     def _probing(self) -> None:
         """Find where L1 starts (a 6 dB power step ~10 ms after the second A reversal), then keep L2 for a while."""
         t0 = int(self.probe_start)
@@ -1804,8 +2099,16 @@ class V34Caller:
                     self._probe_retries += 1
                     self.probe_start = int(nxt[0])
                     self._ev(f"no L1 after the reversal at {t0}; retrying from {self.probe_start}")
+                    return
+                # A reversal L1 does not follow is not the answerer's second one (11.2.1.2.5 sends L1 10 ms after
+                # it), so the bound on that second reversal still runs: 2000 ms from ours (11.2.2.1.3).
+                origin = getattr(self, "_b_reversal_rx", None)
+                if origin is not None and self.rx_t - origin >= 2 * FS:
+                    self._ev("no L1 after any A reversal within 2000 ms of our B reversal: restarting INFO0c exchange")
+                    self._restart_ranging()
                 return
             self.l1_start = lo + int(idx[0])
+            self._confirm_probe_ranging()
             self._ev(f"L1 detected at sample {self.l1_start}")
         l2_start = self.l1_start + int(0.160 * FS)
         if self.rx_t >= l2_start + int(0.30 * FS):
@@ -1822,10 +2125,13 @@ class V34Caller:
         if self._toneb2_t0 is None:
             self._toneb2_t0 = self.rx_t
             self._n_rev0 = len(self.a_reversals)
+            self._forget_b2()
         if len(self.a_reversals) > self._n_rev0 and self.b2_reversal_t is None:
             detected_at = self._rx_sample_media_time(self.a_reversals[-1])
             due = None
-            if detected_at is not None and self._tx_media_anchor is not None:
+            media_timing = (not getattr(self, '_first_b_only_media_timing', False)
+                            and detected_at is not None and self._tx_media_anchor is not None)
+            if media_timing:
                 due = self._tx_sample_for_media_time(detected_at + 0.040)
                 # RX may deliver the event after a TX packet has already been
                 # prepared. Clamp to the first sample not yet generated.
@@ -1835,7 +2141,7 @@ class V34Caller:
             self.b2_reversal_t = due
             self._at(due, self._do_b2_reversal)
             self._ev(f"scheduled second B reversal at tx sample {due}" +
-                     (" from RTP media time" if detected_at is not None and self._tx_media_anchor is not None else ""))
+                     (" from RTP media time" if media_timing else ""))
         elif (self.stage == "toneB2" and self.b2_reversal_t is None
               and self.probe_start is not None):
             # V.34 11.2.2.1.4: if no answering Tone A reversal follows the
@@ -1849,11 +2155,93 @@ class V34Caller:
                 self._at(due, self._do_b2_reversal)
                 self._ev("no Tone A reversal within 900 ms + round-trip delay; "
                          "using V.34 11.2.2.1.4 B-reversal/L1/L2 recovery")
+        if self.stage == "toneB2" and self._answerer_reranged():
+            return
         if self.stage == "toneB2" and self.l_started and self._a_tone_seen():
-            self._finish_l2()
+            self._begin_info1c()
+
+    def _reversed_tone_a_held(self, r: int, hi: int) -> bool:
+        """Whether the tone A after the reversal at ``r`` is the answerer's own, held on until ``hi``: from 5 ms past
+        the reversal every window keeps at least half the level tone A had in the 20 ms before it, starts opposite in
+        phase to it and never jumps phase again. A copy of the tone (an echo of the answerer's own signal, delayed and
+        weaker) carries the old phase and its own copy of the reversal, and is quieter; it is not the answerer still
+        sending. Windows are demodulated on one time base, so a steady tone keeps its phase window to window; a small
+        frequency offset turns it by a few degrees, far from a reversal."""
+        pre = [self._w2400[m] for m in range(-(-(r - int(0.020 * FS)) // WIN), (r - WIN) // WIN)]
+        post = [self._w2400[m] for m in range(-(-(r + int(0.005 * FS)) // WIN), hi // WIN)]
+        if len(pre) < 2 or len(post) < 2:
+            return False
+        level = float(np.median(np.abs(pre)))
+        if min(abs(w) for w in post) < 0.5 * level:
+            return False
+        if (post[0] * np.conj(pre[-1])).real >= 0:
+            return False
+        return all((b * np.conj(a)).real > 0 for a, b in zip(post, post[1:]))
+
+    def _answerer_reranged(self) -> bool:
+        """Follow an answerer that went back to ranging instead of answering our tone B (11.2.2.2.3 -> 11.2.1.2.3).
+
+        Its normal reversal here (11.2.1.2.6) is followed by 10 ms of tone A and then silence. When it did not hear
+        our tone B in time it sends tone A, a reversal, and keeps tone A on until it hears a B reversal; then it
+        ranges and probes us again (11.2.1.2.4-5). On Shurato's 1.6 s line our 11.2.2.1.4 recovery reversal left 6 ms
+        after such a reversal arrived, and we sent L1/L2 while the answerer sent its own. Tone A still steady from
+        20 to 40 ms after the reversal (twice the 10 ms tail and more) tells the two apart; then we range as the call
+        modem does in 11.2.1.1.3-4."""
+        if self._b2_emitted is None or len(self.a_reversals) <= self._n_rev0:
+            return False
+        r = self.a_reversals[-1]
+        if r == self._rerange_checked:
+            return False
+        lo, hi = int(r) + int(0.020 * FS), int(r) + int(0.040 * FS)
+        if self._wins * WIN < hi:
+            return False                                    # not yet heard 40 ms past it
+        self._rerange_checked = r
+        if not all(self._steady(m) for m in range(-(-lo // WIN), hi // WIN)):
+            return False
+        if not self._reversed_tone_a_held(int(r), hi):
+            return False
+        emitted_media, emitted_rx = self._b2_emitted
+        b2_t = self.b2_reversal_t
+        with self._tx_lock:
+            self._actions.clear()                          # our L1/L2, if not yet under way
+            self.probe_start = self.l1_start = None
+            self._probe_retries = 0
+            self._toneb2_t0 = self.b2_reversal_t = None
+            self._forget_b2()
+            self.l_started = False
+            self.l2_start_t = self.l2_planned_end_t = 1 << 60
+            self.a_reversals[:] = [r]
+            if emitted_rx >= r:
+                # Our B reversal followed its reversal: the answerer takes it for the ranging one. Stop probing
+                # (11.2.1.1.3: silence after the B reversal) and wait for its second reversal, as in b_done.
+                self._play(Silence())
+                self.b_reversal_t = b2_t
+                self._b_reversal_rx, self._first_b_emitted_media = emitted_rx, emitted_media
+                self.stage = "b_done"
+                self._ev(f"answerer ranging again (tone A held after its reversal at {int(r)}): our B reversal at "
+                         f"rx {emitted_rx} answered it; silent, waiting for its second reversal")
+            else:
+                # It reversed after ours: answer it with tone B and a B reversal 40 ms later (11.2.1.1.3).
+                self._play(ToneSrc(1200.0, self.amp))
+                self.b_reversal_t = self._b_reversal_rx = None
+                self.stage = "info0_ack"
+                self._ev(f"answerer ranging again (tone A held after its reversal at {int(r)}): answering it "
+                         f"with tone B and a B reversal")
+        return True
+
+    def _emission_point(self) -> tuple[float | None, int]:
+        """(media time, receive sample) of the transmit sample about to go out: the same instant on both timelines,
+        as _do_b_reversal places the first B reversal. Without media anchors, the receive cursor now."""
+        if self._tx_media_anchor is not None and self._rx_media_anchor is not None:
+            origin, deadline = self._tx_media_anchor
+            at = deadline + (self.t - origin) / FS
+            rx_origin, rx_deadline = self._rx_media_anchor
+            return at, rx_origin + int(round((at - rx_deadline) * FS))
+        return None, int(self.rx_t)
 
     def _do_b2_reversal(self) -> None:
         self._b2_win = self._wins
+        self._b2_emitted = self._emission_point()
         self._src.reverse()
         self._ev("tone B phase reversal sent (second)")
         self._at(self.t + int(0.010 * FS), self._start_l)
@@ -1903,7 +2291,8 @@ class V34Caller:
         hint = rtd - off                                   # receive index of an echo = transmit index + delay
         # (rtd has 40 ms taken off for the far modem turning round; the echo does not wait for it, so the search
         # runs 100 ms either side)
-        lo = l2 + rtd - int(0.10 * FS)                     # back far enough to hold the echo of our L1 -> L2 step
+        # back far enough to hold our L1 -> L2 step with received samples before it, at the earliest delay searched
+        lo = l2 + rtd - int(0.10 * FS) - int(0.160 * FS)
         hi = self.rx_t - int(0.05 * FS)
         info = self._ec.train(lo, hi, hint - int(0.10 * FS), hint + int(0.10 * FS),
                               tx_span=(self.l2_start_t - int(0.160 * FS), self.t),
@@ -1927,24 +2316,145 @@ class V34Caller:
         return probe_echo_tones(seg)
 
     def _finish_l2(self) -> None:
-        self._ev("tone A heard; ending L2, sending INFO1c")
-        # what each symbol rate and carrier can carry toward us, from the tones inside its band (not one
-        # broadband SNR for all of them, which let a line with no top end ask for 3429 baud)
-        # In full duplex our own echo joins the noise: what came back while we sent our own L2 (the answerer is
-        # quiet then) is that echo, tone by tone, and the projection sees noise and echo together.
-        self._probe_for_rate = v34_rate_select.with_echo(self.probe_result,
-                                                         self._own_probe_echo(self._train_echo_canceller()))
+        """Synchronous compatibility surface; runtime uses _begin_info1c."""
+        work = self._info1c_steps()
+        while True:
+            try:
+                next(work)
+            except StopIteration as done:
+                self._publish_info1c(done.value)
+                return
+
+    def _begin_info1c(self) -> None:
+        from v34_startup_work import StartupWork
+        # Bound local computation from this observed progress event, not
+        # from an earlier B that may belong to an already recovered attempt.
+        # 11.2.2.2.4 supplies the 2s+2RTT scale; reserve one RTT and the
+        # outgoing frame. This is a local work budget, NOT a claim that we
+        # know when the peer's independently restarted timer expires.
+        deadline = int(self.rx_t + 2 * FS + (self.rtd_samples or 0)
+                       - (vi.FRAME_LENGTH['info1c'] + 3) * FS / vi.BAUD)
+        self.stage = 'info1c_preparing'
+        with self._tx_lock:
+            self._play(Silence())
+        # Respond as early as measured packet/service headroom permits.
+        # The local deadline is a guard, not a target response time.
+        self._info1c_work = StartupWork(self._info1c_steps(), deadline, self.rx_t,
+                                       dynamic=True)
+        self._ev(f"INFO1c preparation started; deadline rx sample {deadline}")
+
+    def _advance_info1c(self, packet_samples=None) -> None:
+        work = self._info1c_work
+        started = getattr(self, '_info1c_callback_started', None)
+        driver_started = time.perf_counter()
+        preparation_before = work.total_seconds
+        work.advance(self.rx_t,packet_samples=packet_samples or getattr(self,'_info1c_packet_samples',None),
+                     callback_started=started)
+        if not work.done:
+            self._ev(f"INFO1c preparation progress: slice {work.slices}, steps {work.steps_completed}")
+            if started is None:
+                work.record_callback(work.total_seconds-preparation_before,
+                                     time.perf_counter()-driver_started,0,'preparation-driver-only')
+            return
+        # A completed measurement can legitimately report every symbol rate
+        # unusable (Table 15). Preserve the synchronous path's INFO1c report
+        # rather than converting that result into a local scheduler failure.
+        # An expired partial checkpoint still needs at least one usable rate;
+        # zero unmeasured slots are not a completed negative measurement.
+        try:
+            if work.result is None or (work.expired and not any(b['max_rate'] for b in work.result)):
+                self.failure_kind = "info1c-no-projection"
+                self.failed_reason = ('INFO1c preparation deadline: no completed usable projection' if work.expired
+                                      else 'INFO1c preparation: no completed usable projection')
+                self.stage = 'failed'
+                self._ev('FAILED: ' + self.failed_reason)
+                return
+            if not any(b['max_rate'] for b in work.result):
+                self._ev('INFO1c completed measurement: no usable symbol rate; reporting zero-rate blocks')
+            self._publish_info1c(work.result)
+        finally:
+            if started is None:
+                work.record_callback(work.total_seconds-preparation_before,
+                                     time.perf_counter()-driver_started,0,'preparation-driver-only')
+                self._report_info1c_work(work)
+
+    def _report_info1c_work(self, work):
+        if work.reported:
+            return
+        work.reported = True
+        self._info1c_work_stats = work.report(self.rx_t)
+        status = 'DEADLINE' if work.expired else 'complete'
+        # Keep the human log compact; exact bounded per-callback measurements
+        # travel once in the structured evidence event on both outcomes.
+        summary = {key:value for key,value in self._info1c_work_stats.items() if key != 'callbacks'}
+        self._ev(f'INFO1c preparation {status}: {summary}')
+        from v34_evidence import emit
+        emit(self,'info1c-preparation',status=status,statistics=self._info1c_work_stats,
+             timing_scope='core RX through publication, before final summary serialization; excludes DCE/RTP threads')
+
+    def _info1c_steps(self):
+        self._ev("tone A heard; ending L2, preparing INFO1c")
+        # Snapshot before the first yield: future RX callbacks must not move
+        # the echo measurement's end or admit later peer tones into its fit.
+        x, rx_end, tx_end = self._rx, self.rx_t, self.t
+        # analyze_probe already measured this same immutable L2. Do not run
+        # the 21-tone frequency fit a second time in the publication callback.
+        measured_offset = (self.probe_result or {}).get('freq_offset_hz')
+        self._info1c_frequency = (self.freq_offset_units if measured_offset is None
+                                  else int(max(-511,min(511,round(measured_offset/.02)))))
+        yield dict(step='info1c-frequency-field')
+        ec = self._ec
+        l2, rtd = getattr(self, '_l2_start_rx', None), self.rtd_samples
+        if ec is not None and l2 is not None and rtd is not None:
+            off = self.l2_start_t-l2
+            hint = rtd-off
+            # L1's length more than the search's own reach: samples before the step at every delay
+            lo, hi = l2+rtd-int(.10*FS)-int(.160*FS), rx_end-int(.05*FS)
+            def stop_search():
+                work = getattr(self, '_info1c_work', None)
+                # Leave 150ms of the bounded preparation window for the
+                # selected fit and at least one measured rate projection.
+                return work is not None and (self.rx_t >= work.deadline_sample-int(.15*FS)
+                    or work.clock() >= work.wall_deadline-.15)
+            info = yield from ec.train_steps(lo, hi, hint-int(.10*FS), hint+int(.10*FS),
+                tx_span=(self.l2_start_t-int(.160*FS),tx_end), event_tx=self.l2_start_t,
+                should_stop=stop_search)
+            self._ev(f"far-echo canceller: {info}")
+            if ec.enabled:
+                # Avoid copying/re-filtering the whole recording; only the
+                # finite spectrum-scoring window is needed below.
+                window = probe_echo_window(x,l2,rtd,rx_end-int(.05*FS))
+                if window is not None:
+                    first = int(l2+rtd+.05*FS)
+                    echo = probe_echo_tones(ec.residual(first,first+len(window)))
+                else:
+                    echo = None
+            else:
+                window = probe_echo_window(x,l2,rtd,rx_end-int(.05*FS))
+                echo = probe_echo_tones(window) if window is not None and len(window)>400 else None
+        else:
+            echo = None
+        yield dict(step='echo-spectrum')
+        self._probe_for_rate = v34_rate_select.with_echo(self.probe_result,echo)
         if self._probe_for_rate is not self.probe_result:
             self._ev(f"echo of our probe: {self._probe_for_rate.get('echo_note')}")
-        blocks = v34_rate_select.project(self._probe_for_rate, self.symbol_rates)
+        return (yield from v34_rate_select.project_steps(self._probe_for_rate,self.symbol_rates))
+
+    def _publish_info1c(self, blocks) -> None:
         self._ev(f"INFO1c projection: {[(b['max_rate'], b['hi_carrier']) for b in blocks]}")
         self._info1c_blocks = blocks
-        info = vi.build_info1c(blocks=blocks, freq_offset=self.freq_offset_units)
+        offset = getattr(self, '_info1c_frequency', None)
+        if offset is None:
+            offset = self.freq_offset_units
+        info = vi.build_info1c(blocks=blocks, freq_offset=offset)
+        from v34_evidence import info_tx
+        info_tx(self, info)
         sig = vi.InfoModulator("call", amplitude=self.amp, guard=False).modulate(info, tail_bits=2)
-        self._play(ArraySrc(sig), [Silence()])
-        self.stage = "info1c_sent"
-        self.info1c_sent_t = self.t + len(sig)
-        self._info_checked = 0
+        with self._tx_lock:
+            self._play(ArraySrc(sig), [Silence()])
+            self.stage = "info1c_sent"
+            self.info1c_sent_t = self.t + len(sig)
+            self._info_checked = 0
 
     @property
     def freq_offset_units(self) -> int:
@@ -2019,6 +2529,13 @@ def freq_offset_units(l2) -> int:
     return int(max(-511, min(511, round(probe_frequency_offset(l2) / 0.02))))
 
 
+def p3_relock_bar(lock: float) -> float:
+    """The correlation a phase-3 S/PP search must beat after a lock at ``lock`` failed training: clearly above it
+    (a whole S/PP correlates ~0.84, a partial one ~0.6), but never past what a correlation can reach -- a lock
+    already near 1 (0.954 live, Shurato's 2026-12-18, then "above 1.05") leaves half its distance to 1 to beat."""
+    return min(lock + 0.1, (lock + 1.0) / 2)
+
+
 def received_offset_hz(probe: dict | None) -> float:
     """The far carrier's offset this receiver measured on its L2 (analyze_probe), to demodulate phase 3 on."""
     return float((probe or {}).get("freq_offset_hz") or 0.0)
@@ -2071,6 +2588,16 @@ def channel_from_probe(probe: dict | None) -> dict | None:
 
 def predicted_equalizer_mse(probe: dict | None, baud: float, fc: float, role: str = "call", seed: int = 1,
                             span: int = 12):
+    """Synchronous adapter for the staged probe equalizer prediction."""
+    work = predicted_equalizer_mse_steps(probe, baud, fc, role, seed, span)
+    while True:
+        try:
+            next(work)
+        except StopIteration as done:
+            return done.value
+
+def predicted_equalizer_mse_steps(probe: dict | None, baud: float, fc: float, role: str = "call", seed: int = 1,
+                            span: int = 12, reference_cache=None):
     """The phase-3 equalizer mse our own trainer would reach on the probed line, by running it: PP + 700 TRN
     symbols modulated at ``baud``/``fc``, passed through the probed channel response (channel_from_probe), with
     noise shaped to the probe's per-tone SNR, then acquired and fitted exactly as phase 3 does (span 12, widened by
@@ -2080,6 +2607,7 @@ def predicted_equalizer_mse(probe: dict | None, baud: float, fc: float, role: st
     leaves on a dispersive line (V.56bis 8a: ~20 dB by probe, ~12 dB equalized). Returns (mse, span), or None
     without a usable probe."""
     channel = channel_from_probe(probe)
+    yield {"step": "prediction-channel-estimate"}
     snr = (probe or {}).get("tone_snr_db") or {}
     if not channel or not snr:
         return None
@@ -2088,7 +2616,12 @@ def predicted_equalizer_mse(probe: dict | None, baud: float, fc: float, role: st
     trn, _ = v34_tx.trn_symbols(700, role)
     lead = np.zeros(64, dtype=complex)
     seq = np.concatenate([v34_tx.s_signal(128), v34_tx.s_signal(16, True), pp, trn])
-    x = v34_tx.qam_modulate(np.concatenate([lead, seq, lead]), baud, fc, 1000.0)
+    yield {"step": "prediction-symbols"}
+    # Synthetic rate prediction only: 512-sample tiles amortize pulse-vector
+    # overhead without returning to the unbounded full-waveform evaluation.
+    x = yield from v34_tx.qam_modulate_steps(np.concatenate([lead, seq, lead]), baud, fc, 1000.0,
+                                           block=512)
+    yield {"step": "prediction-waveform"}
     n = len(x)
     nfft = 1 << int(math.ceil(math.log2(2 * n)))
     f = np.fft.rfftfreq(nfft, 1.0 / FS)
@@ -2105,17 +2638,23 @@ def predicted_equalizer_mse(probe: dict | None, baud: float, fc: float, role: st
     nmag = np.sqrt(np.where(band, sm / np.maximum(snr_f, 1e-3), 0.0) / 2)
     N = nmag * (rng.standard_normal(len(f)) + 1j * rng.standard_normal(len(f)))
     y = np.fft.irfft(Y + N, nfft)[:n]
+    yield {"step": "prediction-channel"}
     R = v34_rx.Phase3Rx(baud, fc, role)
-    got = R.acquire(y, seq=seq[:432], channel=channel)
+    got = yield from R.acquire_steps(y, seq=seq[:432], channel=channel, block=512,
+                                    reference_cache=reference_cache)
     if got is None:
         return None
+    yield {"step": "prediction-acquire"}
     R._z = R.update_baseband(y)
+    yield {"step": "prediction-baseband"}
     known = np.concatenate([pp, trn])
     base = span
-    mse = R.train_known(known, 144, span=base)
+    mse = yield from R.train_known_steps(known,144,span=base)
+    yield {"step": "prediction-fit"}
     wide = base + 2 * int(math.ceil(channel_delay_spread(channel) * baud))
     if mse > v34_rx.P3_WIDEN_MSE and wide > base:
-        mse_w = R.train_known(known, 144, span=wide)
+        mse_w = yield from R.train_known_steps(known,144,span=wide)
+        yield {"step": "prediction-wide-fit"}
         if mse_w < mse:
             mse, span = mse_w, wide
     return float(mse), span

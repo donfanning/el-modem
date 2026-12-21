@@ -92,6 +92,12 @@ class FeedbackValidity:
         self.trellis_erasure_intervals=0
         self.first_trellis_erasure=self.last_trellis_erasure=None
 
+    def precoded_data(self):
+        """Data with a precoder: the product's plain ``hold`` was measured without one only, so it just observes.
+        The combined recovery and the split modes are asked for by name and stay."""
+        if self.mode=='hold' and not gap_recovery_enabled():
+            self.hold_dsp=self.hold_carrier=self.hold_timing=self.discard_quality=False
+
     def add(self,start,count):
         if not isinstance(start,int) or not isinstance(count,int) or start<0 or count<=0:
             raise ValueError('positive raw PCM concealment range required')
@@ -153,9 +159,16 @@ class FeedbackValidity:
             decoder_samples_preserved=True,payload_truth_used=False)
 
 
-def register_concealed_ranges(core,ranges):
-    """Register retained RX concealment spans once the Phase-4 guard exists."""
-    eq=getattr(getattr(core,'_p4rcv',None),'eq',None)
+def mark_lost(R,source_offset,ranges):
+    """Tell a training front end where its buffer starts in the received audio, and which of that audio was made up
+    (``ranges``: the engine's own list of (start, count), so gaps noted later are seen too)."""
+    R._pcm_source_offset=source_offset
+    R.lost_ranges=ranges
+
+
+def register_concealed_ranges(core,ranges,eq=None):
+    """Register retained RX concealment spans once the receiver (``eq``; by default phase 4's) exists."""
+    if eq is None:eq=getattr(getattr(core,'_p4rcv',None),'eq',None)
     guard=getattr(eq,'_transport_guard',None)
     if guard is None:return 0
     registered=0
@@ -172,6 +185,13 @@ def note_concealed(core,start,count):
     # V34Caller retains those spans and backfills them when it creates the
     # receiver; do not discard them based on data-state initialization.
     register_concealed_ranges(core,((start,count),))
+    # Phase 3 trains on TRN as well, and a short gap filled with likely audio is invisible to its silence guard.
+    phase3=getattr(core,'_p3_rcv',None)
+    if phase3 is None and isinstance(getattr(core,'_p3',None),dict):phase3=core._p3.get('rcv')
+    eq=getattr(phase3,'eq',None)
+    # The answerer carries its phase-3 equalizer into phase 4, where it was served above.
+    if eq is not None and eq is not getattr(getattr(core,'_p4rcv',None),'eq',None):
+        register_concealed_ranges(core,((start,count),),eq)
 
 
 def held_symbols(eq):

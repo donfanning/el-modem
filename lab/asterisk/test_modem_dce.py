@@ -21,6 +21,7 @@ except ImportError:                 # Windows: no PTYs
     tty = None
 import types
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
@@ -49,12 +50,14 @@ from modem_dce import (
     linear_to_ulaw,
     normalize_dial_number,
     v42_break_can_be_delivered,
+    v42_release_blocks_dte_data,
     ulaw_to_linear,
     v34_rx_timing_slips,
     run_pty,
 )
 from g711 import alaw_to_linear, linear_to_alaw
 from call_progress import (
+    AnsweredCallVoiceWatch,
     BusyToneDetector,
     OutgoingCallProgressMonitor,
     RingbackToneDetector,
@@ -82,6 +85,26 @@ class EnvironmentFlagTests(unittest.TestCase):
         for value in ("1", "true", "yes", "on", "/tmp/capture"):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"MODEM_DEBUG": value}):
                 self.assertTrue(_env_enabled("MODEM_DEBUG"))
+
+
+class V42PostReleaseDeliveryTests(unittest.TestCase):
+    def test_only_an_established_link_released_to_raw_mode_is_blocked(self):
+        for mode in ("lapm", "recovering"):
+            with self.subTest(mode=mode):
+                engine = SimpleNamespace(v42_mode=mode, v42_ever_established=True)
+                self.assertFalse(v42_release_blocks_dte_data(SimpleNamespace(_v22=engine)))
+        for mode in ("failed", "lost", "off"):
+            with self.subTest(mode=mode):
+                engine = SimpleNamespace(v42_mode=mode, v42_ever_established=True)
+                self.assertTrue(v42_release_blocks_dte_data(SimpleNamespace(_v22=engine)))
+        never_established = SimpleNamespace(
+            _v22=SimpleNamespace(v42_mode="failed", v42_ever_established=False))
+        self.assertFalse(v42_release_blocks_dte_data(never_established))
+
+    def test_v8_chain_uses_the_active_engine_release_state(self):
+        engine = SimpleNamespace(v42_mode="failed", v42_ever_established=True)
+        session = SimpleNamespace(_auto=SimpleNamespace(engine=engine), _v22=None)
+        self.assertTrue(v42_release_blocks_dte_data(session))
 
 
 class V90DceProfileWiringTests(unittest.TestCase):
@@ -560,7 +583,7 @@ class V90DceProfileWiringTests(unittest.TestCase):
 
 
 class ConnectDeadlineTests(unittest.TestCase):
-    """The connect deadline restarts with each training restart, up to a bound (2026-11-22 Astound call)."""
+    """The connect watchdog counts from the handshake's latest progress; S7 bounds the attempt (2026-11-22 Astound call)."""
 
     @staticmethod
     def session(engine):
@@ -571,7 +594,7 @@ class ConnectDeadlineTests(unittest.TestCase):
         session._want_v42, session._v42_xid_fallback = False, True
         return session
 
-    def test_a_retrain_restarts_the_deadline_and_the_restarts_are_bounded(self):
+    def test_a_retrain_restarts_the_deadline(self):
         import modem_dce
         from types import SimpleNamespace
         from unittest import mock
@@ -588,14 +611,113 @@ class ConnectDeadlineTests(unittest.TestCase):
             self.assertFalse(session.failed)
             clock[0] = 86.0
             self.assertTrue(session.failed)
-            self.assertIn("training restart 1", session.failure_cause())
-            clock[0] = 100.0
-            engine.training_restarts = modem_dce.V22_CONNECT_MAX_RESTARTS + 1   # past the bound: no extension
-            self.assertTrue(session.failed)
-            plain = self.session(SimpleNamespace(state="training"))   # engines without the counter keep 45 s
+            self.assertIn("after 1 training restarts", session.failure_cause())
+            plain = self.session(SimpleNamespace(state="training"))   # an engine that never moves: 45 s
             clock[0] = 46.0
             self.assertTrue(plain.failed)
-            self.assertEqual(plain.failure_cause(), "connect timeout: no negotiation within 45.0 s")
+            self.assertEqual(plain.failure_cause(), "connect timeout: no handshake progress for 45 s")
+
+    def test_handshake_progress_keeps_the_watchdog_from_firing(self):
+        # The watchdog is a no-progress bound: a handshake that keeps reaching new stages is paced by its own
+        # protocol timers, not by a fixed time from the start of the call or a count of restarts.
+        import modem_dce
+        from types import SimpleNamespace
+        from unittest import mock
+        clock = [0.0]
+        core = SimpleNamespace(stage="info0")
+        engine = SimpleNamespace(state="training", caller=core, training_restarts=0)
+        session = self.session(SimpleNamespace(state="training", kind="v34", engine=engine))
+        with mock.patch.object(modem_dce.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(modem_dce.OnlineAudioSession, "negotiation_complete",
+                                  new_callable=mock.PropertyMock, return_value=False):
+            for t, stage in ((30.0, "probing"), (60.0, "info1c_sent"), (90.0, "phase3"), (120.0, "p4_mp")):
+                clock[0] = t
+                core.stage = stage
+                self.assertFalse(session.failed, stage)
+            clock[0] = 164.0                                 # 44 s without a new stage
+            self.assertFalse(session.failed)
+            clock[0] = 166.0
+            self.assertTrue(session.failed)
+            self.assertIn("no handshake progress", session.failure_cause())
+
+    def test_s7_bounds_the_whole_attempt(self):
+        import modem_dce
+        from types import SimpleNamespace
+        from unittest import mock
+        clock = [0.0]
+        core = SimpleNamespace(stage="a")
+        session = self.session(SimpleNamespace(state="training", caller=core))
+        session._wait_for_carrier = 60.0
+        with mock.patch.object(modem_dce.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(modem_dce.OnlineAudioSession, "negotiation_complete",
+                                  new_callable=mock.PropertyMock, return_value=False):
+            for t in range(10, 61, 10):                      # progress every 10 s
+                clock[0] = float(t)
+                core.stage = "a" if t % 20 else "b"
+                self.assertFalse(session.failed, t)
+            clock[0] = 61.0
+            core.stage = "c"
+            self.assertTrue(session.failed)
+            self.assertEqual(session.failure_cause(), "connect timeout: no carrier within S7 = 60 s")
+
+    def test_s7_stops_once_the_carrier_is_up(self):
+        # Heights / Party Bowl (2026-12-09): data mode at 16-21 s, retrains and V.42 start after it, cut off by S7.
+        import modem_dce
+        from types import SimpleNamespace
+        from unittest import mock
+        clock = [0.0]
+        core = SimpleNamespace(stage="a")
+        session = self.session(SimpleNamespace(state="training", caller=core))
+        session._wait_for_carrier = 60.0
+        up = [False]
+        with mock.patch.object(modem_dce.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(modem_dce.OnlineAudioSession, "_line_up", lambda self: up[0]), \
+                mock.patch.object(modem_dce.OnlineAudioSession, "negotiation_complete",
+                                  new_callable=mock.PropertyMock, return_value=False):
+            clock[0] = 20.0
+            core.stage = "data"
+            up[0] = True                                     # carrier up at 20 s
+            self.assertFalse(session.failed)
+            up[0] = False                                    # a retrain drops it again
+            for t in range(30, 91, 10):                      # retrains and V.42 keep moving past 60 s
+                clock[0] = float(t)
+                core.stage = "data" if t % 20 else "info1c_sent"
+                self.assertFalse(session.failed, t)
+
+    def test_restarts_of_the_engine_the_v8_chain_selected_restart_the_deadline(self):
+        # Automode's session engine is the V.8 chain, which keeps no count: the selected engine does. Particles BBS
+        # (2026-12-08) reached data mode at 42.6 s after two V.34 retrains and was cut off at 45.0 s.
+        import modem_dce
+        from types import SimpleNamespace
+        from unittest import mock
+        clock = [40.0]
+        selected = SimpleNamespace(state="training", training_restarts=0)
+        chain = SimpleNamespace(state="training", engine=selected)          # no training_restarts on the chain
+        session = self.session(chain)
+        with mock.patch.object(modem_dce.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(modem_dce.OnlineAudioSession, "negotiation_complete",
+                                  new_callable=mock.PropertyMock, return_value=False):
+            self.assertFalse(session.failed)
+            selected.training_restarts = 2                   # two retrains by 40 s
+            self.assertFalse(session.failed)
+            clock[0] = 46.0                                  # past 45 s from the call's start, inside 45 s of the retrain
+            self.assertFalse(session.failed)
+            clock[0] = 86.0
+            self.assertTrue(session.failed)
+            self.assertIn("after 2 training restarts", session.failure_cause())
+
+    def test_v34_wrappers_report_retrains_and_startup_info1_retries(self):
+        import v34_modem
+        import v34_answer_modem
+        from types import SimpleNamespace
+        for cls, core in ((v34_modem.V34Modem, "caller"), (v34_answer_modem.V34AnswerModem, "answerer")):
+            with self.subTest(cls=cls.__name__):
+                modem = cls.__new__(cls)
+                modem._retrains = 1
+                setattr(modem, core, SimpleNamespace(_info1_retries=2))
+                self.assertEqual(modem.training_restarts, 3)
+                setattr(modem, core, None)                   # a core being replaced
+                self.assertEqual(modem.training_restarts, 1)
 
 
 class MetricsSerializationTests(unittest.TestCase):
@@ -867,6 +989,7 @@ class DtrLapmReleaseIntegrationTests(unittest.TestCase):
         shared = {"events": [], "sip_hungup": False, "dtr1_ok_before_hangup": False}
         from modem_dce import AtDce as RealAtDce
         created_dces = []
+        serial_mode = [None]
 
         class FakeSerial:
             def __init__(self, hangup_mode):
@@ -900,6 +1023,14 @@ class DtrLapmReleaseIntegrationTests(unittest.TestCase):
                     shared["dtr1_ok_before_hangup"] = not shared["sip_hungup"]
                     self.ath_sent = True
                     self.dte.sendall(b"ATH\r")
+                if shared.get("followup_at") is not None:
+                    shared["after_followup"] += data
+                if (self.hangup_mode == "ath" and self.ath_sent and shared.get("followup_at") is None
+                        and b"\r\nOK\r\n" in data):
+                    # Demo finding 8: a command typed right after ATH's OK, while LAPM's
+                    # DISC/UA release still drains, must run (it used to get a bare ERROR).
+                    shared["followup_at"] = time.monotonic()
+                    self.dte.sendall(b"AT&F\r")
                 if (self.hangup_mode in ("ath", "dtr0") and self.escape_started
                         and not self.ath_sent and b"\r\nOK\r\n" in data):
                     if self.hangup_mode == "dtr0":
@@ -1004,6 +1135,10 @@ class DtrLapmReleaseIntegrationTests(unittest.TestCase):
                 return 5.0
 
             def v42_release_complete(self):
+                if serial_mode[0] == "ath":
+                    # Hold the release open until the follow-up command has been typed into it.
+                    at = shared.get("followup_at")
+                    return self.release_polls >= 2 and at is not None and time.monotonic() >= at + 0.2
                 return self.release_polls >= 2
 
             def link_stats(self):
@@ -1016,7 +1151,8 @@ class DtrLapmReleaseIntegrationTests(unittest.TestCase):
         for hangup_mode in ("dtr0", "dtr", "dtr1", "dtr3", "ath"):
             with self.subTest(hangup_mode=hangup_mode):
                 shared.update(events=[], sip_hungup=False, dtr1_ok_before_hangup=False,
-                              dtr0_connected_after_drop=False)
+                              dtr0_connected_after_drop=False, followup_at=None, after_followup=b"")
+                serial_mode[0] = hangup_mode
                 serial = FakeSerial(hangup_mode)
                 dtr_value = {"dtr0": 0, "dtr1": 1, "dtr": 2, "dtr3": 3}.get(hangup_mode)
                 setup = (f"ATS7=90&D{dtr_value}\r" if hangup_mode == "dtr3"
@@ -1056,6 +1192,10 @@ class DtrLapmReleaseIntegrationTests(unittest.TestCase):
                     self.assertEqual(created_dces[-1].registers[7], 60,
                                      "&D3 must restore factory profile after hangup")
                     self.assertEqual(created_dces[-1].dtr_behavior, 2)
+                if hangup_mode == "ath":
+                    self.assertIsNotNone(shared["followup_at"])
+                    self.assertIn(b"AT&F\r\r\nOK\r\n", shared["after_followup"])
+                    self.assertNotIn(b"ERROR", shared["after_followup"])
                 session = fake_sessions[0]
                 self.assertTrue(session.release_requested)
                 self.assertGreaterEqual(session.release_polls, 2)
@@ -1659,7 +1799,7 @@ class StrictXidDceIntegrationTests(unittest.TestCase):
                 self.audio_codec = "pcmu"
                 self.hungup = False
 
-            def dial(self, number):
+            def dial(self, number, timeout=None):
                 shared["events"].append(("sip_dial", number))
                 shared["events"].append("sip_connected")
                 self.on_connected(peer_sock.getsockname())
@@ -2780,11 +2920,11 @@ class AtiScreenTests(unittest.TestCase):
 
     def test_identification_screens(self) -> None:
         dce = AtDce()
-        self.assertEqual(self.ati(dce, 0), "ATI0\r\r\n0060\r\n\r\nOK\r\n")        # code, blank line, OK like a Courier
+        self.assertEqual(self.ati(dce, 0), "ATI0\r\r\n0100\r\n\r\nOK\r\n")        # code, blank line, OK like a Courier
         self.assertRegex(self.ati(dce, 1), r"\r\n[0-9A-F]{4}\r\n\r\nOK\r\n$")
         self.assertIn("\r\nOK\r\nOK\r\n", self.ati(dce, 2))                    # self-test OK, then the command's own OK
         out = self.ati(dce, 3)
-        for text in ("El-Modem Software Modem", "Build date:", "Revision: 0.6.0-rc1", "https://github.com/donfanning/el-modem"):
+        for text in ("El-Modem Software Modem", "Build date:", "Revision: 1.0.0", "https://github.com/donfanning/el-modem"):
             self.assertIn(text, out)
         for n in (7, 8, 9, 10, 11, 12, 15, 16, 17):
             self.assertTrue(self.ati(dce, n).endswith("OK\r\n"), n)
@@ -3401,6 +3541,98 @@ class BusyToneTests(unittest.TestCase):
         )
         self.assertEqual(busy_monitor.feed_pcm(busy_pcm), "BUSY")
         self.assertEqual(busy_outcomes, ["BUSY"])
+
+
+class AnsweredCallVoiceTests(unittest.TestCase):
+    """A call answered by speech, with no modem answer signal before it, ends VOICE rather than NO CARRIER."""
+
+    @staticmethod
+    def _speech(frames: int = 12) -> bytes:
+        speech = []
+        for sample_index in range(160 * frames):
+            frame_index, local_index = divmod(sample_index, 160)
+            fundamental = 150 + (frame_index % 4) * 15
+            value = sum((5000 // harmonic) * math.sin(2 * math.pi * fundamental * harmonic * local_index / 8000)
+                        for harmonic in range(2, 17))
+            speech.append(max(-32768, min(32767, round(value))))
+        return struct.pack(f"<{len(speech)}h", *speech)
+
+    @staticmethod
+    def _tones(freqs, seconds: float = 0.3, amplitude: int = 6000) -> bytes:
+        count = int(seconds * 8000)
+        return struct.pack(f"<{count}h", *(
+            round(sum(amplitude * math.sin(2 * math.pi * f * i / 8000) for f in freqs) / len(freqs))
+            for i in range(count)))
+
+    def test_speech_before_any_answer_signal_is_a_voice(self) -> None:
+        watch = AnsweredCallVoiceWatch()
+        watch.feed_pcm(self._speech())
+        self.assertTrue(watch.voice)
+
+    def test_each_modem_answer_signal_ends_the_watch_before_training(self) -> None:
+        # ANS/ANSam, Bell 212A/103 answer, V.22bis USB1, V.21 answer channel, V.32 AC: then broadband training.
+        for freqs in ((2100,), (2225,), (2250,), (1650,), (1850,), (600, 3000)):
+            with self.subTest(freqs=freqs):
+                watch = AnsweredCallVoiceWatch()
+                watch.feed_pcm(self._tones(freqs))
+                self.assertTrue(watch.modem_heard)
+                watch.feed_pcm(self._speech())
+                self.assertFalse(watch.voice_heard)
+                self.assertFalse(watch.voice)
+
+    def test_an_announcement_then_a_modem_is_not_a_voice(self) -> None:
+        watch = AnsweredCallVoiceWatch()
+        watch.feed_pcm(self._speech())
+        watch.feed_pcm(self._tones((2100,)))
+        self.assertTrue(watch.voice_heard)
+        self.assertFalse(watch.voice)
+
+    def test_flat_line_noise_is_not_a_voice(self) -> None:
+        # The call-isolation fixture's far end sends Gaussian noise; flat noise has no speech tilt.
+        import random
+        rnd = random.Random(1)
+        watch = AnsweredCallVoiceWatch()
+        watch.feed_pcm(struct.pack("<16000h", *(max(-32768, min(32767, int(rnd.gauss(0, 3000))))
+                                                for _ in range(16000))))
+        self.assertFalse(watch.voice_heard)
+        # Codex 1531: quieter broadband noise.
+        import numpy as np
+        watch = AnsweredCallVoiceWatch()
+        watch.feed_pcm(np.random.default_rng(9).normal(0, 500, 8000).astype("<i2").tobytes())
+        self.assertFalse(watch.voice_heard)
+
+    def test_ringback_and_our_calling_signals_are_neither(self) -> None:
+        # In-band ringback (440+480 Hz), CNG 1100 Hz and V.8 CM/CI FSK (980/1180 Hz) echoes.
+        watch = AnsweredCallVoiceWatch()
+        for freqs in ((440, 480), (1100,), (980,), (1180,)):
+            watch.feed_pcm(self._tones(freqs, seconds=1.0))
+        self.assertFalse(watch.modem_heard)
+        self.assertFalse(watch.voice_heard)
+
+    def test_dce_reports_voice_only_for_a_voice_answered_call(self) -> None:
+        dce = AtDce(dial=lambda _number: None)
+        dce.feed(b"ATE0\r")
+        dce.feed(b"ATD5551212\r")
+        dce.take_notifications()
+        dce.answered_voice_watch = AnsweredCallVoiceWatch()
+        dce.answered_voice_watch.feed_pcm(self._speech())
+        dce.notify_call_progress("NO CARRIER")
+        self.assertEqual(dce.take_notifications(), b"\r\nVOICE\r\n")
+        self.assertIsNone(dce.answered_voice_watch)
+
+        dce.feed(b"ATD5551212\r")
+        dce.take_notifications()
+        dce.answered_voice_watch = AnsweredCallVoiceWatch()
+        dce.answered_voice_watch.feed_pcm(self._tones((2100,)) + self._speech())
+        dce.notify_call_progress("NO CARRIER")
+        self.assertEqual(dce.take_notifications(), b"\r\nNO CARRIER\r\n")
+
+        dce.feed(b"ATD5551212\r")
+        dce.take_notifications()
+        watch = dce.answered_voice_watch = AnsweredCallVoiceWatch()
+        dce.notify_call_progress("CONNECT")
+        self.assertIsNone(dce.answered_voice_watch)
+        self.assertTrue(watch.stopped)
 
 
 class LinearUlawRoundTripTests(unittest.TestCase):
@@ -5760,7 +5992,7 @@ class OnlineAudioSessionTests(unittest.TestCase):
                 self.audio_codec = "pcmu"
                 self.hungup = False
 
-            def dial(self, number):
+            def dial(self, number, timeout=None):
                 self.on_connected(peer_sock.getsockname())
 
             def hangup(self):
@@ -7465,7 +7697,7 @@ class V21DceIntegrationTests(unittest.TestCase):
                 self.audio_codec = "pcmu"
                 self.hungup = False
 
-            def dial(self, number):
+            def dial(self, number, timeout=None):
                 shared["dialed_number"] = number
                 self.on_connected(peer_sock.getsockname())
 
@@ -7822,7 +8054,7 @@ class V23SessionTests(unittest.TestCase):
                     self.on_connected = kwargs["on_connected"]
                     self.audio_codec = "pcmu"
 
-                def dial(self, number):
+                def dial(self, number, timeout=None):
                     shared["dialed_number"] = number
                     self.on_connected(peer_sock.getsockname())
 
@@ -8365,6 +8597,73 @@ class V23SessionTests(unittest.TestCase):
             self.assertEqual(rx.returncode, 0, rx.stderr.decode(errors="replace"))
             self.assertEqual(rx.stdout, payload)
 
+    def test_automode_answer_step_to_300_keeps_terminal_byte_order(self) -> None:
+        """Writes during V.8, the provisional V.22 answer, the switch tick and after CONNECT reach the caller in order."""
+        from bell103_engine import Bell103Engine
+        from v8 import V8_MOD_V21, V8_MOD_V22, V8_MOD_V32, V8_MOD_V34
+
+        for standard, kind in (("bell103", "b103"), ("v21", "v21")):
+            with self.subTest(standard=standard):
+                sock, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                session = OnlineAudioSession(
+                    sock, ("127.0.0.1", 9), "answer", "originate", line_mode="chain",
+                    chain={"allow": V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21})
+                caller = Bell103Engine(True, standard=standard)
+                to_caller = bytearray()
+                try:
+                    session.feed_terminal_bytes(b"early")
+                    caller_on = pending = after = False
+                    for _ in range(0, 20 * 8000, 160):
+                        chain = session._v22
+                        answer_pcm = struct.pack("<160h", *session._next_frame_samples())
+                        if not caller_on and chain.kind == "v22":
+                            session.feed_terminal_bytes(b"mid")
+                            caller_on = True
+                        caller_pcm = (struct.pack("<160h", *caller.tx_samples(160)) if caller_on else bytes(320))
+                        to_caller.extend(caller.feed_pcm(answer_pcm))
+                        chain.feed_pcm(caller_pcm)
+                        if not pending and chain.kind == kind:
+                            session.feed_terminal_bytes(b"pending")     # before the next transmit tick
+                            pending = True
+                        if not after and pending and chain.is_settled() and caller.connected:
+                            session.feed_terminal_bytes(b"after")
+                            after = True
+                    self.assertEqual(session._v22.kind, kind)
+                    self.assertEqual(bytes(to_caller), b"earlymidpendingafter")
+                finally:
+                    session.stop()
+                    sock.close()
+                    peer.close()
+
+    def test_v23_listening_caller_keeps_bytes_typed_before_the_answer(self) -> None:
+        """Bytes typed during V.25 wait for the channel choice instead of being dropped at release."""
+        for host_mark, tx_baud in ((1300.0, 75), (390.0, 1200)):
+            with self.subTest(host_mark=host_mark):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.bind(("127.0.0.1", 0))
+                session = OnlineAudioSession(
+                    sock, ("127.0.0.1", 9), "originate", "answer",
+                    line_mode="v23", v23_rate=1200, v23_switched_call_setup=True,
+                )
+                try:
+                    session.feed_terminal_bytes(b"abc")
+                    line = ([2100.0] * 60 + [0.0] * 10 + [host_mark] * 25)   # ANS, silence, host idle mark (20-ms frames)
+                    sequence = timestamp = 0
+                    for index, hz in enumerate(line):
+                        frame = [round(12000 * math.sin(2 * math.pi * hz * (index * 160 + i) / 8000)) if hz else 0
+                                 for i in range(160)]
+                        packet = struct.pack("!BBHII", 0x80, 0, sequence, timestamp, 0x56323353)
+                        packet += bytes(linear_to_ulaw(sample) for sample in frame)
+                        session.handle_rtp_datagram(("127.0.0.1", 49152), packet, received_at=time.monotonic())
+                        sequence, timestamp = sequence + 1, timestamp + 160
+                    session._flush_held_terminal_bytes()
+                    self.assertFalse(session._v22.listening)
+                    self.assertEqual(session._v22.tx_baud, tx_baud)
+                    self.assertEqual(session._v22.pending_bits(), 30)
+                finally:
+                    session.stop()
+                    sock.close()
+
     def test_v23_rtp_sessions_exchange_asymmetric_payloads_in_both_modes(self) -> None:
         for rate in (600, 1200):
             with self.subTest(forward_baud=rate):
@@ -8556,7 +8855,7 @@ class V23SessionTests(unittest.TestCase):
                         self.audio_codec = "pcmu"
                         self.hungup = False
 
-                    def dial(self, number):
+                    def dial(self, number, timeout=None):
                         shared["dialed_number"] = number
                         self.on_connected(peer_sock.getsockname())
 

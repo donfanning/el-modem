@@ -4,6 +4,8 @@ import os
 import socket
 import time
 
+from handshake_words import words
+
 class Channel:
     LIMIT = 262144
     def __init__(self, sock):
@@ -39,12 +41,16 @@ class WorkerControl:
         self.next_status=0.; self.terminal=None; self.terminal_backend=None; self.pending=bytearray()
         self.rd_until=0.; self.sd_until=0.; self.counts=(0,0)
         self.resent_seen=None; self.arq_flash_until=0.     # ARQ flashes for a moment on each LAPM retransmission
+        self.event_session=None; self.event_seen=set()
         # Each finished call gets an identity that is unique across worker restarts and does not depend on its
         # timestamp alone: this worker's start plus a sequence number.
         self.call_nonce=f'{os.getpid()}-{time.time_ns()}'; self.call_seq=0; self.call_last=None; self.call_id=None
         self.event_marks={}                 # id(engine) -> how many of its events were already sent
     def poll(self, dce, ser, registration, session, iax_registered=False,
-             iax_configured=False):
+             iax_configured=False, releasing=False):
+        """``releasing``: ATH/DTR already returned the DTE to command mode (OK, CD dropped) and the session only
+        lives on while LAPM's DISC/UA release drains. The panel follows the DTE: no carrier, no call; OH stays lit
+        until the line is released."""
         from modem_settings import snapshot, set_value
         now=time.monotonic()
         for message in self.channel.receive():
@@ -119,12 +125,16 @@ class WorkerControl:
             if counts[0]!=self.counts[0]: self.rd_until=now+.15
             if counts[1]!=self.counts[1]: self.sd_until=now+.15
             self.counts=counts
-            carrier=bool(dce.online or (session and session.negotiation_complete))
+            carrier=not releasing and bool(dce.online or (session and session.negotiation_complete))
             signals=ser.signals()
             # MR means registered to Asterisk, on either transport. It was a
             # hardcoded True, so it showed lit whether or not anything had
             # registered, and could never distinguish SIP from IAX.
             registered=bool(registration and registration.registered) or bool(iax_registered)
+            # With no registrar configured (direct SIP, a loopback pair) there is
+            # nothing to register with, so MR is the power lamp: the worker is up
+            # and answers AT. Dark MR there read as a dead modem (demo finding 9).
+            registration_disabled=not registered and not (registration or iax_configured)
             # HS/DC/EC were left unwired in the dashboard mapping. Semantics follow the
             # owner's chosen panel: replace RS/SYN with DC/EC, retain ARQ.
             #   HS  high speed: the requested threshold is >= 9600 bps.
@@ -169,9 +179,12 @@ class WorkerControl:
             else:
                 owner='external' if terminal_present else 'none'
             signals.update(AA=bool(dce.registers[0]),CD=carrier if dce.carrier_detect else True,
-                           OH=bool(carrier or dce.outgoing_pending or dce._answering or getattr(dce,'busy_out',False)),
-                           RD=now<self.rd_until,SD=now<self.sd_until,MR=registered,
-                           HS=rate>=9600,DC=compress,EC=v42=='lapm',ARQ=v42=='lapm',ARQ_FLASH=now<self.arq_flash_until,
+                           OH=bool(carrier or releasing or dce.outgoing_pending or dce._answering
+                                   or getattr(dce,'busy_out',False)),
+                           RD=now<self.rd_until,SD=now<self.sd_until,MR=registered or registration_disabled,
+                           HS=not releasing and rate>=9600,DC=not releasing and compress,
+                           EC=not releasing and v42=='lapm',ARQ=not releasing and v42=='lapm',
+                           ARQ_FLASH=not releasing and now<self.arq_flash_until,
                            RI=bool(dce.incoming_ringing))
             value=dict(state='connected' if carrier else 'dialing' if dce.outgoing_pending else 'ringing' if dce.incoming_ringing
                        else 'busy' if getattr(dce,'busy_out',False) else 'idle',
@@ -253,16 +266,29 @@ class WorkerControl:
         last status, from the call's engine and from a V.8 chain in front of it. Bounded per status so a burst
         cannot flood the channel; a new engine starts its own count."""
         if session is None:
-            self.event_marks.clear();return []
+            self.event_marks.clear();self.event_session=None
+            getattr(self,'event_seen',set()).clear();return []
+        if session is not getattr(self,'event_session',None):
+            self.event_session=session
+            self.event_marks.clear()
+            self.event_seen=set()
+            self.event_last=None
         sources=[]
         chain=getattr(session,'_v22',None)
-        for obj in (chain,getattr(chain,'engine',None)):
-            if obj is not None and obj not in sources and isinstance(getattr(obj,'events',None),list):
-                sources.append(obj)
+        if chain is not None and isinstance(getattr(chain,'events',None),list):
+            # V8Chain._sync_engine_events() copies the selected engine's
+            # events into its own list. Reading both lists duplicated every
+            # V.34/V.32 handshake event in the dashboard.
+            sources.append(chain)
+        else:
+            engine=getattr(chain,'engine',None)
+            if engine is not None and isinstance(getattr(engine,'events',None),list):
+                sources.append(engine)
         live={id(obj) for obj in sources}
         for key in [k for k in self.event_marks if k not in live]:
             del self.event_marks[key]
         out=[]
+        seen=self.event_seen
         for obj in sources:
             events=obj.events
             start=self.event_marks.get(id(obj),0)
@@ -270,11 +296,89 @@ class WorkerControl:
             take=events[start:start+self.EVENT_BATCH-len(out)]
             self.event_marks[id(obj)]=start+len(take)
             for entry in take:
-                try:t,text=entry[0],entry[1]
-                except (TypeError,IndexError):continue
-                out.append([round(float(t),3) if isinstance(t,(int,float)) else None,str(text)[:160]])
+                event=self._display_engine_event(entry)
+                if event is None:
+                    continue
+                t,text=event
+                # A frame sent several times (J, MP) is logged each time it is decoded; the panel needs it once.
+                last=getattr(self,'event_last',None)
+                if t is not None and last and last[1]==text and 0<=t-last[0]<1.0:
+                    continue
+                if t is not None:self.event_last=event
+                key=(t,text)
+                if key in seen and t is not None:
+                    continue
+                if t is not None:
+                    seen.add(key)
+                    if len(seen)>2048:
+                        seen.clear()
+                out.append([t,text[:160]])
             if len(out)>=self.EVENT_BATCH:break
         return out
+
+    @staticmethod
+    def _display_engine_event(entry):
+        """Return only concise, human-readable engine events for the front panel.
+
+        DSP engines also keep machine-oriented events (raw numbers, parser
+        dictionaries, and per-frame quality traces). Those remain in the call
+        diagnostics but are not useful as dashboard prose.
+        """
+        try:
+            first, detail=entry[0],entry[1]
+        except (TypeError,IndexError):
+            return None
+        if isinstance(first,(int,float)) and not isinstance(first,bool):
+            if not isinstance(detail,str):
+                return None
+            text=detail.strip()
+            stamp=round(float(first),3)
+        elif isinstance(first,str):
+            # Structured V.92 events are deliberately summarized rather than
+            # stringifying their internal dictionaries into the event log.
+            if first in ('v92-data','v92-rate-renegotiated','v92-fpe-complete'):
+                details=detail if isinstance(detail,dict) else {}
+                downstream=details.get('downstream_rate')
+                upstream=details.get('upstream_rate')
+                if first=='v92-data':
+                    prefix='V.92 data mode established'
+                elif first=='v92-fpe-complete':
+                    prefix='V.92 fast parameter exchange complete'
+                else:
+                    prefix='V.92 line rate changed'
+                rates=[]
+                if isinstance(downstream,(int,float)) and downstream>0:
+                    rates.append(f'TX {downstream:,.0f}')
+                if isinstance(upstream,(int,float)) and upstream>0:
+                    rates.append(f'RX {upstream:,.0f}')
+                if not rates:
+                    for key,label in (('drn_down','DRN down'),('drn_up','DRN up'),
+                                      ('peer_rate','peer')):
+                        value=details.get(key)
+                        if isinstance(value,(int,float)) and value>0:
+                            rates.append(f'{label} {value:,.0f}')
+                text=prefix+(' ('+', '.join(rates)+' bit/s)' if rates else '')
+            elif (first.endswith(('-failed','-timeout'))
+                  and first.startswith(('phase','v92'))):
+                reason=(detail.get('reason') if isinstance(detail,dict)
+                        else detail if isinstance(detail,str) else None)
+                if not reason:
+                    return None
+                phase=first.removesuffix('-failed').removesuffix('-timeout')
+                label=phase.replace('phase','Phase ').replace('v92','V.92')
+                text=f'{label} {"timed out" if first.endswith("-timeout") else "failed"}: {reason}'
+            else:
+                return None
+            stamp=None
+        else:
+            return None
+        if (not text or text.casefold() in ('none','null')
+                or text.startswith('{') or text.startswith('[')
+                or text.lower().startswith('data rx:')
+                or text.lstrip().lstrip('-').isdigit()):
+            return None
+        text=words(text)
+        return (stamp,text) if text else None
 
     @staticmethod
     def caller_view(dce):

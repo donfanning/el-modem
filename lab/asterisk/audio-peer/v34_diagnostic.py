@@ -21,7 +21,7 @@ _install_lock = threading.Lock()
 _installed = False
 PHASES = {'phase3': 1, 'phase4': 2, 'b1': 3, 'initial-data': 4, 'receiver-transition': 5}
 MAX_ROWS = 32768
-INITIAL_DATA_SYMBOLS = 1024
+INITIAL_DATA_SYMBOLS = 1024  # maximum for explicitly requested exact initial-data capture
 MAX_EPOCHS = 8
 
 
@@ -56,6 +56,10 @@ def _current():
     return getattr(_active, 'capture', None)
 
 
+def _symbol_capture():
+    return getattr(_active, 'symbols', None)
+
+
 def _install_hooks():
     """Install once; thread-local ownership keeps simultaneous calls separate."""
     global _installed
@@ -87,13 +91,13 @@ def _install_hooks():
             return score
 
         def grid_hook(eq, *args, **kwargs):
-            cap = _current()
+            cap = _symbol_capture()
             if cap is not None and cap.requires_exact_windows():
                 # Every retained row must use the exact interpolation operator.
                 # After the bounded data capture, honor the requested live grid.
                 args, kwargs = (), {}
             result = grid(eq, *args, **kwargs)
-            if cap is not None and not eq._g_traj:
+            if cap is not None and cap.requires_exact_windows() and not eq._g_traj:
                 # Store only the source support used by this interpolation batch.
                 half = eq.R.spl / 2
                 center = eq.R.lag + (eq.R.LEAD + eq._g_k0 + eq.R.delay) * eq.R.spl + eq._g_dt
@@ -107,7 +111,7 @@ def _install_hooks():
             return result
 
         def step_hook(eq, desired=None, decide=None):
-            cap = _current()
+            cap = _symbol_capture()
             # Once the bounded initial-data capture is full, before_symbol
             # returns None and trajectory mode is preserved. Avoid its target
             # list and try/finally on every remaining production symbol.
@@ -163,8 +167,8 @@ def _install_hooks():
                 finally:
                     inputs = getattr(engine, '_b1_inputs', None)
                     if inputs is not None:
-                        cap.b1_inputs = {k: v.copy() if isinstance(v, np.ndarray) else v
-                                         for k, v in inputs.items()}
+                        cap.capture_b1_inputs(inputs)
+                        cap.capture_clock_fit(getattr(engine, 'receive_dsp', None))
 
         def qualify_hook(receiver, observed, *, trace=False):
             cap = _current()
@@ -176,12 +180,12 @@ def _install_hooks():
                 with cap.measure('b1_qualify'):
                     g, ref = qualify(receiver, observed, trace=True)
                 cap.qualification_role = receiver.role
-                cap.reference = dict(observed=np.asarray(observed).copy(),
+                cap.capture_qualification(dict(observed=np.asarray(observed).copy(),
                     projected_reference=np.asarray(ref).copy(),
                     expected_mapper=receiver.expected_mapper.copy(),
                     expected_bits=np.asarray(receiver.expected, dtype=np.uint8),
                     decoded_bits=np.asarray(receiver.bits, dtype=np.uint8),
-                    gain=np.asarray(g), energy=np.asarray(receiver.energy))
+                    gain=np.asarray(g), energy=np.asarray(receiver.energy)))
                 return g, ref
             finally:
                 detector = getattr(receiver, 'b1_detector', None)
@@ -203,6 +207,12 @@ def _install_hooks():
 
 class DspCapture:
     def __init__(self, prefix, engine):
+        try:
+            self.initial_data_limit = int(os.environ.get('EL_MODEM_DSP_INITIAL_DATA_SYMBOLS', '0'))
+        except ValueError as exc:
+            raise ValueError('EL_MODEM_DSP_INITIAL_DATA_SYMBOLS must be an integer in 0..1024') from exc
+        if not 0 <= self.initial_data_limit <= INITIAL_DATA_SYMBOLS:
+            raise ValueError('EL_MODEM_DSP_INITIAL_DATA_SYMBOLS must be in 0..1024')
         self.training_stride = int(os.environ.get('EL_MODEM_DSP_TRAINING_STRIDE', '1'))
         if self.training_stride not in (1, 2, 4, 8):
             raise ValueError('DSP training stride must be 1, 2, 4 or 8')
@@ -213,7 +223,8 @@ class DspCapture:
         # Fail before starting a receiver instead of silently losing its evidence.
         self.ready_path = Path(str(self.prefix) + '.ready.json')
         self.ready_path.write_text(json.dumps(dict(enabled=True, pid=os.getpid(),
-            started_monotonic=time.monotonic(), max_rows=MAX_ROWS, training_stride=self.training_stride)) + '\n')
+            started_monotonic=time.monotonic(), max_rows=MAX_ROWS, training_stride=self.training_stride,
+            initial_data_capture_limit=self.initial_data_limit)) + '\n')
         self.engine = engine
         self.core = getattr(engine, 'caller', None) or getattr(engine, 'answerer', None)
         if self.core is None:
@@ -230,6 +241,7 @@ class DspCapture:
         self.phase4 = {}
         self.b1_inputs = self.reference = self.detector_trace = None
         self.qualification_role = None
+        self.epoch_b1 = []
         self.epochs = []
         self.epoch = -1
         self._epoch_core = None
@@ -264,6 +276,37 @@ class DspCapture:
         self.epochs.append(dict(epoch=self.epoch, started_monotonic=time.monotonic(),
             capture_received_samples=self.received, core_rx_samples=getattr(core,'rx_t',0),
             initial_data_symbols=0, timings={}))
+        self.epoch_b1.append(dict(inputs=None, reference=None, clock_fit=None))
+
+    def capture_b1_inputs(self, inputs):
+        """Keep exact B1 replay arrays on the owning retrain/rate epoch."""
+        owned = {k: v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)
+                 for k, v in inputs.items()}
+        self.b1_inputs = owned
+        if 0 <= self.epoch < len(self.epoch_b1):
+            self.epoch_b1[self.epoch]['inputs'] = owned
+
+    def capture_qualification(self, reference):
+        """Keep the qualified B1 reference and decisions on their own epoch."""
+        owned = {k: v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)
+                 for k, v in reference.items()}
+        self.reference = owned
+        if 0 <= self.epoch < len(self.epoch_b1):
+            self.epoch_b1[self.epoch]['reference'] = owned
+
+    def capture_clock_fit(self, dsp):
+        """Snapshot gate outcome once B1 setup has applied or bypassed it."""
+        if not 0 <= self.epoch < len(self.epoch_b1):
+            return
+        if self.epoch_b1[self.epoch]['clock_fit'] is not None:
+            return
+        clock = getattr(dsp, 'clock', None) if dsp is not None else None
+        if clock is None:
+            report = dict(enabled=False, applied=False, model=None)
+        else:
+            report = copy.deepcopy(clock.report())
+            report['enabled'] = True
+        self.epoch_b1[self.epoch]['clock_fit'] = report
 
     def _finish_epoch(self):
         item = self.epochs[self.epoch]
@@ -321,11 +364,17 @@ class DspCapture:
     @contextmanager
     def phase(self, name):
         previous = self.stage
+        previous_symbols = _symbol_capture()
         self.stage = name
+        _active.symbols = self
         try:
             yield
         finally:
             self.stage = previous
+            # Initialization can create the data receiver inside this scope.
+            # Its first data symbols must already honor the default bypass.
+            _active.symbols = (None if previous_symbols is self
+                               and not self.requires_exact_windows() else previous_symbols)
 
     def feed(self, pcm, receiver):
         return self.call(receiver.feed_pcm, pcm,
@@ -343,11 +392,16 @@ class DspCapture:
         self.feed_calls += 1
         self.received += max(0, int(sample_count))
         previous = _current()
+        previous_symbols = _symbol_capture()
         _active.capture = self
+        # Decide ownership once per callback. Supervisory phase/B1 hooks stay
+        # active, but ordinary data steps take the same bypass as capture-off.
+        _active.symbols = self if self.requires_exact_windows() else None
         try:
             return function(*args, **kwargs)
         finally:
             _active.capture = previous
+            _active.symbols = previous_symbols
             # The wrapper can replace its caller inside feed_pcm when retrain
             # is recognized. Arm capture before the next training feed arrives.
             core = getattr(self.engine,'caller',None) or getattr(self.engine,'answerer',None)
@@ -373,14 +427,14 @@ class DspCapture:
     def requires_exact_windows(self):
         return (self.stage != 'initial-data'
                 or getattr(self.core, '_rx_state', None) is None
-                or self.data_rows < INITIAL_DATA_SYMBOLS)
+                or self.data_rows < self.initial_data_limit)
 
     def before_symbol(self, eq, supervised, *, window=None):
         stage=self.stage
         if stage=='initial-data' and getattr(self.core,'_rx_state',None) is None:
             stage='receiver-transition'
         if stage == 'initial-data':
-            if self.data_rows >= INITIAL_DATA_SYMBOLS:
+            if self.data_rows >= self.initial_data_limit:
                 return None
             self.data_rows += 1
         if stage in ('phase3', 'phase4'):
@@ -434,7 +488,10 @@ class DspCapture:
                     rows=self.row_count,
                     training_stride=self.training_stride,
                     training_rows_skipped=self.training_rows_skipped,
-                    sampling_scope='phase3/phase4 per equalizer execution; fit matrices, B1 and initial data retained in full',
+                    sampling_scope='phase3/phase4 per equalizer execution; fit matrices and B1 retained in full; initial data opt-in',
+                    b1_capture_scope='per retrain/rate epoch with bounded epoch-prefixed arrays',
+                    b1_capture_max_epochs=MAX_EPOCHS,
+                    initial_data_capture_limit=self.initial_data_limit,
                     initial_data_symbols=self.data_rows, truncated=self.truncated,
                     errors=self.errors, closed=self.closed,
                     current_epoch=self.epoch, epochs=json_value(self.epochs),
@@ -466,6 +523,27 @@ class DspCapture:
                 b1_meta[k] = v
         for k, v in (self.reference or {}).items():
             arrays['qualified_'+k] = v
+        # Preserve the legacy last-epoch keys above. The epoch-prefixed keys
+        # make every B1 independently replayable after a retrain or rate change.
+        for epoch_number, capture in enumerate(self.epoch_b1):
+            description = {}
+            for kind, prefix in (('inputs', 'b1_'), ('reference', 'qualified_')):
+                values = capture[kind]
+                if values is None:
+                    description[kind] = None
+                    continue
+                metadata = {}
+                names = {}
+                for key, value in values.items():
+                    if isinstance(value, np.ndarray):
+                        name = f'epoch{epoch_number}_{prefix}{key}'
+                        arrays[name] = value
+                        names[key] = name
+                    else:
+                        metadata[key] = json_value(value)
+                description[kind] = dict(arrays=names, metadata=metadata)
+            description['clock_fit'] = json_value(capture['clock_fit'])
+            self.epochs[epoch_number]['b1_capture'] = description
         np.savez(str(self.prefix)+'.npz', **arrays)
         if self.detector_trace is not None:
             Path(str(self.prefix)+'.detector.json').write_text(json.dumps(json_value(self.detector_trace))+'\n')
@@ -477,8 +555,10 @@ class DspCapture:
                 qualified_projected_reference='forward waveform after nonlinear projection',
                 qualified_expected_mapper='mapper constellation coordinates'),
             sampling_source='copied at interpolation batch construction; direct windows use live source',
-            initial_data_capture_limit=INITIAL_DATA_SYMBOLS,
-            interpolation_policy='exact retained rows; requested trajectory grid resumes after data limit',
+            initial_data_capture_limit=self.initial_data_limit,
+            interpolation_policy=('training/B1 exact rows; data uses requested trajectory grid'
+                if not self.initial_data_limit else
+                'opt-in exact initial-data rows; requested trajectory grid resumes after limit'),
             negotiated=getattr(self.core,'negotiated',None),
             qualification=getattr(self.core,'rx_qualification',None),
             qualification_remote_role=self.qualification_role,

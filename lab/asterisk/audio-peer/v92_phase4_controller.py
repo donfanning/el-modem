@@ -39,6 +39,8 @@ import threading
 import time
 from collections import deque
 
+from pcm_slip import FrameSlip
+
 import numpy as np
 
 import v34_g711
@@ -987,6 +989,9 @@ class _DownstreamDecoder:
         self.fb = enc.s + enc.k
         self.silence = int(v34_g711.encode(np.zeros(1), law)[0]) & 0xFF
         self._silence_codes = {self.silence, self.silence ^ 0x80}
+        self._slip = FrameSlip(lambda: rx4.V90DigitalPhase4Receiver(profile, law))
+        self.delay_steps: list[int] = []
+        self._skip = 0
         self.erased_frames = 0
         self.start_raw: int | None = None
         self.raw_in = 0
@@ -1002,6 +1007,8 @@ class _DownstreamDecoder:
     def restart(self, raw_origin: int) -> None:
         """Reacquire the mapper stream after raw R-t and its preceding silence."""
         self.receiver = rx4.V90DigitalPhase4Receiver(self.profile, self.law)
+        self._slip = FrameSlip(lambda: rx4.V90DigitalPhase4Receiver(self.profile, self.law))
+        self._skip = 0
         self.start_raw = None
         self.raw_in = int(raw_origin)
         self.pending.clear()
@@ -1025,8 +1032,15 @@ class _DownstreamDecoder:
             data = data[skip:]
         self.pending.extend(data)
         bits: list[int] = []
+        if self._skip:
+            here = min(self._skip, len(self.pending))
+            del self.pending[:here]
+            self._skip -= here
+        if self.broken:
+            self._find_boundary()
         while len(self.pending) >= 6 and not self.broken:
             frame = bytes(self.pending[:6])
+            self._slip.feed(frame)
             try:
                 decoded = self.receiver.decode_codewords(frame)
             except ValueError as exc:
@@ -1059,6 +1073,28 @@ class _DownstreamDecoder:
         self.bits_out += len(bits)
         return bits
 
+    def _find_boundary(self) -> None:
+        """The stream stopped making sense and E was not seen: perhaps the network changed its delay, so that every
+        frame since is cut across two of the peer's (pcm_slip). Go on from the boundary that decodes, if one does."""
+        while len(self.pending) >= 6:
+            self._slip.feed(bytes(self.pending[:6]))
+            self._slip.fault()
+            del self.pending[:6]
+            move = self._slip.look()
+            if move is None:
+                continue
+            self.delay_steps.append(move)
+            here = min(move, len(self.pending))
+            del self.pending[:here]
+            self._skip = move - here
+            self.receiver.discard_frame()
+            self.broken, self.broken_reason, self.broken_at_raw = False, None, None
+            # the bits lost meanwhile are not made up, so the raw position of a bit counts from here
+            at = self.raw_in - len(self.pending) + self._skip
+            self.decoded_codewords = self.bits_out // self.fb * 6
+            self.start_raw = at - self.decoded_codewords
+            return
+
     def raw_of_bit(self, bit_index: int) -> int:
         return self.start_raw + bit_index // self.fb * 6
 
@@ -1080,6 +1116,9 @@ class _DownstreamDataRx:
 
     def __init__(self, profile: dict, law: str):
         self.rx = rx4.V90DigitalPhase4Receiver(profile, law)
+        self.slip = FrameSlip(lambda: rx4.V90DigitalPhase4Receiver(profile, law))
+        self.delay_steps: list[int] = []
+        self._skip = 0
         enc = dp4.V90DigitalPhase4Encoder(profile, law)
         self.fb = enc.s + enc.k
         self.bits: list[int] = []
@@ -1111,10 +1150,26 @@ class _DownstreamDataRx:
         if self.ended:
             return
         self.pending.extend(bytes(units))
-        while len(self.pending) >= 6:
+        while True:
+            if self._skip:
+                here = min(self._skip, len(self.pending))
+                del self.pending[:here]
+                self._skip -= here
+            if len(self.pending) < 6:
+                break
+            self.slip.feed(self.pending[:6])
+            move = self.slip.look()
+            if move is not None:                # the network changed its delay: back onto the peer's frames
+                self.delay_steps.append(move)
+                del self.pending[:6]
+                self._skip = move
+                self.rx.discard_frame()
+                self._erased += 1
+                continue
             try:
                 bits = self.rx.decode_codewords(bytes(self.pending[:6]))
             except ValueError:
+                self.slip.fault()
                 self.rx.discard_frame()
                 del self.pending[:6]
                 self._erased += 1
@@ -1127,6 +1182,8 @@ class _DownstreamDataRx:
                 self.bits.extend([1] * (self._erased * self.fb))
                 self.erased_frames += self._erased
                 self._erased = 0
+            if len(self.bits) >= B1_FRAMES * self.fb:          # B1d is ones by definition
+                self.slip.bits(bits)
             self._append(bits)
             del self.pending[:6]
 
@@ -1220,6 +1277,7 @@ class _UpstreamDataRx:
         self.nlms_mu = float(nlms_mu) if rx_filter_mode == "trn2u-fit" else 0.0
         self._nlms_symbols = 0
         self._nlms_levels = []
+        self._nlms_good = []
         self._nlms_stats = None
         self._nlms_window = [0.0, 0]             # squared error and samples since the last window_sigma
         if self.nlms_mu:
@@ -1465,7 +1523,14 @@ class _UpstreamDataRx:
             self._nlms_step(filtered, first)
         if len(filtered):
             started_ns = time.perf_counter_ns() if self._decoder_timing_enabled else 0
+            steps = len(self.rx.delay_steps)
+            if self.nlms_mu and self.rx.slip.waiting is None:
+                # two chunks back: the taps from before the decisions went wrong, should this be a delay step
+                self._nlms_good = (self._nlms_good + [self._trn2u_rx_filter.w.copy()])[-3:]
             self.rx.feed_samples((filtered + self._trn2u_rx_bias) * self._trn2u_rx_gain)
+            if self.nlms_mu and len(self.rx.delay_steps) > steps:
+                self._nlms_symbols -= sum(self.rx.delay_steps[steps:])
+                self._trn2u_rx_filter.w = self._nlms_good[0].copy()
             if self._decoder_timing_enabled:
                 self._decoder_chunk_ns.append(time.perf_counter_ns() - started_ns)
                 if len(self._decoder_chunk_ns) > 20000:

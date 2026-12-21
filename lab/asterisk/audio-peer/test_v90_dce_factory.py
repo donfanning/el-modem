@@ -395,7 +395,7 @@ class V90DceFactoryTests(unittest.TestCase):
                 install_v90_digital_answerer({"v90_digital_answerer": configured},
                                              tx_role="answer", law="pcmu")
 
-    def test_l2_echo_window_policy_is_opt_in_and_validated(self):
+    def test_l2_echo_window_policy_defaults_to_the_v90_window_and_is_validated(self):
         def build(configured):
             options = {"v90_digital_answerer": configured}
             install_v90_digital_answerer(options, tx_role="answer", law="pcmu")
@@ -404,18 +404,19 @@ class V90DceFactoryTests(unittest.TestCase):
                 negotiation={"pcm_negotiated_bits": V8_PCM_DIGITAL},
                 media_at=0, media_origin=100.0)
 
+        # V.90 9.2.1.1.7: the L2-echo window is a ceiling; a digital path with no echo proceeds when it ends.
         engine = build(profile())
         try:
-            self.assertEqual(engine._phase2.l2_echo_window_policy, "require")
+            self.assertEqual(
+                engine._phase2.l2_echo_window_policy, "advance-after-window")
         finally:
             engine.close()
 
         configured = profile()
-        configured["phase2_l2_echo_window_policy"] = "advance-after-window"
+        configured["phase2_l2_echo_window_policy"] = "require"
         engine = build(configured)
         try:
-            self.assertEqual(
-                engine._phase2.l2_echo_window_policy, "advance-after-window")
+            self.assertEqual(engine._phase2.l2_echo_window_policy, "require")
         finally:
             engine.close()
         configured = profile()

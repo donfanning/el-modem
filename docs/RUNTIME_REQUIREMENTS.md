@@ -15,6 +15,11 @@ the archive/executable SHA256 values. The binaries are unchanged.
 | macOS Intel ZIP | **macOS 10.15 deployment floor**, x86-64 | Interactive terminal for TUI; writable temporary storage; explicit OS approval of the downloaded executable as required | All 90 native objects inspected; LLVM agrees with their deployment metadata. Native CI smoke was on macOS 15, not Catalina. |
 | macOS Apple Silicon ZIP | **macOS 11.1 deployment floor**, ARM64 | Same terminal/temp prerequisites; use the native ARM64 download | All 90 native objects inspected; LLVM agrees with their deployment metadata. Native CI smoke was on macOS 15, not Big Sur 11.1. |
 
+**Linux builds after 0.6.0-rc1:** the Linux executable is now built inside AlmaLinux 8, so its
+bundled libraries need **GLIBC 2.28 or newer**. A build of the same source passed the 33 native
+offline gates on Ubuntu 22.04.5 LTS (GLIBC 2.35) and Ubuntu 20.04 (GLIBC 2.31). The table above
+still describes the published rc1 Linux ZIP, which needs GLIBC 2.38.
+
 The Mac deployment floors are **necessary metadata constraints, not proof that
 every feature works on those oldest OS versions**. SDK versions, generic wheel
 tags and the launcher's lower target do not establish the whole application's

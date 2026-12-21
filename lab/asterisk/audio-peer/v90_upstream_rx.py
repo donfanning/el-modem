@@ -260,11 +260,18 @@ class V90UpstreamPhase3Receiver:
         if self._ja_symbol_cursor >= len(self.indices):
             return []
         idx = self._indices_view()
-        new_bits = v34_rx._descramble_at(
-            idx, self.role, self._ja_symbol_cursor,
-            2 * (len(idx) - self._ja_symbol_cursor), abs_end=self.trn_end)
+        new_bits = self._ja_bits(idx, self.trn_end)
         self._ja_symbol_cursor = len(idx)
         return self.scanner.feed(new_bits)
+
+    def _ja_bits(self, idx, trn_end: int):
+        """Descrambled bits of the symbols from ``_ja_symbol_cursor`` on. The descrambler looks back 23 bits, 12
+        symbols, so past the TRN only those are read again: not everything since the TRN, which after some minutes
+        of data cost more than the audio lasts."""
+        at, count = self._ja_symbol_cursor, 2 * (len(idx) - self._ja_symbol_cursor)
+        if at - trn_end < 13:
+            return v34_rx._descramble_at(idx, self.role, at, count, abs_end=trn_end)
+        return v34_rx._descramble_at(idx[at - 13:], self.role, 13, count, abs_end=1)
 
     def _search_ja_boundary(self) -> list[dict]:
         """Validate the estimated TRN end by incrementally scanning for Ja."""
@@ -283,9 +290,7 @@ class V90UpstreamPhase3Receiver:
         boundary = self._ja_candidate_boundary
         if self._ja_symbol_cursor < len(self.indices):
             idx = self._indices_view()
-            bits = v34_rx._descramble_at(
-                idx, self.role, self._ja_symbol_cursor,
-                2 * (len(idx) - self._ja_symbol_cursor), abs_end=boundary)
+            bits = self._ja_bits(idx, boundary)
             self._ja_symbol_cursor = len(idx)
             frames = self.scanner.feed(bits)
             valid = [item for item in frames if item.get("valid")

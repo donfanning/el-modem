@@ -20,6 +20,9 @@ _WINDOW_SAMPLES = int(1.5 * FS)
 _SCAN_STRIDE = FS // 5
 _DUPLICATE_SAMPLES = 32
 _TONE_WIN = 20
+_COHERENT = .45  # share of a window's magnitude that is one steady 2400 Hz phasor: a tone, not noise
+_INFO0A_BITS = 49  # fill, sync, payload, CRC, fill (Table 8/V.90; V.92 keeps the length)
+_INFO_LOOKBACK = int((_INFO0A_BITS + 4) * FS / v34_info.BAUD)  # a frame start this far back can still hold a turn
 _PROBE_WIN = FS // 50  # 20 ms; integer cycles for the 150 Hz probing grid
 _PROBE_TONES = (150, 300, 450, 600, 750, 1050, 1350, 1500, 1650, 1950,
                 2100, 2250, 2550, 2700, 2850, 3000, 3150, 3300, 3450,
@@ -342,6 +345,9 @@ class V90DigitalPhase2SignalRx:
         self._tone_audio_history = np.zeros(0, dtype=float)
         self._tone_a_active = False
         self._last_a_reversal: int | None = None
+        self._unconfirmed_a: tuple[int, float, complex] | None = None  # a fitted reversal awaiting one more window
+        self._info_history = np.zeros(0, dtype=float)       # recent Tone A input, to find INFO0a frame starts
+        self._info_base = 0
         self._comb_run_start: int | None = None
         self._comb_first_rms: float | None = None
         self._probe_start: int | None = None
@@ -455,17 +461,24 @@ class V90DigitalPhase2SignalRx:
     def _tone_window(self, block: np.ndarray, at: int, *, enabled: bool) -> list[Phase2RxEvent]:
         events: list[Phase2RxEvent] = []
         self._tone_audio_history = np.concatenate((self._tone_audio_history, block))[-(3 * _TONE_WIN):]
+        if not len(self._info_history):
+            self._info_base = at
+        self._info_history = np.concatenate((self._info_history, block))
+        if len(self._info_history) > _INFO_LOOKBACK:
+            self._info_base += len(self._info_history) - _INFO_LOOKBACK
+            self._info_history = self._info_history[-_INFO_LOOKBACK:]
         phasor, coh, level = self._tone_features(block, at, 2400.0)
         if len(self._tone_stable) == 16:
             self._tone_phasor.pop(0)
             self._tone_stable.pop(0)
         self._tone_phasor.append(phasor)
-        stable = coh > .45 and level > 60
+        stable = coh > _COHERENT and level > 60
         self._tone_stable.append(stable)
         j = len(self._tone_stable) - 1
 
         if not enabled:
             self._tone_a_active = False
+            self._unconfirmed_a = None
             return events
 
         # Emit a tone-on event from the beginning of a six-window confirmation
@@ -483,6 +496,22 @@ class V90DigitalPhase2SignalRx:
         # qualify the carrier from the ten clean windows before that edge.
         # This matches ToneTracker's j-11 .. j-2 guard and avoids suppressing
         # real reversals when the edge window is naturally incoherent.
+        if self._unconfirmed_a is not None:
+            # INFO0a is DPSK on the Tone A carrier (V.34 10.1.2.3), and a repeated INFO0a (V.90 9.2.2.2.1, the
+            # analogue modem's recovery) reaches us after the first, which ends the adapter's hold on reversals
+            # while INFO0a is unknown. A reversed Tone A holds its phase; the fill ones that open INFO0a turn it
+            # back within a bit or two, and a turn in its body follows the frame's opening. Check both before
+            # reporting; the fitted timestamp is kept.
+            reversal_at, nmse, reversed_phasor = self._unconfirmed_a
+            self._unconfirmed_a = None
+            if (stable and (phasor * np.conj(reversed_phasor)).real > 0
+                    and not v34_info.turn_inside_info_frame(self._info_history, self._info_base, reversal_at,
+                                                             "answer", _INFO0A_BITS, _COHERENT)):
+                events.append(Phase2RxEvent(
+                    "tone_a_reversal", reversal_at, at + _TONE_WIN,
+                    {"normalized_fit_error": nmse},
+                ))
+            return events
         if (j >= 12 and all(self._tone_stable[j - k] for k in range(2, 12))
                 and self._tone_stable[j] and self._tone_stable[j - 2]
                 and (self._tone_phasor[j] * np.conj(self._tone_phasor[j - 2])).real < 0):
@@ -492,10 +521,7 @@ class V90DigitalPhase2SignalRx:
                 if fit is not None:
                     reversal_at, nmse = fit
                     self._last_a_reversal = reversal_at
-                    events.append(Phase2RxEvent(
-                        "tone_a_reversal", reversal_at, at + _TONE_WIN,
-                        {"normalized_fit_error": nmse},
-                    ))
+                    self._unconfirmed_a = (reversal_at, nmse, phasor)
 
         return events
 

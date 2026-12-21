@@ -416,6 +416,26 @@ class ModemLineTests(unittest.TestCase):
         finally:
             ser.close()
 
+    def test_output_held_for_a_closed_terminal_is_not_given_to_the_next(self):
+        # SyncTERM with flow control "None" opens the port with RTS low, so &K3
+        # holds the replies to its ATZ; it then gives up and closes the port.
+        # The next program to open the port must not read those old replies.
+        ser, kernel = make_ser()
+        try:
+            attach(ser, kernel)
+            drive(ser, kernel, encode_control(CONTROL_DTR | CONTROL_OPEN))     # RTS low
+            ser.update_lines(False, False, True, True)
+            ser.write(b"ATZ\r\r\nOK\r\n")
+            self.assertEqual(sent(kernel, MSG_DATA), [])
+            drive(ser, kernel, encode_control(0))                              # closed
+            drive(ser, kernel, encode_control(CONTROL_DTR | CONTROL_RTS | CONTROL_OPEN))
+            ser.service([ser._wake_r], [])
+            self.assertEqual(sent(kernel, MSG_DATA), [], "old output reached the next terminal")
+            ser.write(b"fresh")
+            self.assertEqual(sent(kernel, MSG_DATA), [encode_data(b"fresh")])
+        finally:
+            ser.close()
+
     def test_without_k3_rts_low_does_not_hold_output(self):
         ser, kernel = make_ser()
         try:

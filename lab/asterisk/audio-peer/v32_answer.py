@@ -61,7 +61,7 @@ class V32Answerer(V32Modem):
         self._lead_left = int(float(os.environ.get("V32_ANS_DELAY", ANS_LEAD_SILENCE)) * fs)
         self._answered_at = 0
         self._gap_left = int(SILENCE_AFTER_ANS * fs)
-        self._ca_tx_at = None
+        self._ca_rx_at = None
         self._mt = 0.0                                # symbols
         self._revert_in = None                        # samples until we revert CA -> AC
         self._aa_blocks = 0
@@ -84,8 +84,10 @@ class V32Answerer(V32Modem):
                 self.tx.start_ac()
                 self._ev("sending AC")
         elif st in ("ac", "ca", "ac2", "tx1", "tx2", "data", "rx_wait", "train_c"):
-            if st == "ca" and self._ca_tx_at is None:
-                self._ca_tx_at = self._txn
+            if st == "ca" and self._ca_rx_at is None:
+                # on the receive clock: MT is measured against a receive-side reversal, and the transmit counter
+                # can run ahead of it (a sender priming before the first packet arrives)
+                self._ca_rx_at = self._t
             if self._revert_in is not None:
                 self._revert_in -= count
                 if self._revert_in <= 0:
@@ -156,7 +158,7 @@ class V32Answerer(V32Modem):
             if self._aa_blocks >= 3 and (not self._retraining or self._txn >= math.ceil(128*self.fs/BAUD)):                   # 1800 Hz for well over 64 symbols
                 self.tx.reverse_ac()
                 self.state = "ca"
-                self._ca_tx_at = None
+                self._ca_rx_at = None
                 # The caller's level, from its AA, is the reference until its training replaces it: "the caller
                 # has stopped" and "the caller is transmitting" are judged against it, not against a fixed level.
                 self._aa_amp = abs(a18) * 2
@@ -173,7 +175,7 @@ class V32Answerer(V32Modem):
                 self._prev_age = 0
                 if flip:
                     rev = self._t - self.blk // 2
-                    start = self._ca_tx_at if self._ca_tx_at is not None else rev
+                    start = self._ca_rx_at if self._ca_rx_at is not None else rev
                     self._mt = max(0.0, (rev - start) / self.fs * BAUD)
                     self._revert_in = int(64 * self.fs / BAUD)
                     self._ev(f"caller's AA->CC reversal: MT = {self._mt:.0f} symbols")
@@ -200,8 +202,15 @@ class V32Answerer(V32Modem):
         # long enough that the caller counts our AC/CA as gone: longer than any gap the path has shown, as it judges
         self._gap_left = int(max(SILENCE_AFTER_ANS * self.fs, self._ac_gone_samples(self.blk) + 2 * self.blk))
         self._aa_blocks = self._gone_blocks = 0
-        self._ca_tx_at = self._revert_in = None
+        self._ca_rx_at = self._revert_in = None
         self._mt = 0.0
+
+    def _round_trip_samples(self):
+        """MT (V.32 5.4.1), from our AC->CA to the caller's AA->CC reversal, in received samples, or None. The
+        caller's version reads its own AA->CC exchange, which an answerer does not have, so without this the
+        answerer's echo search stayed at its 312 ms near default and never found a far echo (a paired call over a
+        450 ms echo path at -12 dB, 2026-12-14: our own R1 then hid the caller's S and training never ended)."""
+        return int(self._mt * self.fs / BAUD) if self._mt > 0 else None
 
     def _begin_training1(self) -> None:
         self.tx.s_length = 256

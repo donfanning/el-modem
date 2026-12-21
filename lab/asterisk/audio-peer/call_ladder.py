@@ -38,6 +38,15 @@ class CallLadder:
         self.history.append(dict(rung=rung, what=what, t=None if t is None else round(t, 3), **fields))
 
     # -- rung 4 ---------------------------------------------------------------------------------------------------
+    def lapm_retries(self, count: int, **evidence) -> None:
+        for _ in range(count):
+            self.record('retransmit', 'LAPM T401 expired', **evidence)
+
+    def establishment_recovery(self, reason: str, **evidence) -> None:
+        # The protocol delegates recovery to physical renegotiation. This is
+        # a request, not a claim that a rate exchange has already completed.
+        self.record('renegotiate', reason, action='request full retrain', **evidence)
+
     def admit_retrain(self, kind: str, *, t: float | None = None, lowers_rate: bool = False,
                       max_stepdowns: int = 0, peer_after_stable: bool = False) -> str | None:
         """Whether a retrain of ``kind`` may start, and on what: 'budget' (one of the per-call budget), 'stepdown'

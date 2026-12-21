@@ -6,6 +6,7 @@ import numpy as np
 
 import v34_rx
 import v34_tx as tx
+from v34_call import p3_relock_bar
 
 BAUD, FC = 3428.5714285714284, 1959.1836734693877
 
@@ -31,11 +32,18 @@ class Phase3RelockTests(unittest.TestCase):
     def test_the_raised_bar_rejects_the_partial_lock_and_keeps_the_real_one(self):
         x, s0 = passband()
         weak = v34_rx.Phase3Rx(BAUD, FC, "answer").acquire(x[s0 + 120:], min_metric=0.3)["metric"]
-        bar = weak + 0.1                                       # what _phase3_rx asks for after a false lock
+        bar = p3_relock_bar(weak)                              # what _phase3_rx asks for after a false lock
+        self.assertAlmostEqual(bar, weak + 0.1)
         self.assertIsNone(v34_rx.Phase3Rx(BAUD, FC, "answer").acquire(x[s0 + 120:], min_metric=bar))
         got = v34_rx.Phase3Rx(BAUD, FC, "answer").acquire(x, min_metric=bar)
         self.assertIsNotNone(got)
         self.assertLess(abs(got["lag"] - s0), 40)
+
+
+    def test_the_bar_after_a_strong_lock_stays_reachable(self):
+        for lock in (0.9, 0.954, 0.99):
+            self.assertLess(p3_relock_bar(lock), 1.0)
+            self.assertGreater(p3_relock_bar(lock), lock)
 
 
 if __name__ == "__main__":

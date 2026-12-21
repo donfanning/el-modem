@@ -47,6 +47,9 @@ centroid=njit(cache=True)(_centroid) if njit else _centroid
 def warmup():
     h=np.zeros(24,np.complex128);w=np.ones(24,np.complex128)
     window_energy(w)
-    feedback(h,w,1+1j,1+1j,.02,.03,.0001,0.,0.)
+    # SymbolEq.step always passes known_energy, including the -1.0 sentinel.
+    # Numba specializes an omitted default separately and would compile the
+    # explicit float64 signature on the first Phase 3 symbol.
+    feedback(h,w,1+1j,1+1j,.02,.03,.0001,0.,0.,-1.0)
     centroid(h,12)
     return njit is not None

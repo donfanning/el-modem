@@ -181,10 +181,52 @@ class LampTest(unittest.TestCase):
         finally:
             control.channel.close(); peer.close()
 
+    # --- local hang-up while LAPM's DISC/UA release drains -----------------
+
+    def test_local_hangup_drops_the_call_while_lapm_releases(self):
+        # 12-14 demo clips: after ATH0 answered OK the panel still said CONNECT/ONLINE with CD lit, an empty
+        # call and "V.42 none" for the 1-3 s the session lived on to exchange DISC/UA. The DTE already has OK and
+        # no CD; the panel follows it. The line is still off hook until the release ends.
+        from types import SimpleNamespace
+        engine = SimpleNamespace(v42_mode="lapm", v42_compression=False, bit_rate=33600,
+                                 _v42=SimpleNamespace(stats={"i_resent": 0}))
+        session = SimpleNamespace(_auto=None, _v22=engine, negotiation_complete=True,
+                                  realtime=SimpleNamespace(values={}), call_measurements=None)
+
+        def status(dce, releasing):
+            control_sock, peer = socket.socketpair()
+            try:
+                control = WorkerControl(control_sock)
+                control.poll(dce, Serial(), None, session, releasing=releasing)
+                control.channel.close()
+                data = b""
+                while True:
+                    chunk = peer.recv(65536)
+                    if not chunk: break
+                    data += chunk
+            finally:
+                peer.close()
+            return [json.loads(l) for l in data.splitlines() if l][-1]["value"]
+
+        online = Dce(); online.online = True
+        live = status(online, releasing=False)
+        self.assertEqual(live["state"], "connected")
+        for lamp in ("CD", "OH", "HS", "EC", "ARQ"):
+            self.assertIs(live["lights"][lamp], True, lamp)
+
+        after_ath = status(Dce(), releasing=True)        # dce.online is False once ATH0 has answered OK
+        self.assertEqual(after_ath["state"], "idle")
+        self.assertIsNone(after_ath["line"])
+        self.assertIs(after_ath["lights"]["OH"], True, "still off hook until DISC/UA completes")
+        for lamp in ("CD", "HS", "DC", "EC", "ARQ", "ARQ_FLASH"):
+            self.assertIs(after_ath["lights"][lamp], False, lamp)
+
     # --- MR: registered to Asterisk, SIP or IAX ---------------------------
 
-    def test_mr_off_when_nothing_has_registered(self):
-        self.assertIs(self.lamps()["lights"]["MR"], False)
+    def test_mr_on_when_no_registrar_is_configured(self):
+        # Direct SIP or a loopback pair: nothing to register with, so MR is
+        # the power lamp (demo finding 9: rack lines 2 and 3 looked dead).
+        self.assertIs(self.lamps()["lights"]["MR"], True)
 
     def test_mr_off_when_sip_registration_is_only_pending(self):
         value = self.lamps(registration=Registration(registered=False))
@@ -210,7 +252,7 @@ class LampTest(unittest.TestCase):
 
     def test_iax_without_registration_configuration_is_disabled(self):
         value = self.lamps()
-        self.assertIs(value["lights"]["MR"], False)
+        self.assertIs(value["lights"]["MR"], True)
         self.assertEqual(value["registration"], "disabled")
 
     # --- TR / RS / CS: the terminal end ------------------------------------

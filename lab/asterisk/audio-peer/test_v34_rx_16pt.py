@@ -140,6 +140,46 @@ class SixteenPointRoundTripTests(unittest.TestCase):
                       if bits[p:p + 18] == [1] * 17 + [0]]
             self.assertTrue(any(f is not None and f["type"] == 1 for f in frames), role)
 
+    def test_late_mp_after_differential_fill_requires_valid_crc(self):
+        for constellation in (4, 16):
+            for role in ("call", "answer"):
+                for kind in (0, 1):
+                    trn, sc = tx.trn_symbols(1500, role, constellation)
+                    fill = [0, 0, 1, 1] * 3200
+                    mp = v34_mp.build_mp(kind, ack=1)
+                    damaged = mp.copy()
+                    damaged[54] ^= 1
+                    bits = fill + damaged + mp + [1] * 20
+                    syms, _ = tx.bit_symbols(bits, role, sc, tx.trn_last_rotation(trn, constellation),
+                                             constellation)
+                    q, rot = np.array([slice16(s) for s in np.r_[trn, syms]]).T
+                    width = 4 if constellation == 16 else 2
+                    end = len(rot) - 20 // width
+                    def scan(stop):
+                        return decode_after_trn(rot[:stop], len(trn), role,
+                                                c16=width == 4, qidx=q[:stop])
+                    self.assertIsNone(scan(end - 1))
+                    found = scan(end)
+                    self.assertIsNotNone(found)
+                    self.assertEqual(found[0], len(trn))
+                    self.assertEqual(found[1], bits[:-20])
+
+                    # Resume the live descrambler across the MP-to-E boundary.
+                    from types import SimpleNamespace
+                    eq = SimpleNamespace(h=np.ones(12), L=12, k=0)
+                    rx = v34_rx.Phase4Receiver(None, 16, role, eq, constellation)
+                    for i in range(end):
+                        rx._push(int(rot[i]), int(q[i]))
+                    rx.trn_end = found[0]
+                    rx._start_bits(found[1])
+                    self.assertEqual(len(rx.frames), 1)
+                    self.assertEqual(rx.mp_spans[0]["start_bit"], len(fill) + len(damaged))
+                    for i in range(end, len(rot)):
+                        rx._push(int(rot[i]), int(q[i]))
+                        rx._add_symbol(int(rot[i]), int(q[i]))
+                        rx._parse(None)
+                    self.assertEqual(rx.b1_symbol, 16 + len(rot))
+
     def test_decode_mp_and_e_round_trip(self):
         for role in ("call", "answer"):
             for mp_type in (0, 1):

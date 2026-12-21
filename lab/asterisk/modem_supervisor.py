@@ -13,6 +13,38 @@ from modem_serial import default_backend
 from modem_control import Channel
 from modem_storage import atomic_json
 
+def _process_alive(pid):
+    """True when a process with this id exists (POSIX only; Windows never leaves a serial link)."""
+    if sys.platform=='win32':return True   # os.kill(pid,0) would send CTRL_C_EVENT there
+    try:os.kill(pid,0)
+    except ProcessLookupError:return False
+    except PermissionError:return True
+    except OSError:return False
+    try:   # Linux: a reused pid that is not an El-Modem worker does not count
+        with open(f'/proc/{pid}/cmdline','rb') as f:return b'--worker' in f.read()
+    except OSError:return True
+def clear_stale_serial_link(directory):
+    """Remove a serial link left by a worker that died without cleaning up (for example when the
+    dashboard's terminal was killed). Without this, start() refused with "serial path already
+    exists" until the link was deleted by hand. The link is stale when its PTY is gone, or when
+    the worker recorded in worker.pid no longer runs; a /dev/pts number can be reused by another
+    terminal, so a live target alone does not prove the old worker is still there. A link whose
+    worker still runs, or anything that is not a symlink, is left alone and still refused."""
+    link=Path(directory)/'serial'
+    if not link.is_symlink():
+        if link.exists():raise ValueError('serial path already exists and is not a link; refusing to replace it')
+        return
+    pid=None
+    try:pid=int((Path(directory)/'worker.pid').read_text().strip())
+    except (OSError,ValueError):pass
+    target_gone=not os.path.exists(link)
+    if pid is not None and _process_alive(pid) and not target_gone:
+        raise ValueError(f'serial link is held by a running worker (pid {pid}); stop it first')
+    if pid is None and not target_gone:
+        raise ValueError(f'serial path {link} already exists; if no El-Modem is running, delete it and start again')
+    link.unlink()
+    try:(Path(directory)/'worker.pid').unlink()
+    except OSError:pass
 @dataclass
 class ModemSpec:
     id: str
@@ -211,14 +243,15 @@ class Supervisor:
                 caller=new.get('caller') or {}
                 who='withheld' if caller.get('restricted') else (caller.get('number') or 'unknown')
                 self.note(ident,f'RING  caller {who}'+(f"  {caller['name']}" if caller.get('name') else ''),'outcome','call')
-            elif state=='connected':
-                # The result exactly as the terminal received it, when the worker sends it.
-                text=call.get('result_text') or f"CONNECT {call.get('speed','')}{call.get('suffix','')}".rstrip()
-                self.note(ident,text,'outcome','call')
             elif state=='busy':self.note(ident,'busied out: callers get busy','outcome')
             elif state=='idle' and before=='busy':self.note(ident,'back in service','outcome')
             elif state=='idle' and before in (None,'starting'):
                 self.note(ident,f"ready on {new.get('port') or new.get('serial') or 'its port'}")
+        # The engine reports carrier up to one status before the call record exists. The CONNECT line waits for the
+        # record, so it always carries the result exactly as the terminal received it.
+        known=lambda record:bool(record.get('result_text') or record.get('speed'))
+        if state=='connected' and known(call) and not (before=='connected' and known(old.get('call') or {})):
+            self.note(ident,call.get('result_text') or f"CONNECT {call['speed']}{call.get('suffix','')}",'outcome','call')
         registration,was=new.get('registration'),old.get('registration')
         if registration=='registered' and was!='registered':self.note(ident,'registered with the PBX')
         elif was=='registered' and registration!='registered':self.note(ident,f'registration {registration}','fail')
@@ -384,6 +417,14 @@ class Supervisor:
         for addr in ('127.0.0.1','0.0.0.0'):
             probe=socket.socket(socket.AF_INET,socket.SOCK_STREAM if stream else socket.SOCK_DGRAM)
             try:
+                # Probe the way the TCP serial listener binds (serial_port.py).
+                # On POSIX that is SO_REUSEADDR, so a port left in TIME_WAIT by
+                # a modem that just quit still counts as free; without it the
+                # configured port moved (and was saved) on every quick restart.
+                # On Windows SO_REUSEADDR would also share a port another
+                # program is listening on, and TIME_WAIT does not block binds.
+                if stream and os.name!='nt':
+                    probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
                 probe.bind((addr,port)); return True
             except OSError:
                 continue
@@ -535,10 +576,15 @@ class Supervisor:
         # Readiness belongs to one child lifetime, not the modem ID forever.
         self.started.discard(ident)
         spec=self._refresh_ports_for_start(ident)
+        # A missing driver is checked first: it is the cause a first run needs to see,
+        # and a busy SIP or media port must not hide it.
+        if spec.serial=='driver' and not os.access('/dev/ttyPipe',os.R_OK|os.W_OK):
+            raise ValueError('the Linux serial driver is not available here (the serialsim prerequisite is missing or not '
+                             'accessible). Use TCP or PTY instead: choose Port type tcp or pty in `el-modem setup`, '
+                             'or on a new configuration start `el-modem --serial-backend tcp`')
         directory=self.root/ident
         directory.mkdir(parents=True,exist_ok=True,mode=0o700)
-        if (directory/'serial').exists() or (directory/'serial').is_symlink():
-            raise ValueError('serial path already exists; refusing to replace it')
+        clear_stale_serial_link(directory)
         # Check binding before spawning; worker still handles a subsequent race.
         # Name the offending field: these are local listen addresses, so putting a
         # remote peer address here fails as WinError 10049. Left unhandled, that
@@ -554,8 +600,6 @@ class Supervisor:
                                  'sip.server instead.'%(field,host,port,exc)) from exc
             finally:
                 probe.close()
-        if spec.serial=='driver' and not os.access('/dev/ttyPipe',os.R_OK|os.W_OK):
-            raise ValueError('serial driver unavailable: install the documented serialsim prerequisite and device permissions, or explicitly choose PTY/TCP')
         if spec.serial=='com':
             if sys.platform!='win32':
                 raise ValueError('COM serial backend requires Windows; choose PTY/TCP')
@@ -628,6 +672,8 @@ class Supervisor:
             if right is not None:right.close()
             if listener is not None:listener.close()
             log.close()
+        try:(directory/'worker.pid').write_text(str(proc.pid))
+        except OSError:pass
         self.workers[ident]=(proc,Channel(left)); self.states[ident]=dict(state='starting',lights={},owner='none')
         self.note(ident,'starting')
     def request(self,ident,action,**fields):
@@ -736,6 +782,8 @@ class Supervisor:
             channel.close()
             serial_link=self.root/ident/'serial'
             if serial_link.is_symlink():serial_link.unlink()
+            try:(self.root/ident/'worker.pid').unlink()
+            except OSError:pass
         if not preserve_state:
             if item:self.note(ident,'stopped')
             self.states[ident]=dict(state='stopped',lights={},owner='none')

@@ -142,6 +142,45 @@ def _pulse(rolloff: float = 0.5, span: int = 6, sps: int = 40) -> np.ndarray:
     return h
 
 
+def turn_inside_info_frame(x, x_base: int, turn_at: float, sender_role: str, frame_bits: int,
+                           coherent: float) -> bool:
+    """Is a phase turn on a tone carrier a 1 inside an INFO frame sent on that carrier, not a tone reversal?
+
+    x holds the recent receive audio, x[0] at sample x_base. Every INFO frame opens with fill ones and the sync
+    pattern, received before any turn in its body: the turn is data if such an opening lies close enough before it
+    (no later than frame_bits bits earlier, no nearer than the opening's own length). Looking back keeps a reversal
+    detector's decision immediate. A pattern sliced from noise (a lost packet filled in, say) is not a frame: the
+    opening must be the carrier itself, its symbols turning as the bits say, at least as coherent as a steady tone
+    (``coherent``) against the level of what follows.
+    """
+    spb = FS / BAUD
+    pattern = list(FILL) + list(SYNC)
+    x = np.asarray(x, dtype=float)
+    if len(x) < 2 * len(pattern) * spb:
+        return False
+    z = InfoDemodulator(sender_role)._baseband(x)
+    phases = 8
+    n_sym = int((len(z) - 1) / spb) - 1
+    turns = np.cumprod([1.0] + [1.0 - 2.0 * bit for bit in pattern])   # each symbol's sign, ones turning it
+    for phase in range(phases):
+        positions = phase * spb / phases + np.arange(n_sym) * spb
+        indices = np.clip(positions.astype(int), 0, len(z) - 2)
+        frac = positions - indices
+        symbols = z[indices] * (1 - frac) + z[indices + 1] * frac
+        bits = ((symbols[1:] * np.conj(symbols[:-1])).real < 0).astype(int).tolist()
+        for start in range(len(bits) - len(pattern) + 1):
+            if bits[start:start + len(pattern)] != pattern:
+                continue
+            frame_at = x_base + (start + 1 + phase / phases) * spb
+            if not frame_at + len(pattern) * spb <= turn_at < frame_at + frame_bits * spb:
+                continue
+            head = symbols[start:start + len(pattern) + 1]
+            carrier = float(np.median(np.abs(symbols[-10:])))
+            if carrier > 0 and abs(np.mean(head * turns)) / carrier > coherent:
+                return True
+    return False
+
+
 class InfoModulator:
     """Generate the line signal for a list of INFO bits (preceded by a reference point), at 8 kHz."""
 
@@ -179,7 +218,8 @@ class InfoModulator:
 class InfoDemodulator:
     """Find INFO frames in a received signal by trying symbol-timing phases and checking sync + CRC."""
 
-    def __init__(self, sender_role: str, carrier_offset_hz: float = 0.0, phases: int = 24):
+    def __init__(self, sender_role: str, carrier_offset_hz: float = 0.0, phases: int = 24, evidence_sink=None):
+        self.evidence_sink = evidence_sink
         self.fc = CARRIER[sender_role] + carrier_offset_hz
         self.phases = phases
 
@@ -227,7 +267,7 @@ class InfoDemodulator:
             d = s[1:] * np.conj(s[:-1])
             bits = (d.real < 0).astype(int).tolist()        # 180 degree turn = 1
             for kind in kinds:
-                frames = self._scan(bits, kind, ph)
+                frames = self._scan(bits, kind, ph, self.evidence_sink)
                 for frame in frames:
                     start = (frame["_bit_index"] + 1 + ph / self.phases) * spb
                     frame["_start_sample"] = start
@@ -236,7 +276,7 @@ class InfoDemodulator:
         return found
 
     @staticmethod
-    def _scan(bits: list[int], kind: str, phase: int) -> list[dict]:
+    def _scan(bits: list[int], kind: str, phase: int, evidence_sink=None) -> list[dict]:
         n = FRAME_LENGTH[kind]
         pat = np.asarray(tuple(FILL) + tuple(SYNC), dtype=np.uint8)
         bits = np.asarray(bits, dtype=np.uint8)
@@ -254,6 +294,12 @@ class InfoDemodulator:
             i = int(candidate)
             frame_bits = bits[i:i + n].tolist()
             parsed = PARSERS[kind](frame_bits)
+            if evidence_sink is not None:
+                try:
+                    evidence_sink(kind=kind, raw_bits=frame_bits, fields=parsed,
+                                  crc_ok=parsed is not None, bit_index=i, phase=phase)
+                except Exception:
+                    pass
             if parsed is not None:
                 parsed["_bit_index"], parsed["_phase"] = i, phase
                 parsed["_frame_bits"] = frame_bits

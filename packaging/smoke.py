@@ -13,14 +13,25 @@ import subprocess
 import time
 
 
-def offline(exe, payload=True):
+def offline(exe, payload=True, realtime_gate=False):
+    """``realtime_gate``: also fail when the V.34 33600 LAPM self-test needs more than its real-time headroom on this
+    machine (modem_selftest.REALTIME_LIMITS). Use it on qualification hardware, not on fast build runners."""
+    if realtime_gate and not payload:
+        raise ValueError('the real-time gate needs the payload self-test (drop --factories-only)')
     option = '--self-test-payload' if payload else '--self-test'
-    result = subprocess.run([exe, option], capture_output=True, text=True, timeout=600)
+    environment = dict(os.environ, EL_MODEM_REALTIME_GATE='1' if realtime_gate else '0')
+    result = subprocess.run([exe, option], capture_output=True, text=True, timeout=600, env=environment)
     if result.returncode:
         raise RuntimeError('artifact self-test failed:\n' + result.stdout + result.stderr)
     report = json.loads(result.stdout)
     if report['status'] != 'PASS' or (payload and not report['payload_requested']):
         raise RuntimeError('incomplete artifact self-test: ' + result.stdout)
+    if realtime_gate:
+        cold = report.get('realtime_cold') or {}
+        if (report.get('realtime_gate') is not True or cold.get('gate') != 'realtime_cold'
+                or set(cold.get('realtime') or ()) != {'caller', 'answerer'}
+                or cold.get('rate_controllers_attached') != [True, True]):
+            raise RuntimeError('real-time gate requested but the self-test reported no gate evidence: ' + result.stdout)
     return report
 
 
@@ -75,8 +86,10 @@ def main():
     parser.add_argument('executable')
     parser.add_argument('--factories-only', action='store_true', help='skip local PCM payload gates')
     parser.add_argument('--report', help='retain artifact gate report as JSON')
+    parser.add_argument('--realtime-gate', action='store_true',
+                        help='fail on insufficient real-time headroom (run on qualification hardware)')
     args = parser.parse_args()
-    report = offline(args.executable, not args.factories_only)
+    report = offline(args.executable, not args.factories_only, realtime_gate=args.realtime_gate)
     if not report.get('build_manifest'):
         raise RuntimeError('built executable did not retain its source manifest')
     report['artifact_sha256'] = hashlib.sha256(Path(args.executable).read_bytes()).hexdigest()

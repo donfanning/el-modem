@@ -46,17 +46,63 @@ def zero_precoder_power(rate, baud, shaping, nonlinear, trellis, frames=None):
     return lin, avg
 
 
-def warm_zero_precoder_powers(baud, shaping, nonlinear, trellis, rates):
-    """Fill the precoder-free estimates for every rate at this symbol rate in the background, once per call, so a
-    connected exchange to any of them can build B1 without simulating on the transmit thread."""
+WARM_CPU_SHARE = 0.1
+"""Most of one core this background warm-up may take. It is pure Python under the GIL: run flat out at data start
+it took about 1.2 s of CPU on a 2015 i5 and held the receive drain and the sender off long enough to put the
+receiver 1.3-1.7 s behind while V.42 established (TuxedoCat and Empire, 2026-12-14: XID/SABME retransmitted past
+T401, then FRMR or DISC). Paced by its own measured cost, so it adapts to the machine."""
+
+
+def _sliced_zero_precoder_power(rate, baud, shaping, nonlinear, trellis, pause):
+    """zero_precoder_power computed one frame at a time, calling ``pause(seconds_of_work)`` after each frame. The
+    same fixed-seed simulation and frame count, so the result is identical to the one-shot estimate."""
+    frames = v34_data._power_estimate_frames(rate, baud)
+    lin = v34_data._shipped_power(rate, baud, shaping, False, 1.0, trellis, frames)
+    if lin is not None:
+        avg = v34_data._shipped_power(rate, baud, shaping, True, lin, trellis, frames) if nonlinear else lin
+        if avg is not None:
+            return lin, avg
+    zero = (0j, 0j, 0j)
+
+    def run(job):
+        for _ in range(frames):
+            started = time.thread_time()               # this thread's CPU, not wall time (preemption is not work)
+            job.advance(1)
+            pause(time.thread_time() - started)
+        return job.power
+
+    lin = run(v34_data._PowerEstimateAccumulator(rate, baud, shaping, zero, False, 1.0, trellis))
+    avg = (run(v34_data._PowerEstimateAccumulator(rate, baud, shaping, zero, True, lin, trellis))
+           if nonlinear else lin)
+    return lin, avg
+
+
+def warm_zero_precoder_powers(baud, shaping, nonlinear, trellis, rates, share=None):
+    """Fill the precoder-free estimates for every rate at this symbol rate in the background, so a connected exchange
+    to any of them can build B1 without simulating on the transmit thread. Paced to ``share`` of a core (default
+    WARM_CPU_SHARE): after each frame of work it sleeps for the work time scaled to that share. A rate not yet warm
+    when an exchange needs it falls back to the quick estimate, as before."""
+    share = WARM_CPU_SHARE if share is None else float(share)
+    if not 0.0 < share <= 1.0:
+        raise ValueError('warm-up CPU share must be in (0, 1]')
+
+    def pause(work):
+        if share < 1.0:
+            time.sleep(work * (1.0 - share) / share)
+
     def run():
         for rate in rates:
+            key = (rate, baud, bool(shaping), bool(nonlinear), trellis)
+            if key in _ZERO_POWER:
+                continue
             try:
-                _remember(_ZERO_POWER, (rate, baud, bool(shaping), bool(nonlinear), trellis),
-                          zero_precoder_power(rate, baud, shaping, nonlinear, trellis))
+                _remember(_ZERO_POWER, key,
+                          _sliced_zero_precoder_power(rate, baud, shaping, nonlinear, trellis, pause))
             except Exception:  # noqa: BLE001 - an unwarmed rate only falls back to the quick estimate
                 pass
-    threading.Thread(target=run, name='v34-rate-warm-zero', daemon=True).start()
+    thread = threading.Thread(target=run, name='v34-rate-warm-zero', daemon=True)
+    thread.start()
+    return thread
 
 
 class MPScanner:
@@ -174,6 +220,8 @@ class RateExchange:
         self.rx_clamped = not self.initiating
         self.s_received = not self.initiating
         self.failed = None
+        # V.34 11.7: a CRC-valid MP requesting zero for both data signalling rates is a cleardown, not a rate offer.
+        self.cleardown = False
         self.transition_at = None
         self.stage = 's'
         self.pending = deque()
@@ -188,13 +236,27 @@ class RateExchange:
             return []
         if not self.s_received:
             raise RuntimeError('post-S-bar symbols supplied before detecting peer S')
-        events = self.scanner.feed_rotation(rotation, allow_e=self.prime_sent)
+        # No E is expected during a cleardown (11.7 ends at MP'), so none is scanned for (Codex 1554).
+        events = self.scanner.feed_rotation(rotation, allow_e=self.prime_sent and not self.cleardown)
         for event in events:
             if event['kind'] == 'mp':
                 peer = deepcopy(event['mp'])
                 # Type 0 leaves the previous precoding coefficients unaffected.
                 if peer['type'] == 0:
                     peer['precoder'] = deepcopy(self.previous_peer.get('precoder', [0] * 6))
+                if peer.get('max_c2a') == 0 and peer.get('max_a2c') == 0:
+                    # 11.7.2.2-3: answer with MP, then MP'; terminate once the peer's zero/zero MP' has arrived and
+                    # our own MP' is out. Only both-zero is a cleardown; a single zero rate stays a failure.
+                    if not self.cleardown:
+                        # An MP' acknowledged before the cleardown is not the zero/zero MP' 11.7.2.3 waits for.
+                        self.cleardown = True
+                        self.peer_prime = False
+                    self.peer = peer
+                    self.peer_prime |= bool(peer['ack'])
+                    self._finish_cleardown()
+                    continue
+                if self.cleardown:
+                    continue                    # cleardown in progress: the peer's MP stays zero/zero
                 if self.peer is not None and self._coding(peer) != self._coding(self.peer):
                     self.failed = 'peer changed coding fields during exchange'
                     break
@@ -206,9 +268,15 @@ class RateExchange:
                 self.peer, self.negotiated = peer, negotiated
                 self.peer_prime |= bool(peer['ack'])
                 self._warm_data_tx()
-            else:
+            elif not self.cleardown:
                 self.peer_e = True
         return events
+
+    CLEARDOWN = 'peer cleared down (V.34 11.7)'
+
+    def _finish_cleardown(self):
+        if self.cleardown and self.peer_prime and self.prime_sent and not self.failed:
+            self.failed = self.CLEARDOWN
 
     def _profile_key(self):
         p = self.negotiated.tx
@@ -281,6 +349,10 @@ class RateExchange:
             bits = [self.data_sc.step(1) for _ in range(self.data_tx.bits_per_data_frame)]
             symbols = np.asarray(self.data_tx.data_frame(bits)) * math.sqrt(2 / self.data_tx.avg_power)
             unit = TransmitUnit('b1', symbols)
+        elif self.cleardown:
+            bits = v34_mp.build_mp(1, ack=1, **self.local)                  # 11.7.2.2: MP' until the peer's MP'
+            symbols, self.z = tx.bit_symbols(bits, self.role, self.sc, self.z, constellation=4)
+            unit = TransmitUnit('mp_prime', symbols)
         else:
             if self.prime_sent and (self.peer_prime or self.peer_e):
                 kind, bits = 'e', [1] * 20
@@ -313,6 +385,7 @@ class RateExchange:
         self.pending.popleft()
         if unit.kind in ('mp', 'mp_prime'):
             self.prime_sent |= unit.kind == 'mp_prime'
+            self._finish_cleardown()
         elif unit.kind == 'b1':
             self.tx_ready = True
 
@@ -322,7 +395,10 @@ class RateExchange:
         self.transition_at = float(seconds)
 
     def check_timeout(self, seconds):
-        if not self.peer_e and self.transition_at is not None and seconds >= self.transition_at + self.timeout:
+        if self.failed:
+            return self.failed                              # a completed cleardown keeps its reason
+        if ((self.cleardown or not self.peer_e) and self.transition_at is not None
+                and seconds >= self.transition_at + self.timeout):
             self.failed = 'E timeout; full retrain required'
         return self.failed
 

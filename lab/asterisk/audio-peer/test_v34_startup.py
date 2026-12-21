@@ -449,6 +449,7 @@ class StartupTests(unittest.TestCase):
         caller._p4_last = 0
         caller.rx_t = 8000                  # past the FS//10 poll gate
         caller.failed_reason = None
+        caller.rtd_samples = 0
         caller.stage = 'p4_trn'
         caller.ans_fc = 1959.18
         caller._p4_c = 16
@@ -465,20 +466,67 @@ class StartupTests(unittest.TestCase):
         return caller, rcv
 
     def test_phase4_fails_cleanly_when_answerer_sends_no_decodable_mp(self):
-        """A real V.90 bank (Astound) ends its TRN then sends ~41 clean 16-point symbols that are not a
-        decodable V.34 MP frame, so without a watchdog the caller tracks TRN forever (the live capture
-        ran to 20915 symbols).  Once the answerer's TRN has ended and a generous symbol budget past it
-        is exhausted without an MP, the caller must fail with a reason, not hang."""
-        caller, rcv = self._phase4_caller(40 + 3001)      # 3001 symbols past TRN end -> over budget
+        """A no-MP peer is rejected only after legal maximum TRN + a full Type-1 MP allowance."""
+        caller, rcv = self._phase4_caller(0)
+        caller.ans_baud = 3200
+        caller.rtd_samples = round(0.461 * v34_call.FS)
+        rcv._end_est = 1616
+        limit = v34_call.p4_no_mp_symbol_limit(caller.ans_baud, caller.rtd_samples, 4)
+        rcv.idx = list(range(limit))
+        rcv.eq.k = limit
         rcv.c16 = False                                   # we asked for 4 points: nothing else to try
         caller._phase4_rx()
         self.assertIsNotNone(caller.failed_reason)
         self.assertIn("no decodable MP", caller.failed_reason)
+        self.assertIn("limit", caller.failed_reason)
+
+    def test_phase4_no_mp_watchdog_ignores_a_false_early_trn_end_estimate(self):
+        """Wizard's Rainbow: at 3200 baud/461 ms RTD, old estimate+3000 fired near 4640,
+        before the 2000 ms + RTD answerer TRN allowance (about 7876 symbols) had elapsed."""
+        caller, rcv = self._phase4_caller(1616 + 3001)
+        caller.ans_baud = 3200
+        caller.rtd_samples = round(0.461 * v34_call.FS)
+        rcv._end_est = 1616
+        rcv.c16 = True
+        caller._phase4_rx()
+        self.assertIsNone(caller.failed_reason)
+        self.assertIsNone(getattr(caller, "p4_stalled", None))
+
+    def test_phase4_no_mp_watchdog_is_bounded_without_an_end_estimate(self):
+        caller, rcv = self._phase4_caller(0)
+        caller.ans_baud = 3200
+        caller.rtd_samples = 0
+        rcv._end_est = None
+        limit = v34_call.p4_no_mp_symbol_limit(caller.ans_baud, caller.rtd_samples, 16)
+        rcv.idx = list(range(limit))
+        rcv.eq.k = limit
+        rcv.c16 = True
+        caller.p4_stalled = "previous 4-point retry"
+        caller._phase4_rx()
+        self.assertIsNotNone(caller.failed_reason)
+        self.assertIn("no TRN-end estimate", caller.failed_reason)
+
+    def test_phase4_no_mp_watchdog_does_not_guess_when_rtd_is_unknown(self):
+        caller, rcv = self._phase4_caller(1616 + 3001)
+        caller.ans_baud = 3200
+        caller.rtd_samples = None
+        rcv._end_est = 1616
+        rcv.c16 = True
+        caller._phase4_rx()
+        self.assertIsNone(caller.failed_reason)
+
+    def test_phase4_no_mp_bound_includes_rtd_and_full_type1_mp(self):
+        rtd = round(0.461 * v34_call.FS)
+        self.assertEqual(v34_call.p4_no_mp_symbol_limit(3200, rtd, 16), 7923)
+        self.assertEqual(v34_call.p4_no_mp_symbol_limit(3200, rtd, 4), 7970)
 
     def test_an_undecodable_16_point_mp_asks_for_a_retrain_on_4_points_first(self):
         """V.56bis 8a at -13.5 dBm0: phase 3 (4 points) read 0.004, the 16-point phase-4 receiver 0.035 and the MP
         never decoded. The first time, the caller stalls phase 4 (V34Modem retrains) and keeps to 4 points after."""
-        caller, rcv = self._phase4_caller(40 + 3001)
+        caller, rcv = self._phase4_caller(0)
+        limit = v34_call.p4_no_mp_symbol_limit(caller.ans_baud, caller.rtd_samples, 16)
+        rcv.idx = list(range(limit))
+        rcv.eq.k = limit
         rcv.c16 = True
         caller._phase4_rx()
         self.assertIsNone(caller.failed_reason)
@@ -699,10 +747,18 @@ class StartupTests(unittest.TestCase):
         # make _a_tone_seen() report "tone A present" regardless of signal content
         caller._steady = lambda j: True
         caller._start_l()
-        # still inside our own L2, tone A is heard -> INFO1c goes out now, without waiting.
+        # Still inside our own L2: preparation begins immediately, without
+        # waiting for L2's planned TX end. Cold feedback first measures one
+        # atomic operation before choosing the following callback's allowance.
         caller.t = caller.l2_start_t + 1
         caller._step()
+        self.assertEqual(caller.stage, 'info1c_preparing')
+        while caller.stage == 'info1c_preparing':
+            caller.rx_t += 160
+            self.assertLess(caller.rx_t,caller._info1c_work.deadline_sample)
+            caller._advance_info1c(packet_samples=160)
         self.assertEqual(caller.stage, 'info1c_sent')
+        self.assertLess(caller.t,caller.l2_planned_end_t)
         self.assertFalse(hasattr(caller, 'l2_end_t'))
 
 

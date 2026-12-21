@@ -452,22 +452,72 @@ class ChainTests(unittest.TestCase):
             chain.close()
 
     def test_usb1_that_outlasts_the_aa_window_settles_v22bis(self):
-        # V.32 bis A.2.1.2: V.22bis only if USB1 is still there after Tc > 3100 ms.
+        # V.32 bis A.2.1.2: V.22bis only if USB1 is still there after Tc > 3100 ms, counted from USB1's own onset
+        # (the first sample of the 0.5 s fed before the AA offer), and decided as soon as Tc has passed.
         chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
         try:
             self._usb1_after_cm(chain, 0.5)
             self.assertEqual(chain.kind, "v32")
             usb1 = [int(3000 * math.cos(2 * math.pi * 2250 * n / 8000)) for n in range(8000 * 5)]
+            settled_at = None
             for i in range(0, len(usb1), 160):
                 chain.feed_pcm(struct.pack("<160h", *usb1[i:i + 160]))
-                if i < 8000 * 3.1:
+                since_onset = 0.5 + (i + 160) / 8000
+                if since_onset < 3.1:
                     self.assertEqual(chain.kind, "v32", "USB1 inside Tc is the answerer's earlier offer")
                 if chain.kind == "v22":
+                    settled_at = since_onset
                     break
             self.assertEqual(chain.kind, "v22")
             self.assertTrue(any("after our AA" in e[1] for e in chain.events))
+            # One 200 ms detector block of granularity, not a fresh 0.4 s qualification after the window.
+            self.assertLessEqual(settled_at, 3.1 + 0.2 + 0.02)
+            # A.2.1.2: S1 goes out at once, without V.22 bis 6.3.1.1.1's 155 ms + 456 ms wait.
+            self.assertEqual((chain.engine._state, chain.engine._tx_mode), ("hs1", "s1"))
         finally:
             chain.close()
+
+    def _heights_pair(self, mute_before_s1):
+        """Chain caller after a CM that drew no JM, against a V.22 bis answerer 200 ms away each way.
+
+        Returns the answerer's own USB1 time (s) at which it answered our S1 (left its wait state), or None.
+        With ``mute_before_s1`` the answerer hears nothing from us until S1, so it cannot warm up on CM or AA.
+        """
+        import v22  # noqa: PLC0415
+
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        answerer = v22.V22Modem(False, 2400, min_rate=1200, profile="v22bis")
+        try:
+            chain._v8.status, chain._v8._stage = 1, "cm"
+            to_answerer, to_caller = [[0] * 160] * 10, [[0] * 160] * 10       # 200 ms each way
+            answered_at = None
+            for blk in range(50 * 12):
+                sent = chain.tx_samples(160)
+                s1_started = any(e[0] == "V22_AUTOMODE_USB1_S1" for e in getattr(chain.engine, "events", ()))
+                to_answerer.append(sent if s1_started or not mute_before_s1 else [0] * 160)
+                to_caller.append(answerer.tx_samples(160))
+                answerer.feed_pcm(struct.pack("<160h", *to_answerer.pop(0)))
+                chain.feed_pcm(struct.pack("<160h", *to_caller.pop(0)))
+                if answered_at is None and answerer._state != "wait":
+                    answered_at = (blk + 1) / 50                # the answerer's USB1 began at its t = 0
+                if chain.kind == "v22" and chain.engine.connected and answerer.connected:
+                    break
+            self.assertTrue(chain.engine.connected and answerer.connected)
+            self.assertEqual((chain.engine.bit_rate, answerer.bit_rate), (2400, 2400))
+            return answered_at
+        finally:
+            chain.close()
+
+    def test_a_v22bis_answerer_that_drops_usb1_after_4_s_still_trains(self):
+        # Heights BBS (12-19): ANS, then USB1 for 4.1 s, then it hung up. Our S1 would have left 4.3 s after USB1 began
+        # (Tc counted from the detection, a second 0.4 s qualification, then 155 + 456 ms of V.22 bis 6.3.1.1.1).
+        # With Tc from the onset and A.2.1.2's immediate S1 the answerer itself answers S1 inside 4.1 s and trains to
+        # 2400, also when it heard nothing of us before S1 (a cold low-band receiver; Codex 1546).
+        for mute in (False, True):
+            with self.subTest(mute_before_s1=mute):
+                answered_at = self._heights_pair(mute)
+                self.assertIsNotNone(answered_at)
+                self.assertLess(answered_at, 4.1, "the answerer must answer S1 before it gives up on USB1")
 
     def test_usb1_settles_a_cm_that_drew_no_jm_when_aa_first_is_off(self):
         # EL_MODEM_USB1_AA=0: the previous behaviour (USB1 while CM is outstanding = V.22bis).
@@ -788,7 +838,14 @@ class ChainTests(unittest.TestCase):
                     x = [int(2000 * math.sin(2 * math.pi * frequency * (tick * 160 + n) / 8000))
                          for n in range(160)]
                     a.feed_pcm(struct.pack("<160h", *x))
-                self.assertEqual(a.kind, "v8")
+                texts = [str(e) for e in a.events]
+                self.assertFalse(any("USB1" in t for t in texts), texts)
+                if frequency == 2225:
+                    # A pure 2225 Hz tone is a Bell answerer, not USB1: V.22 starts on its own detector.
+                    self.assertEqual(a.kind, "v22")
+                    self.assertTrue(any("Bell answer tone" in t for t in texts), texts)
+                else:
+                    self.assertEqual(a.kind, "v8")
         a = V8Chain(True)
         for tick in range(30):
             a.tx_samples(160)
@@ -1065,6 +1122,93 @@ class V34AnswerHandoffHistoryTests(unittest.TestCase):
             if chain.engine is not None and hasattr(chain.engine, "close"):
                 chain.engine.close()
 
+
+
+class AnswerSideLowSpeedTests(unittest.TestCase):
+    def test_automode_answerer_takes_a_bell103_caller_at_300(self):
+        """A Bell 103 caller (no V.8) that answers our V.22 offer with its 1270-Hz mark is answered at 300 bit/s."""
+        from bell103_engine import Bell103Engine
+
+        chain = V8Chain(False, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21)
+        caller = Bell103Engine(True)
+        to_chain, to_caller = bytearray(), bytearray()
+        sent = False
+        caller_on = None
+        for block in range(0, 20 * 8000, 160):
+            answer_pcm = struct.pack("<160h", *chain.tx_samples(160))
+            # Like SmartLink: the Bell 103 caller takes the answerer's high-band carrier as its cue to send mark.
+            if caller_on is None and chain.kind == "v22":
+                caller_on = block
+            caller_pcm = (struct.pack("<160h", *caller.tx_samples(160)) if caller_on is not None
+                          else bytes(320))
+            to_caller.extend(caller.feed_pcm(answer_pcm))
+            to_chain.extend(chain.feed_pcm(caller_pcm))
+            if not sent and chain.kind == "b103" and chain.is_settled() and caller.connected:
+                chain.feed_bytes(b"ANSWERED AT 300\r\n")
+                caller.feed_bytes(b"BELL 103 CALLER\r\n")
+                sent = True
+        self.assertEqual(chain.kind, "b103")
+        self.assertEqual(chain.bit_rate, 300)
+        self.assertIn(b"BELL 103 CALLER\r\n", to_chain)
+        self.assertIn(b"ANSWERED AT 300\r\n", to_caller)
+
+    def test_bytes_written_before_connect_survive_the_answer_step_to_300(self):
+        """Terminal bytes written during V.8 and the provisional V.22 answer reach the 300-bit/s caller in order."""
+        for standard, kind in (("bell103", "b103"), ("v21", "v21")):
+            with self.subTest(standard=standard):
+                self._early_bytes_to_fsk_caller(standard, kind)
+
+    def _early_bytes_to_fsk_caller(self, standard, kind):
+        from bell103_engine import Bell103Engine
+
+        chain = V8Chain(False, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21)
+        caller = Bell103Engine(True, standard=standard)
+        chain.feed_bytes(b"early")
+        to_caller = bytearray()
+        caller_on = mid = after = None
+        for block in range(0, 20 * 8000, 160):
+            answer_pcm = struct.pack("<160h", *chain.tx_samples(160))
+            if caller_on is None and chain.kind == "v22":
+                caller_on = block
+            if mid is None and chain.kind == "v22":
+                chain.feed_bytes(b"mid")
+                mid = block
+            caller_pcm = (struct.pack("<160h", *caller.tx_samples(160)) if caller_on is not None else bytes(320))
+            to_caller.extend(caller.feed_pcm(answer_pcm))
+            chain.feed_pcm(caller_pcm)
+            if after is None and chain.kind == kind and chain.is_settled() and caller.connected:
+                chain.feed_bytes(b"after")
+                after = block
+        self.assertEqual(chain.kind, kind)
+        self.assertEqual(bytes(to_caller), b"earlymidafter")
+
+    def test_bytes_written_before_connect_reach_a_v22_caller_once_trained(self):
+        from v22 import V22Modem
+
+        chain = V8Chain(False, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21, v22_rate=1200)
+        caller = V22Modem(True, 1200, profile="v22")
+        chain.feed_bytes(b"early")
+        to_caller = bytearray()
+        for block in range(0, 25 * 8000, 160):
+            answer_pcm = struct.pack("<160h", *chain.tx_samples(160))
+            caller_pcm = struct.pack("<160h", *caller.tx_samples(160)) if chain.kind == "v22" else bytes(320)
+            to_caller.extend(caller.feed_pcm(answer_pcm))
+            chain.feed_pcm(caller_pcm)
+            if b"early" in to_caller:
+                break
+        self.assertEqual(chain.kind, "v22")
+        self.assertIn(b"early", to_caller)
+
+    def test_answerer_without_300_in_range_keeps_v22_for_a_bell103_caller(self):
+        from bell103_engine import Bell103Engine
+
+        chain = V8Chain(False, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        caller = Bell103Engine(True)
+        for block in range(0, 14 * 8000, 160):
+            chain.tx_samples(160)
+            caller_pcm = (struct.pack("<160h", *caller.tx_samples(160)) if chain.kind == "v22" else bytes(320))
+            chain.feed_pcm(caller_pcm)
+        self.assertEqual(chain.kind, "v22")
 
 if __name__ == "__main__":
     unittest.main()

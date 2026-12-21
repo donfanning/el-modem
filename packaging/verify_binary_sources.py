@@ -45,7 +45,7 @@ def verify(root):
                 break
         if not entries:
             raise ValueError('missing descriptor checksum stanza: ' + path.name)
-    return dict(artifact_sha256=report['artifact_sha256'],
+    return dict(artifact_sha256=report.get('artifact_sha256'),     # None for a whole-release pack
                 archives_verified=len(report['sources']),
                 debian_descriptors_verified=descriptors)
 

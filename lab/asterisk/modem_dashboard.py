@@ -4,7 +4,7 @@ The number of modems decides the layout. With one modem the front panel is the h
 the rack is, and opening a node shows the same front panel. Drawing only: it takes plain values (``Node``) and
 returns Rich ``Text`` on an exact cell grid, so it can be tested without a terminal.
 
-The look is a 1990s DOS modem monitor on a green VGA palette, drawing a USR Courier faceplate
+The look is a 1990s DOS modem monitor on a green VGA palette, drawing a classic external modem's front panel
 (~/modem/tui/e-review): one frame per screen, labels that never move, values at fixed columns, dim structure,
 colour only for state, no bold. Columns 0-79 are the same at 80 and at 120 columns; a wider screen only adds.
 """
@@ -628,7 +628,8 @@ def rack_lamp_columns(layout, x0):
     return cols, x
 
 
-STATE_WORD = {'connected': ('ONLINE', LIT), 'idle': ('waiting', DIM), 'busy': ('BUSY', AMBER), 'dialing': ('DIALING', AMBER),
+# Idle is READY, the word the single-modem panel uses; the rack said "waiting" (demo finding 9).
+STATE_WORD = {'connected': ('ONLINE', LIT), 'idle': ('READY', DIM), 'busy': ('BUSY', AMBER), 'dialing': ('DIALING', AMBER),
               'ringing': ('RING', AMBER), 'failed': ('FAILED', RED), 'starting': ('start', AMBER),
               'stopped': ('off', DIM)}
 
@@ -640,7 +641,7 @@ def rack_counts(nodes):
     out = []
     for state, label, colour in (('connected', 'online', TEXT), ('ringing', 'ringing', AMBER),
                                  ('dialing', 'dialing', AMBER), ('busy', 'busy', AMBER), ('failed', 'failed', RED),
-                                 ('idle', 'waiting', DIM),
+                                 ('idle', 'ready', DIM),
                                  ('stopped', 'off', DIM)):
         if count.get(state):
             out.append((f'{count[state]} {label}', colour))
@@ -813,7 +814,8 @@ def call_rows(calls, now, number=None):
             t.append(f'{number(c)!s:>2} ', style=TEXT)
         t.append(f"{when(c.get('wall'), now):<7}{'IN' if c.get('direction') == 'answer' else 'OUT':<4}", style=DIM)
         t.append(f"{(c.get('number') or '-')[:14]:<15}{(c.get('result') or '-')[:12]:<13}", style=TEXT)
-        t.append(f"{(short_link(c) or '-')[:12]:<13}", style=TEXT if c.get('connected') else DIM)
+        # 33600/V34/LAPM and 56000/V92/LAPM are 14 cells; [:12] cut them to .../LA (demo finding 7).
+        t.append(f"{(short_link(c) or '-')[:16]:<17}", style=TEXT if c.get('connected') else DIM)
         t.append(f"{hms(c.get('duration')) if c.get('connected') else '-':<10}", style=TEXT)
         t.append(why_ended(c), style=RED if bad else DIM)
         rows.append(t)

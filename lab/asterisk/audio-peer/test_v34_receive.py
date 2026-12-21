@@ -154,4 +154,68 @@ class ReceiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'16-state'):
             rx.Receiver(vn.DirectionParameters(9600,3200,1800,trellis=2),'answer')
 
+
+class WideB1TimingTests(unittest.TestCase):
+    def fixture(self, offset, role='answer', nonlinear=False):
+        from types import SimpleNamespace as NS
+        from v34_rx import SymbolEq
+        profile=vn.DirectionParameters(28800,3429,1959,nonlinear=nonlinear)
+        receiver=rx.Receiver(profile,role)
+        x=receiver.linear
+        if nonlinear:
+            x=rx.projection(x,500.)
+        # Independently synthesize a Nyquist waveform with a known clock
+        # displacement, carrier and a baseband trimmed to a nonzero origin.
+        spl=7/3
+        n=len(x)
+        centers=100+np.arange(n)*spl
+        phase,freq=.3,.001
+        z=np.sinc((np.arange(520)[:,None]-centers-offset)/spl)@(x*np.exp(1j*(phase+freq*np.arange(n))))
+        h=np.zeros(60,complex)
+        h[30]=1
+        R=NS(_span=30,taps=h,spl=spl,fc=1959.,baud=24000/7,_z=z,
+             _bb_origin=500,lag=600.,LEAD=0,delay=0)
+        eq=SymbolEq(R,0)
+        eq.phase,eq.freq=phase,freq
+        engine=NS(negotiated=NS(rx=profile),_rx_b1=0,_p4_x0=0,rx_qualification={},
+                  failed_reason=None,_ev=lambda m:None,_local_mp={'mask':0})
+        return engine,eq,receiver,centers+500
+
+    def test_wide_b1_corrects_once_at_the_first_data_symbol(self):
+        for role,offset,budget in [('answer',.12,0),('call',-.10,19)]:
+            with self.subTest(role=role):
+                engine,eq,r,_=self.fixture(offset,role)
+                for _ in range(25):
+                    if rx.initialize(engine,eq,role,3429,capture_budget=budget,staged=bool(budget)):
+                        break
+                self.assertTrue(engine.rx_qualification.get('qualified'),engine.failed_reason)
+                self.assertEqual(engine.rx_qualification['bit_errors'],0)
+                self.assertAlmostEqual(eq.dt,offset,delta=.01)
+                self.assertEqual(eq.dt,engine.rx_qualification['b1_timing_delta_samples'])
+                self.assertEqual(eq.k,len(r.linear))
+                self.assertAlmostEqual(eq.phase,.3+eq.k*.001)
+
+    def test_wide_timing_does_not_rescue_a_wrong_symbol_boundary(self):
+        engine,eq,_,_=self.fixture(.12)
+        engine._rx_b1=1
+        self.assertFalse(rx.initialize(engine,eq,'answer',3429,capture_budget=0,staged=False))
+        self.assertTrue(engine.b1_failed)
+        self.assertFalse(engine.rx_qualification['qualified'])
+
+    def test_delay_fit_ignores_validation_and_rejects_large_or_unavailable_shifts(self):
+        for offset in (.12,.45):
+            _,eq,r,c=self.fixture(offset,nonlinear=True)
+            W=np.array([eq.window(k)*np.exp(-1j*(eq.phase+k*eq.freq)) for k in range(len(c))])
+            def fit():
+                return rx._align_wide_b1(eq,W,c,eq.phase,eq.freq,eq.h,r)[1]
+            d=fit()
+            if offset==.45:
+                self.assertEqual(d,0.)
+                continue
+            self.assertAlmostEqual(d,offset,delta=.015)
+            W[len(c)//2:]*=-1
+            self.assertEqual(fit(),d)
+            eq.R._bb_origin+=100
+            self.assertEqual(fit(),0.)
+
 if __name__=='__main__':unittest.main()

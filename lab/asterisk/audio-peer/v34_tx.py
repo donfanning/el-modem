@@ -105,6 +105,18 @@ def rrc(t: np.ndarray, T: float, beta: float) -> np.ndarray:
 def qam_modulate(symbols, baud: float, fc: float, rms: float, beta: float = 0.15, span: int = 8, n0: int = 0,
                  delay: float = 0.0, power: float | None = None, n_total: int | None = None,
                  baseband: bool = False) -> np.ndarray:
+    """Synchronous adapter retaining the original 8192-sample tile size."""
+    work = qam_modulate_steps(symbols, baud, fc, rms, beta, span, n0, delay, power,
+                              n_total, baseband, block=8192)
+    while True:
+        try:
+            next(work)
+        except StopIteration as done:
+            return done.value
+
+def qam_modulate_steps(symbols, baud: float, fc: float, rms: float, beta: float = 0.15, span: int = 8, n0: int = 0,
+                 delay: float = 0.0, power: float | None = None, n_total: int | None = None,
+                 baseband: bool = False, block: int = 256):
     """Passband samples for ``symbols`` (symbol k centred at (k + delay) / baud seconds, sample n at absolute n0 + n).
 
     ``rms`` is the rms of the passband signal for a symbol stream of average power ``power`` (default: the average
@@ -118,7 +130,6 @@ def qam_modulate(symbols, baud: float, fc: float, rms: float, beta: float = 0.15
     # Bound temporary vectors: full-vector evaluation corrupted startup
     # samples on long (over 32K-sample) waveforms in the pinned NumPy build.
     # The bounded form preserves the same pulse equation and exact prefix.
-    block = 8192
     for start in range(0, n, block):
         stop = min(n, start + block)
         sample = np.arange(start, stop)
@@ -136,6 +147,7 @@ def qam_modulate(symbols, baud: float, fc: float, rms: float, beta: float = 0.15
             ph = 2 * math.pi * fc * (sample + n0) / FS
             # rms of Re(base * e^{j ph}) = sqrt(p / 2) for unit-energy pulses
             out[start:stop] = (base * np.exp(1j * ph)).real * scale
+        yield {"step": "prediction-waveform-tile", "samples": stop-start}
     return out
 
 

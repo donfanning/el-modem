@@ -244,11 +244,11 @@ class _FskRx:
             out.append(np.abs(np.convolve(z, k, mode="same")) ** 2)
         return out[0], out[1]
 
-    def bitstreams(self):
+    def bitstreams(self, energies=None):
         """Yield (phase, bits) for every sampling phase."""
         if len(self.buf) < 2 * FS // 10:
             return
-        em, es = self._energies()
+        em, es = energies if energies is not None else self._energies()
         spb = FS / BAUD
         for p in range(self.PHASES):
             t0 = spb / 2 + p * spb / self.PHASES
@@ -256,11 +256,76 @@ class _FskRx:
             idx = idx[idx < len(self.buf)]
             yield p, (em[idx] > es[idx]).astype(int).tolist()
 
+    def _sequences_resync(self, energies=None) -> list[list[int]]:
+        """CM/JM sequences read as asynchronous characters, re-timed on every start bit as a UART does.
+
+        The fixed-phase reader below samples the whole buffer on one bit grid, so a sender whose 300 baud clock is
+        off drifts out of the bit centres within a few octets. A real answerer did this: Neo-Vintage BBS (2026-12-08,
+        through two trunks) sent JM at 298.15 baud (-0.6 %), and every JM after its first octet framed wrongly, so V.8
+        never completed and the call timed out. Its JM also put an extra stop bit between some octets, which async
+        framing allows. Here each character is sampled from its own start-bit edge, idle ones between characters
+        are skipped, and about nine idle ones (the next sequence's preamble) end the sequence, so every result is
+        bounded."""
+        if len(self.buf) < 2 * FS // 10:
+            return []
+        em, es = energies if energies is not None else self._energies()
+        d = (em > es).astype(np.int8)
+        spb = FS / BAUD
+        n = len(d)
+        sync = list(SYNC_CM_JM)
+
+        def falling_edge(start, limit):
+            seg = d[max(0, start):max(0, min(n, limit))]
+            hit = np.nonzero((seg[:-1] == 1) & (seg[1:] == 0))[0]
+            return None if len(hit) == 0 else max(0, start) + int(hit[0]) + 1
+
+        def bits_from(edge, count):
+            idx = (edge + (np.arange(count) + 0.5) * spb).astype(int)
+            return None if idx[-1] >= n else d[idx].tolist()
+
+        found: list[list[int]] = []
+        i = 0
+        while True:
+            edge = falling_edge(i, n)
+            if edge is None:
+                break
+            pre = d[max(0, int(edge - 9 * spb)):edge]
+            head = bits_from(edge, len(sync))
+            if head is None:
+                break
+            if len(pre) < 8 * spb or pre.mean() < 0.8 or head != sync:
+                i = edge + 1
+                continue
+            pos = edge + len(sync) * spb
+            octets: list[int] | None = []
+            while True:
+                nxt = falling_edge(int(pos - spb / 2), int(pos + 8.5 * spb))
+                if nxt is None:                                       # idle ones: the sequence is complete
+                    break
+                char = bits_from(nxt, 10)
+                if char is None:                                      # runs past the buffer: not complete yet
+                    octets = None
+                    break
+                if char[0] != 0 or char[9] != 1:
+                    octets = None
+                    break
+                octets.append(sum(char[1 + j] << j for j in range(8)))
+                pos = nxt + 10 * spb
+            if octets:
+                found.append(octets)
+            i = int(pos)
+        return found
+
     def sequences(self, *, bounded=False) -> list[list[int]]:
-        """Every complete CM/JM sequence (list of octets) seen at the best phase."""
+        """Every complete CM/JM sequence (list of octets) seen at the best phase, or by start-bit re-timing when
+        that decodes at least as many octets (a peer whose bit clock is off; see ``_sequences_resync``)."""
+        if len(self.buf) < 2 * FS // 10:
+            return []
+        energies = self._energies()                                   # one filter pass shared by both readers
+        resync = self._sequences_resync(energies)
         best: list[list[int]] = []
         want = PREAMBLE + SYNC_CM_JM
-        for _, bits in self.bitstreams():
+        for _, bits in self.bitstreams(energies):
             found, i = [], 0
             while i + 20 <= len(bits):
                 if bits[i:i + 20] == want:
@@ -274,6 +339,10 @@ class _FskRx:
                 i += 1
             if len(found) > len(best):
                 best = found
+        # Prefer the re-timed reading when it decodes at least as much: its sequences are framing-checked and
+        # bounded, while the fixed-phase reader can return the same number of sequences cut short at an idle bit.
+        if resync and sum(map(len, resync)) >= sum(map(len, best)):
+            return resync
         return best
 
     def quick_connect_sequences(self) -> list[dict]:
@@ -354,11 +423,13 @@ class V8Negotiator:
         self._tone_n = 0
         self._ans_seen_at: int | None = None
         self._plain_since: int | None = None
+        self.ans_wait_from = 0             # receive sample the 12 s wait for an answer tone counts from
         self.plain_ans = False
         self._jm: list[int] | None = None
         self._seqs_checked = 0
         self._ans_delay = ans_delay
         self._cj_poll = 0
+        self.cj_missed = False             # JM ended by CM's absence, not CJ (V.8 8.2.3)
         if calling_party:
             self._tx = None                                           # silence until ANSam
         else:
@@ -492,7 +563,9 @@ class V8Negotiator:
                     self.plain_ans = True
             else:
                 self._plain_since = None
-            if self.rx_t > 12 * FS and self.status == 0:
+            # No answer tone 12 s after the call started, or after the far end last played something that was
+            # not a modem (ringback, a chime; the calling chain moves ``ans_wait_from``): no V.8 partner.
+            if self.rx_t - self.ans_wait_from > 12 * FS and self.status == 0:
                 self.status = 3
         elif st == "cm":
             if self.rx_t - self._cj_poll < FS // 10:
@@ -616,12 +689,28 @@ class V8Negotiator:
                     self._on_cm(a)
                     return
         elif st == "jm":
+            self._cm_rx.feed(x, keep=self._cm_absent)
             if self.rx_t - self._cj_poll < FS // 20:
                 return
             self._cj_poll = self.rx_t
             if self._rx.cj():
                 self._tx = None
                 self._set("post_cj")
+            elif self.rx_t - self._jm_rx_t >= self._cm_absent and not self._cm_rx.sequences():
+                # §8.2.3: when CJ is not correctly received, the absence of CM for a suitably long time may end JM
+                # (a 10 ms network insertion can break CJ's zero octets while the caller has gone on to phase 2).
+                # The caller repeats CM until it sends CJ: the window holds two whole sequences with their framing
+                # ones, and CM must be missing from it at two polls running, so a dropout that spoils the sequences
+                # around one poll does not end JM while CM is still coming.
+                self._cm_empty_polls += 1
+                if self._cm_empty_polls >= 2:
+                    self.cj_missed = True
+                    if self.result is not None:
+                        self.result["cj_missed"] = True
+                    self._tx = None
+                    self._set("post_cj")
+            else:
+                self._cm_empty_polls = 0
 
     def continue_cm(self) -> bool:
         """Status 4 (CM drew no JM within its window) while the answerer is still in V.8: send CM for another window.
@@ -666,7 +755,7 @@ class V8Negotiator:
                        "pcm_negotiated": bool(response_pcm),
                        "pcm_negotiated_bits": response_pcm,
                        "pcm_local_availability": self.pcm_availability,
-                       "pstn_access_bits": peer_access or None}
+                       "pstn_access_bits": peer_access or None, "cj_missed": False}
         src = _Fsk(V21_H, self.amp)
         src.bits = build_message(cf, common, prot,
                                  pstn_access=bool(response_pcm or response_access),
@@ -675,4 +764,10 @@ class V8Negotiator:
         self._tx = src
         self.status = 1
         self._rx = _FskRx(V21_L)                                               # now listen for CJ
+        # ... and for CM still arriving: preamble, sync and the octets, at 300 bit/s, three times over, and the next
+        # sequence's preamble that marks the last one complete
+        self._cm_absent = int((3 * (len(PREAMBLE) + len(SYNC_CM_JM) + 10 * len(octets)) + len(PREAMBLE)) * FS / BAUD)
+        self._cm_empty_polls = 0
+        self._cm_rx = _FskRx(V21_L)
+        self._jm_rx_t = self.rx_t
         self._set("jm")

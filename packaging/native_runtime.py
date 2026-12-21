@@ -18,6 +18,9 @@ NATIVE_ENV = {
     'EL_MODEM_DSP_TRAINING_STRIDE': '4', 'V34_TIMING_MODE': 'data-gradient',
     'V34_TRAJECTORY_GRID': '1', 'V34_CONNECTED_RATE': '1',
     'V34_QUALITY_MONITOR': '1', 'V34_AUTO_RATE': '1',
+    # Concealed packets are invented audio: hold the receive loops over them. After an echo step: go back to
+    # the receiver's state from before it.
+    'V34_GAP_FEEDBACK': 'hold', 'V34_ECHO_ROLLBACK': '1',
     'V42_DEFAULT_PARAMETERS': '0', 'V42_ASSUME_BIS': '0',
     'V42_CERROR_RECOVERY': '0',
     'V34_PREIMPORT': '1', 'EL_MODEM_GC_PAUSE': '1', 'V34_NATIVE_TRELLIS': '1',

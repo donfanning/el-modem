@@ -9,15 +9,12 @@ el-modem --headless --modems 4
 ```
 
 Linux full serial support needs the [serial driver prerequisite](../packaging/serial/README.md).
-On Windows TCP is the default. The optional compatible virtual-COM driver is
-not distributed with the current ZIP. A reviewed [MS-PL source overlay](../packaging/windows-driver/README.md)
-reconstructs its modified source; fresh build/installation qualification remains
-open. If you already have that driver installed,
-`--serial-backend pipe` needs no `--serial-device`, because terminal programs
-open the COM port the driver presents rather than a peer port. The driver must
-be installed separately; see
-[connecting a terminal program](SERIAL.md#windows-optional-virtual-com-driver-and-pipe-backend)
-for its current signing status. `--serial-backend com` instead owns one end of
+On Windows TCP is the default. For a real COM port per modem, install the El-Modem Virtual COM
+Driver, `el-modem-driver-<version>-windows-x86_64-setup.exe`, from the same release; see
+[Windows driver](WINDOWS_DRIVER.md). With the driver installed, `el-modem setup` gives each modem a
+COM port, or create modems with `--serial-backend pipe` (no `--serial-device` needed); terminal
+programs then open the COM port the driver presents. For its signing status see
+[connecting a terminal program](SERIAL.md#windows-el-modem-virtual-com-driver-and-the-pipe-backend). `--serial-backend com` instead owns one end of
 an installed virtual COM pair and needs an explicit `--serial-device`; see the
 [com0com prerequisite](../packaging/com0com/README.md).
 For explicit alternatives, use `--serial-backend pty` or `--serial-backend tcp`

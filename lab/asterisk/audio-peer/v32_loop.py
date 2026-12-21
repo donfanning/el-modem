@@ -11,9 +11,10 @@ from v32_stream import V32Modem
 
 def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller says hello\r\n",
         answerer_text=b"answerer says hello\r\n", fs=8000, v42=False, use_v8=True, verbose=False,
-        ans_trn=None, drops_to_caller=()):
+        ans_trn=None, drops_to_caller=(), echo_jump=None):
     """``drops_to_caller``: (start seconds, milliseconds) stretches of what the caller hears replaced by silence, as a
-    lost packet arrives after concealment."""
+    lost packet arrives after concealment. ``echo_jump``: (seconds, milliseconds) from which the caller's echo of its
+    own signal arrives that much later, as a packet path's jitter buffer grows."""
     blk = fs // 50
     d = int(delay_ms * fs / 1000)
     caller = V32Modem(fs=fs, my_rates=(rate,) if rate else (14400, 12000, 9600, 7200, 4800), use_v8=use_v8, debug=verbose)
@@ -21,7 +22,14 @@ def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller s
     ans = V32Answerer(fs=fs, my_rates=(rate,) if rate else (14400, 12000, 9600, 7200, 4800), use_v8=use_v8, debug=verbose, **ans_kw)
     to_ans, to_caller = deque([0] * d), deque([0] * d)
     g = 10 ** (echo_db / 20) if echo_db is not None else 0.0
-    c_hist, a_hist = deque([0] * (2 * d + 1), maxlen=2 * d + 1), deque([0] * (2 * d + 1), maxlen=2 * d + 1)
+    extra = int(echo_jump[1] * fs / 1000) if echo_jump else 0
+    if extra < 0:
+        raise ValueError("echo_jump models a growing delay: its milliseconds must not be negative")
+    # Each side's own signal, kept long enough to read a block's worth of it a round trip (plus any jump) back.
+    # These used to hold only 2d + 1 samples, shorter than the 2d + blk the echo is read from, so no echo was ever
+    # added whatever echo_db said.
+    c_hist = deque([0] * (2 * d + blk + extra), maxlen=2 * d + blk + extra)
+    a_hist = deque([0] * (2 * d + blk), maxlen=2 * d + blk)
     got_c, got_a = b"", b""
     sent_c = sent_a = False
     t0 = time.time()
@@ -40,8 +48,9 @@ def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller s
             c_hist.extend(c_out)
             a_hist.extend(a_out)
             hc, ha = list(c_hist), list(a_hist)
-            rx_c = [int(v + g * hc[len(hc) - 2 * d - blk + i]) if len(hc) > 2 * d + blk else v for i, v in enumerate(rx_c)]
-            rx_a = [int(v + g * ha[len(ha) - 2 * d - blk + i]) if len(ha) > 2 * d + blk else v for i, v in enumerate(rx_a)]
+            dc = 2 * d + (extra if echo_jump and b * blk >= echo_jump[0] * fs else 0)
+            rx_c = [int(v + g * hc[len(hc) - dc - blk + i]) if len(hc) >= dc + blk else v for i, v in enumerate(rx_c)]
+            rx_a = [int(v + g * ha[len(ha) - 2 * d - blk + i]) if len(ha) >= 2 * d + blk else v for i, v in enumerate(rx_a)]
         got_c += caller.feed_pcm(struct.pack(f"<{blk}h", *[max(-32768, min(32767, v)) for v in rx_c]))
         got_a += ans.feed_pcm(struct.pack(f"<{blk}h", *[max(-32768, min(32767, v)) for v in rx_a]))
         if caller.connected and ans.connected:

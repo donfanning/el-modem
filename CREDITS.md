@@ -11,7 +11,7 @@ review and troubleshooting.
 
 These credits acknowledge contributions and influences; they do not establish
 copyright ownership or complete provenance clearance. Original community code
-is offered under GPL-3.0-or-later; third-party material retains its respective
+is offered under AGPL-3.0-or-later; third-party material retains its respective
 terms. See [NOTICE](NOTICE).
 
 ## Telephreak and earlier work
@@ -36,8 +36,9 @@ that iWar code is incorporated or that Champ authored the current DSP.
 **ITU-T** modem recommendations and **IETF** protocols provide the project's
 interoperability foundations. Implemented modem families include V.21,
 V.22/V.22bis, V.32/V.32bis and V.34, with V.8 selection and V.42 error control.
-The code also includes V.42bis compression and MNP compatibility. V.90/V.92
-and V.150.1 were research references, not implemented features.
+The code also includes V.42bis compression and MNP compatibility. A V.90
+caller and digital answerer and a V.92 caller are included as experimental,
+opt-in modes. V.150.1 was a research reference, not an implemented feature.
 
 - **Dr. Tony Fisher and Randy Rossi** — Fisher's modem work and Rossi's
   [FisherSoftModem rewrite](https://github.com/randyrossi/fisher-modem).
@@ -76,8 +77,8 @@ B1 and data-decoding investigations. Recordings and derived fixtures are
 excluded from the public preview; attribution does not grant redistribution
 permission.
 
-Receiver research also drew on **Lindebaum's University of Cape Town work**
-on trellis-coded modulation and **Christopher J. Buehler, Jonas Keating,
+Receiver research also drew on **Theo Lindebaum's University of Cape Town
+thesis** on trellis-coded modulation and **Christopher J. Buehler, Jonas Keating,
 Hayden Metz, Carl J. Nuzman and Hemanth Sampath**, with advisor
 **Dr. Steven A. Tretter**, for the University of Maryland report published
 by Texas Instruments as
@@ -112,8 +113,26 @@ modem service, which provided a real-world target for modem, LAPM and PPP
 interoperability testing.
 
 Services operated by **Astound** and **NIST ACTS**, together
-with **voip.ms** and other SIP routes, provided real-world interoperability
-conditions. This acknowledgment does not imply authorship, endorsement or
+with the SIP trunks of **Telnyx** and **voip.ms**, provided real-world
+interoperability conditions.
+
+Thanks also to the operators who still keep modems answering on real phone
+lines. These are the systems we have tested against:
+
+- **[2600.network](https://2600.network/)** and
+  **[Telehack](https://telehack.com/)**, and **Cloudschatze**'s public modem
+  pools and telnet gateway, through which we reached **BLADEKEEP**.
+- The bulletin boards **4d2 dot org**, **Absolute Oldschool**, **AMIS XE**,
+  **Borderline BBS**, **Capitol City Online / Moe's Tavern**,
+  **Diamond Mine Online**, **Empire of the Dragon**, **ENiAC 2.0**,
+  **Five Alarm BBS**, **Heights BBS**, **Level 29**, **Magnum BBS**, **NE BBS**,
+  **Neo-Vintage BBS**, **Northern BBS**, **Particles! BBS**, **Party Bowl BBS**,
+  **Phoenix BBS**, **Silver Millennium**, **Sursum Corda!**,
+  **TuxedoCat Lounge** and **Wizard's Rainbow**.
+
+A system's place on this list does not mean that every call to it succeeds.
+An operator who would rather not be listed can ask, and the name is removed.
+This acknowledgment does not imply authorship, endorsement or
 certification. Private PBX configuration, credentials and call records remain
 outside the public source preview.
 
@@ -121,6 +140,8 @@ Corrections and additional attributable contributions are welcome.
 
 ## Public source preview
 
-Reference submodules, lab peers, provider configurations and all recordings
-are excluded from this export. The community license is GPL-3.0-or-later;
-provenance review remains open. See NOTICE and docs/REDISTRIBUTION.md.
+Reference submodules, lab peers, provider configurations and all call and audio
+recordings are excluded from this export. The demonstration clips in docs/demo
+are screen recordings of the El-Modem dashboard, published by name, and the mock advertisements in docs/ads are fictional creative
+work, not product specifications. The community license is AGPL-3.0-or-later;
+the project owner completed its provenance review on 2026-12-15. See NOTICE and docs/REDISTRIBUTION.md.

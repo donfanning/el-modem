@@ -25,6 +25,7 @@ import numpy as np
 
 import v34_data
 import v34_g711
+from pcm_slip import FrameSlip
 import v92_pcm_upstream as pu
 
 B1_FRAMES = 48
@@ -172,6 +173,24 @@ class _SoftTrellis32:
         return path
 
 
+class _HardFrames:
+    """Data frames to bits without the soft trellis, to compare frame boundaries with (pcm_slip)."""
+
+    def __init__(self, profile: pu.PcmUpstreamProfile):
+        self._rx = pu.PcmUpstreamReceiver(profile)
+        self._reg = [0] * 23
+
+    def decode_codewords(self, points) -> list[int]:
+        out = []
+        for y in self._rx.decode_frame(points):
+            out.append(y ^ self._reg[TAP - 1] ^ self._reg[22])
+            self._reg = [y] + self._reg[:-1]
+        return out
+
+    def discard_frame(self) -> None:
+        """The sign (2 r0 > total - 1) and the descrambler both follow the received data by themselves."""
+
+
 class PcmUpstreamStreamReceiver:
     """Stream decoder with a bounded consecutive out-of-constellation run.
 
@@ -233,6 +252,12 @@ class PcmUpstreamStreamReceiver:
         self._max_data_lost = max_data_lost_frames
         self._loss_trace_enabled = os.environ.get("EL_MODEM_V92_UPSTREAM_LOSS_TRACE") == "1"
         self.loss_trace: list[dict] = []
+        # The data-frame boundary after the network changed its delay. 20 frames (30 ms) stay inside the run of lost
+        # frames that data mode tolerates.
+        self.slip = FrameSlip(lambda: _HardFrames(profile), frame=pu.INTERVALS, span=20)
+        self.delay_steps: list[int] = []
+        self._drop = 0
+        self._viterbi = dict(candidates=viterbi_candidates, traceback_groups=viterbi_traceback_groups)
         self._data_bits: list[int] = []
         self.failure: str | None = None
 
@@ -261,9 +286,32 @@ class PcmUpstreamStreamReceiver:
             return
         linear = np.asarray(samples, dtype=float).reshape(-1)
         self._pending.extend(linear / self.gain)
-        while len(self._pending) >= pu.INTERVALS and self.state != self.FAILED:
+        while self.state != self.FAILED:
+            if self._drop:
+                here = min(self._drop, len(self._pending))
+                del self._pending[:here]
+                self._drop -= here
+            if len(self._pending) < pu.INTERVALS:
+                break
             frame, self._pending = self._pending[:pu.INTERVALS], self._pending[pu.INTERVALS:]
+            if self.state == self.DATA:
+                self.slip.feed(frame)
+                move = self.slip.look()
+                if move is not None:
+                    self._follow_slip(move)
+                    continue
             self._frame(frame)
+
+    def _follow_slip(self, move: int) -> None:
+        """Go on with the frame that starts ``move`` samples later; the trellis starts over from any state."""
+        self.delay_steps.append(move)
+        self._drop = move
+        self.consecutive_lost_frames = 0
+        self._soft_ks.clear()
+        self._soft_group_etas.clear()
+        if self._soft is not None:
+            self._soft = _SoftTrellis32(self.profile, **self._viterbi)
+            self._soft.metrics[:] = 0.0
 
     def _descramble(self, bits) -> list[int]:
         out = []
@@ -372,6 +420,8 @@ class PcmUpstreamStreamReceiver:
                 "state": self.state,
                 "consecutive_lost_frames": self.consecutive_lost_frames + 1,
             })
+        if self.state == self.DATA:
+            self.slip.fault()
         self.lost_frames += 1
         self.consecutive_lost_frames += 1
         self.max_consecutive_lost_frames = max(
@@ -411,6 +461,7 @@ class PcmUpstreamStreamReceiver:
                 else:
                     self.state = self.DATA
         elif self.state == self.DATA:
+            self.slip.bits(bits)
             self._data_bits.extend(bits)
         if trace_b1:
             decoded = {

@@ -68,6 +68,38 @@ class L1OnsetBySpectrumTests(unittest.TestCase):
         x[300:310] += 3000
         self.assertIsNone(l1_onset_by_spectrum(x))
 
+    def test_an_idle_line_after_tone_a_is_not_l1(self):
+        # Shurato's retrain: tone A stopped and the line went idle (a DC offset of about +100, the echo of our
+        # tone B and a little noise). That is broadband enough for the onset test; it does not repeat like L1.
+        rng = np.random.default_rng(3)
+        n = 960
+        x = tone(1200, n, 120, 1.1) + 100 + rng.normal(0, 8, n)
+        x[:52] += tone(2400, 52, 2800)
+        self.assertIsNone(l1_onset_by_spectrum(x))
+
+    def test_comfort_noise_after_tone_a_is_not_l1(self):
+        rng = np.random.default_rng(4)
+        x = rng.normal(0, 400, 960)
+        x[:96] = tone(2400, 96, 1000)
+        self.assertIsNone(l1_onset_by_spectrum(x))
+
+    def test_l1_on_a_line_with_a_dc_offset_is_still_found(self):
+        at = l1_onset_by_spectrum(self.seg(l1_at=96) + 300)
+        self.assertIsNotNone(at)
+        self.assertLess(abs(at - 96), 48)
+
+
+class L1RepeatsTests(unittest.TestCase):
+    def test_l1_repeats_under_noise_and_noise_does_not(self):
+        rng = np.random.default_rng(5)
+        l1 = v34_call.probing_signal(0.08, 1000)
+        for snr_db in (20, 6, 3):                       # 0 dB is the 0.5 boundary itself
+            self.assertTrue(v34_call.l1_repeats(l1 + rng.normal(0, 1000 / 10 ** (snr_db / 20), len(l1))), snr_db)
+        self.assertFalse(any(v34_call.l1_repeats(rng.normal(0, 300, 640) + 100) for _ in range(50)))
+
+    def test_under_two_periods_is_not_judged(self):
+        self.assertFalse(v34_call.l1_repeats(v34_call.probing_signal(0.035, 1000)))
+
 
 if __name__ == "__main__":
     unittest.main()

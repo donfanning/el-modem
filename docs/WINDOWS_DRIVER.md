@@ -146,7 +146,7 @@ If a port shows a problem code in `elmodem-drvinst status`, uninstall and instal
 ## Building it yourself
 
 `packaging\windows-driver\build_driver.ps1` builds the unsigned bundle (driver, `elmodem-drvinst.exe`,
-licenses, `SHA256SUMS`) from source with a pinned NuGet WDK, and
+licenses, `SHA256SUMS`) from source with Microsoft's Enterprise WDK (`-Ewdk`), and
 `packaging\windows-driver\build_driver_installer.ps1` compiles the installer from it. Requirements and
 details are in the [driver source README](../packaging/windows-driver/README.md). A bundle you build
 installs exactly like the released one: signing happens on the machine that installs it, never at build

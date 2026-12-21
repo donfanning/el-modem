@@ -21,6 +21,7 @@ import time
 import numpy as np
 
 import v34_rx
+from pcm_slip import UpstreamSlip
 from v90_upstream_rx import V90UpstreamPhase3Receiver
 
 
@@ -113,6 +114,13 @@ class V90UpstreamPhase3Session:
         self._startup_trace_enabled = os.environ.get("V90_UPSTREAM_TRACE") == "1"
         self._startup_trace: deque[dict] = deque(maxlen=512)
         self._startup_trace_truncated = False
+        self._slip: UpstreamSlip | None = None
+        self.delay_steps: list[dict] = []
+
+    @property
+    def unreadable_seconds(self) -> float:
+        """How long the data stream has been worse than this line was, without a delay step that explains it."""
+        return 0.0 if self._slip is None else self._slip.unreadable_symbols / self.baud
 
     def startup_trace_report(self) -> dict | None:
         """Return the opt-in acquisition/training CPU trace."""
@@ -203,6 +211,10 @@ class V90UpstreamPhase3Session:
                         "feed_cpu_ns": int(feed_cpu),
                         "cpu_ns": int(update_cpu + feed_cpu),
                     })
+                if self._slip is not None:
+                    moved = self._slip.after_feed()
+                    if moved is not None:
+                        self.delay_steps.append(moved)
                 if found:
                     self.descriptors.extend(found)
                     self.state = self.COMPLETE
@@ -263,6 +275,7 @@ class V90UpstreamPhase3Session:
         self.receiver.begin_data_tracking(receiver.decide)
         eq.adapt = True
         self._data_phase = True
+        self._slip = None if any(receiver.h) else UpstreamSlip(eq)     # a precoder's feedback is not restored
 
     def _acquire(self) -> None:
         frontend = self.frontend

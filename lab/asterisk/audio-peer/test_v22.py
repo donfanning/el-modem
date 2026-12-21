@@ -791,6 +791,85 @@ class SelfTests(unittest.TestCase):
         self.assertEqual(bytes(from_caller), caller_payload)
         self.assertEqual(bytes(from_answerer), answer_payload)
 
+    def _bell212a_caller_against_bell103_answerer(self, **kwargs):
+        from bell103_engine import Bell103Engine
+
+        caller = v22.V22Modem(True, 1200, profile="bell212a", **kwargs)
+        answerer = Bell103Engine(False)
+        events = []
+        original_event = caller._event
+
+        def record(name, code=0):
+            events.append((name, caller._rx_samples, caller.connected))
+            original_event(name, code)
+
+        caller._event = record
+        from_caller, from_answerer = bytearray(), bytearray()
+        sent = False
+        for sample in range(0, 8 * 8000, 160):
+            caller_pcm = caller.tx_samples(160)
+            answer_pcm = answerer.tx_samples(160) if sample >= 4000 else [0] * 160
+            from_answerer.extend(caller.feed_pcm(struct.pack("<160h", *answer_pcm)))
+            from_caller.extend(answerer.feed_pcm(struct.pack("<160h", *caller_pcm)))
+            if not sent and caller.is_settled() and answerer.connected:
+                caller.feed_bytes(b"BELL103 FROM 212A CALLER\r\n")
+                answerer.feed_bytes(b"BELL103 ANSWERER\r\n")
+                sent = True
+        return caller, events, from_caller, from_answerer
+
+    def test_bell212a_caller_steps_down_to_bell103_when_2225_never_ends(self):
+        """A steady 2225-Hz Bell 103 answer mark is never taken for a 1200-bit/s answer."""
+        caller, events, from_caller, from_answerer = self._bell212a_caller_against_bell103_answerer()
+        names = [name for name, _, _ in events]
+        self.assertIn("BELL212A_FALLBACK_103", names)
+        self.assertEqual(names.count("TRAINING_SUCCEEDED"), 1)
+        self.assertLess(names.index("BELL212A_FALLBACK_103"), names.index("TRAINING_SUCCEEDED"))
+        self.assertTrue(caller.bell103_fallback)
+        self.assertEqual(caller.bit_rate, 300)
+        tone_at = next(at for name, at, _ in events if name == "BELL212A_ANSWER_TONE")
+        fallback_at = next(at for name, at, _ in events if name == "BELL212A_FALLBACK_103")
+        waited = (fallback_at - tone_at) / 8000
+        self.assertGreaterEqual(waited, 0.456 + v22.BELL212A_ANSWER_RESPONSE_S - 0.03)
+        self.assertLessEqual(waited, 0.456 + v22.BELL212A_ANSWER_RESPONSE_S + 0.1)
+        self.assertEqual(bytes(from_caller), b"BELL103 FROM 212A CALLER\r\n")
+        self.assertEqual(bytes(from_answerer), b"BELL103 ANSWERER\r\n")
+
+    def test_bell212a_caller_keeps_1200_over_a_long_round_trip(self):
+        """A real 212A answerer on a slow circuit is not mistaken for Bell 103 (round trips 960 and 1480 ms)."""
+        from collections import deque
+
+        for one_way_blocks in (24, 37):            # 160-sample blocks each way: 2 x 480 ms, 2 x 740 ms
+            with self.subTest(rtt_ms=2 * one_way_blocks * 20):
+                caller = v22.V22Modem(True, 1200, profile="bell212a", min_rate=300)
+                answerer = v22.V22Modem(False, 1200, profile="bell212a")
+                silence = struct.pack("<160h", *[0] * 160)
+                to_answerer = deque([silence] * one_way_blocks)
+                to_caller = deque([silence] * one_way_blocks)
+                got_caller, got_answerer = bytearray(), bytearray()
+                sent = False
+                for _ in range(0, 14 * 8000, 160):
+                    to_answerer.append(struct.pack("<160h", *caller.tx_samples(160)))
+                    to_caller.append(struct.pack("<160h", *answerer.tx_samples(160)))
+                    got_caller.extend(caller.feed_pcm(to_caller.popleft()))
+                    got_answerer.extend(answerer.feed_pcm(to_answerer.popleft()))
+                    if not sent and caller.is_settled() and answerer.is_settled():
+                        caller.feed_bytes(b"CALLER 1\r\n")
+                        answerer.feed_bytes(b"ANSWER 1\r\n")
+                        sent = True
+                self.assertFalse(caller.bell103_fallback)
+                self.assertEqual(caller.bit_rate, 1200)
+                self.assertIn(b"CALLER 1\r\n", got_answerer)
+                self.assertIn(b"ANSWER 1\r\n", got_caller)
+
+    def test_bell212a_caller_with_1200_minimum_hangs_up_on_bell103_answerer(self):
+        caller, events, from_caller, from_answerer = self._bell212a_caller_against_bell103_answerer(min_rate=1200)
+        names = [name for name, _, _ in events]
+        self.assertIn("RATE_BELOW_MINIMUM", names)
+        self.assertNotIn("TRAINING_SUCCEEDED", names)
+        self.assertFalse(caller.connected)
+        self.assertEqual(caller.state, "failed")
+        self.assertEqual(bytes(from_answerer), b"")
+
     def test_bell212a_fallback_preserves_mark_for_immediate_connect_data(self):
         """The DTE may queue its first byte as soon as fallback CONNECT is ready."""
         from bell103 import Bell103Receiver, Bell103StreamTransmitter

@@ -986,11 +986,9 @@ class UpstreamRateMarginTests(unittest.TestCase):
                 np.testing.assert_allclose(np.abs(received - target), best)
                 self.assertLess(np.mean(np.abs(received - target)), np.mean(np.abs(plain - target)))
 
-    # Astound's 44,000 upstream constellation (CPd, 2026-11-19): from 1884 up it takes every G.711 level.
-    C44 = (24, 80, 148, 212, 276, 340, 396, 460, 524, 588, 652, 716, 780, 844, 924, 988, 1052, 1116, 1180, 1244,
-           1308, 1372, 1436, 1500, 1564, 1628, 1692, 1756, 1820, 1884, 1980, 2108, 2236, 2364, 2492, 2620, 2748, 2876,
-           3004, 3132, 3260, 3388, 3516, 3644, 3772, 3900, 4092, 4348, 4604, 4860, 5116, 5372, 5628, 5884, 6140, 6396,
-           6652, 6908, 7164, 7420)
+    # A generated 60-point constellation for 44,000: even steps of 64, then every mu-law level from 1980 up, where
+    # neighbouring points are one G.711 step apart and the path gain leaves no room for a careless landing.
+    C44 = tuple(range(32, 1889, 64)) + tuple(range(1980, 3901, 128)) + tuple(range(4092, 7421, 256))
 
     def _path_bit_errors(self, margin):
         """Bit errors of 44,000 data sent through a 1.19 digital gain with pad-aware samples, read by an ideal far

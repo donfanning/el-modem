@@ -87,5 +87,4 @@ recovery, independent V.32bis 14,400, native virtual COM/PTY applications, other
 OS binaries and arbitrary PSTN peers are not established by this matrix. This machine is a tested configuration,
 not a proved minimum-hardware requirement.
 
-The release remains experimental. Independent rights review is required before
-stable/commercial claims; see [redistribution and provenance limits](REDISTRIBUTION.md).
+The release remains experimental. Legal review comes before commercial terms; see [redistribution and provenance limits](REDISTRIBUTION.md).

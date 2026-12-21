@@ -726,6 +726,103 @@ class V42LayerTests(unittest.TestCase):
         self.assertEqual(a.v42_mode, "failed")
         self.assertIn(b"raw data please\r\n", bytes(b.out))
 
+    def test_caller_enters_lapm_when_flags_arrive_after_its_raw_fallback(self):
+        # Heights BBS 2026-12-20: the answerer sent only marks through our detection window, then idled in HDLC flags
+        # waiting for our SABME. Read as start-stop data its flags were a screen of '?'.
+        a, b = BitEngine(), BitEngine()
+        a.start_v42(True, rate=9600)
+        pump(a, b, 9600 * 6)                          # silent peer: the caller falls back to raw data
+        self.assertEqual(a.v42_mode, "failed")
+        b.start_v42(False, rate=9600, detect=False)   # the answerer enters its protocol phase late and idles in flags
+        pump(a, b, 9600 * 4)
+        self.assertEqual((a.v42_mode, b.v42_mode), ("lapm", "lapm"))
+        self.assertLessEqual(bytes(a.out).count(b"?"), 2)   # at most the first flag reaches the DTE, not the fill
+        a.v42_feed_bytes(b"late lapm\r\n")
+        pump(a, b, 9600)
+        self.assertIn(b"late lapm\r\n", bytes(b.out))
+
+    def test_start_stop_data_never_reads_as_a_flag_fill(self):
+        # '?' (0x3F) and '~' (0x7E) characters back to back are the closest start-stop data comes to flags.
+        a, b = BitEngine(), BitEngine()
+        a.start_v42(True, rate=9600)
+        pump(a, b, 9600 * 6)
+        self.assertEqual(a.v42_mode, "failed")
+        b.v42_feed_bytes(b"?" * 200 + b"~" * 200 + b"?~" * 100)
+        pump(a, b, 9600)
+        self.assertEqual(a.v42_mode, "failed")
+        self.assertIn(b"?" * 200 + b"~" * 200, bytes(a.out))
+
+    def test_an_mnp_start_never_enters_lapm_late(self):
+        # Codex 1559 (1)
+        a, b = BitEngine(2400), BitEngine(2400)
+        a.start_v42(True, protocol="mnp", rate=2400)
+        pump(a, b, 2400 * 11)
+        self.assertEqual(a.v42_mode, "failed")
+        a.v42_rx_bits([0, 1, 1, 1, 1, 1, 1, 0] * 16)
+        self.assertEqual(a.v42_mode, "failed")
+
+    def test_data_just_before_the_fill_reaches_the_dte_at_any_block_size(self):
+        # Codex 1559 (2): a block holding both the last characters and the start of the fill.
+        for block in (1, 7, 16, 32, 48, 128, 400):
+            for text in (b"A", b"HELLO"):
+                with self.subTest(block=block, text=text):
+                    a, b = BitEngine(), BitEngine()
+                    a.start_v42(True, rate=9600)
+                    a._v42_fallback()
+                    b.v42_feed_bytes(text)
+                    stream = list(b.q) + [0, 1, 1, 1, 1, 1, 1, 0] * 16
+                    out = b""
+                    for i in range(0, len(stream), block):
+                        out += a.v42_rx_bits(stream[i:i + block])
+                    self.assertTrue(out.startswith(text), out)
+                    self.assertLessEqual(len(out) - len(text), 2)   # at most the fill's first two flags leak
+                    self.assertEqual(a.v42_mode, "detect")
+
+    def test_raw_dte_data_disarms_the_late_entry(self):
+        # Codex 1559 (3): bytes already queued as start-stop characters cannot be carried into LAPM.
+        a, b = BitEngine(), BitEngine()
+        a.start_v42(True, rate=9600)
+        pump(a, b, 9600 * 6)
+        self.assertEqual(a.v42_mode, "failed")
+        a.v42_feed_bytes(b"X" * 100)
+        b.start_v42(False, rate=9600, detect=False)
+        pump(a, b, 9600 * 4)
+        self.assertEqual(a.v42_mode, "failed")
+        self.assertEqual(len(a.q), 0)
+
+    def test_the_late_start_keeps_an_explicit_establishment_window(self):
+        # Codex 1560
+        a = BitEngine(2400)
+        a.start_v42(True, detect_seconds=.1, rate=2400, establish_seconds=2)
+        first = a._v42_establish_deadline
+        a._v42_fallback()
+        a.v42_rx_bits([0, 1, 1, 1, 1, 1, 1, 0] * 16)
+        self.assertEqual(a.v42_mode, "detect")
+        self.assertEqual(a._v42_establish_deadline, first)
+
+    def test_flags_held_before_a_retrain_are_discarded_with_it(self):
+        # Borderline BBS 2026-12-20: a few flags just before each far-end retrain were held by the late-LAPM watch;
+        # the engine dropped its own held data for the retrain, but the watch released its bits afterwards as '?'.
+        a, b = BitEngine(), BitEngine()
+        a.start_v42(True, rate=9600)
+        a._v42_fallback()
+        out = a.v42_rx_bits([0, 1, 1, 1, 1, 1, 1, 0] * 6)   # fewer than 16 flags: held, not yet a fill
+        a.v42_rx_discard()                                   # the engine clamps for a retrain
+        out += a.v42_rx_bits([1] * 40)                       # data resumes after the retrain
+        self.assertLessEqual(len(out), 2)                    # at most the first two flags, before any hold
+        self.assertEqual(a.v42_rx_bits([1] * 40), b"")
+        self.assertEqual(a.v42_mode, "failed")
+
+    def test_answerer_never_enters_lapm_late(self):
+        a, b = BitEngine(), BitEngine()
+        b.start_v42(False, rate=9600)
+        pump(a, b, 9600 * 8)
+        if b.v42_mode != "failed":
+            self.skipTest("answerer did not fall back")
+        a.start_v42(True, rate=9600, detect=False)
+        pump(a, b, 9600 * 2)
+        self.assertEqual(b.v42_mode, "failed")
+
     def test_plain_mode_is_untouched_async(self):
         a, b = BitEngine(), BitEngine()
         a.v42_feed_bytes(b"no error control\r\n")
@@ -1070,6 +1167,23 @@ class EstablishedReceiveLostTests(unittest.TestCase):
     def test_an_idle_peer_is_not_lost(self):
         a, b = self.established()
         self.assertEqual(self.run_damaged(a, b, 20, damage=False), [])
+
+    def test_a_burst_of_damage_before_a_quiet_spell_is_not_lost(self):
+        a, b = self.established()
+        a.v42_receive_lost()
+        before = a._v42.stats["fcs_errors"]
+        for _ in range(5):                                        # the burst: five damaged frames, then only flags
+            frame = bytes((a._v42.cmd_addr ^ 2, 0, 0)) + bytes(40)
+            wire = v42_lapm._stuffed(frame)
+            wire = [bit ^ (k == 60) for k, bit in enumerate(wire)]
+            a.out += a.v42_rx_bits(list(v42_lapm.FLAG_BITS) + wire + list(v42_lapm.FLAG_BITS))
+        self.assertGreaterEqual(a._v42.stats["fcs_errors"] - before, 3)
+        ok, reasons = a._v42.rx_frames_ok, []
+        for _ in range(int(3.5 * a._v42._t401_bits) // 96):
+            a.out += a.v42_rx_bits(list(v42_lapm.FLAG_BITS) * 12)
+            reasons.append(a.v42_receive_lost())
+        self.assertEqual(a._v42.rx_frames_ok, ok)                 # nothing valid came: the old rule retrained here
+        self.assertEqual([why for why in reasons if why], [])
 
     def test_a_clean_busy_link_is_not_lost(self):
         a, b = self.established()

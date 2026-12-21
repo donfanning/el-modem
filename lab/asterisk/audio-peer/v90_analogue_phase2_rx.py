@@ -121,6 +121,9 @@ class V90AnaloguePhase2SignalRx:
     """
 
     _WIN = 20  # 2.5 ms, three cycles at the 1200 Hz Tone B carrier.
+    _COHERENT = .45  # share of a window's magnitude that is one steady 1200 Hz phasor: a tone, not noise
+    _INFO0D_BITS = 62  # fill, sync, payload, CRC, fill (Table 7/V.90)
+    _INFO_LOOKBACK = int((62 + 4) * FS / v34_info.BAUD)  # a frame start this far back can still hold the turn
 
     def __init__(self):
         self._total = 0
@@ -133,6 +136,9 @@ class V90AnaloguePhase2SignalRx:
         self._stable: list[bool] = []
         self._active = False
         self._last_reversal: int | None = None
+        self._unconfirmed: tuple[int, float, complex] | None = None  # a fitted reversal awaiting one more window
+        self._info_history = np.zeros(0, dtype=float)       # recent tone-detector input, to find INFO frame starts
+        self._info_base = 0
         self._tone_expected = False
         self._probe = V90DigitalPhase2SignalRx()
         self._probe_origin = 0
@@ -182,6 +188,9 @@ class V90AnaloguePhase2SignalRx:
             self._stable.clear()
             self._active = False
             self._last_reversal = None
+            self._info_history = np.zeros(0, dtype=float)
+            self._info_base = self._tone_base
+            self._unconfirmed = None
             self._tone_expected = enabled
         if enabled:
             self._tone_pending = np.concatenate((self._tone_pending, x))
@@ -202,23 +211,36 @@ class V90AnaloguePhase2SignalRx:
         self._stable.clear()
         self._active = False
         self._last_reversal = None
+        self._info_history = np.zeros(0, dtype=float)
+        self._info_base = self._tone_base
+        self._unconfirmed = None
         self._tone_expected = True
 
     def _tone_window(self, block: np.ndarray, at: int) -> list[AnaloguePhase2RxEvent]:
         events = []
         self._tone_history = np.concatenate((self._tone_history, block))[-3 * self._WIN:]
+        if not len(self._info_history):
+            self._info_base = at
+        self._info_history = np.concatenate((self._info_history, block))
+        if len(self._info_history) > self._INFO_LOOKBACK:
+            self._info_base += len(self._info_history) - self._INFO_LOOKBACK
+            self._info_history = self._info_history[-self._INFO_LOOKBACK:]
         t = at + np.arange(self._WIN)
         phasor = np.sum(block * np.exp(-2j * np.pi * 1200.0 * t / FS))
         coherence = abs(phasor) / (float(np.abs(block).sum()) + 1e-12)
         level = float(np.abs(block).mean())
-        stable = coherence > .45 and level > 60
+        stable = coherence > self._COHERENT and level > 60
         self._phasors.append(phasor)
         self._stable.append(stable)
         if len(self._phasors) > 16:
             self._phasors.pop(0)
             self._stable.pop(0)
         j = len(self._phasors) - 1
-        if not self._active and j >= 5 and all(self._stable[j - k] for k in range(6)):
+        # R-i and R-bar-i repeat every six codewords: 1333 Hz is as strong in this 2.5 ms window, but turns by 120 degrees
+        # from one to the next, while Tone B stands still.
+        if (not self._active and j >= 5 and all(self._stable[j - k] for k in range(6))
+                and all((self._phasors[j - k] * np.conj(self._phasors[j - k - 1])).real
+                        > .5 * abs(self._phasors[j - k]) * abs(self._phasors[j - k - 1]) for k in range(5))):
             self._active = True
             events.append(AnaloguePhase2RxEvent(
                 "tone_b", int(self._origin) + at - 5 * self._WIN,
@@ -226,6 +248,17 @@ class V90AnaloguePhase2SignalRx:
         elif self._active and j >= 1 and not stable and not self._stable[j - 1]:
             self._active = False
 
+        if self._unconfirmed is not None:
+            # A reversed Tone B holds its new phase for 10 ms (V.90 9.2.1.1.3, 9.2.1.1.6); the fill ones that open
+            # an INFO frame turn it back within a bit or two, before its sync can be seen. One more window settles it.
+            reversal_at, fit_error, reversed_phasor = self._unconfirmed
+            self._unconfirmed = None
+            if stable and (phasor * np.conj(reversed_phasor)).real > 0 and not self._inside_info_frame(reversal_at):
+                events.append(AnaloguePhase2RxEvent(
+                    "tone_b_reversal", int(self._origin) + reversal_at,
+                    int(self._origin) + at + self._WIN,
+                    {"normalized_fit_error": fit_error}))
+            return events
         # Require a stable carrier on both sides of the candidate edge, then
         # fit the reversal location instead of reporting a whole-window edge.
         if (self._active and j >= 12
@@ -238,11 +271,18 @@ class V90AnaloguePhase2SignalRx:
                 if fitted is not None:
                     reversal_at, fit_error = fitted
                     self._last_reversal = reversal_at
-                    events.append(AnaloguePhase2RxEvent(
-                        "tone_b_reversal", int(self._origin) + reversal_at,
-                        int(self._origin) + at + self._WIN,
-                        {"normalized_fit_error": fit_error}))
+                    self._unconfirmed = (reversal_at, fit_error, phasor)
         return events
+
+    def _inside_info_frame(self, reversal_at: int) -> bool:
+        """Is this turn a 1 inside an INFO frame rather than the Tone B reversal?
+
+        INFO0d is DPSK on the Tone B carrier, and its runs of zeros can leave 20 ms of steady carrier on both sides
+        of one turn. A repeated INFO0d (V.90 9.2.1.2.1, the digital modem asking for INFO0a again) arrives while we
+        wait for the reversal (live 2026-12-16 23:33). See v34_info.turn_inside_info_frame.
+        """
+        return v34_info.turn_inside_info_frame(
+            self._info_history, self._info_base, reversal_at, "call", self._INFO0D_BITS, self._COHERENT)
 
     def _fit_reversal(self, start: int) -> tuple[int, float] | None:
         if len(self._tone_history) < 3 * self._WIN:
@@ -385,7 +425,10 @@ class V90AnaloguePhase2Adapter:
                 filtered.append(event)
             else:
                 self._pending_early_tones.append(event)
-        reset_tone_after_info = False
+        # A repeated INFO0d (§9.2.1.2.1) arrives while we wait for Tone B or its reversal. Tone B then carries on in
+        # the same carrier, so the detector, already on from the frame, would not report it: re-arm it after the frame.
+        reset_tone_after_info = bool(info_frames) and state in (
+            self.controller.WAIT_TONE_B, self.controller.WAIT_TONE_B_REVERSAL)
         pending = []
         rx_end = rx_at + len(x)
         for tone_event in self._pending_early_tones:

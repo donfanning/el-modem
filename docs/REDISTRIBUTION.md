@@ -1,6 +1,7 @@
 # Redistribution review
 
-The community license is GPL-3.0-or-later, with a separate commercial licensing
+The community license is AGPL-3.0-or-later from 1.0 (earlier
+releases stay GPL-3.0-or-later), with a separate commercial licensing
 route I selected. Commercial terms and the contributor agreement
 remain to be finalized. Attribution is not a license grant.
 The credits and [source provenance record](SOURCE_PROVENANCE.md) preserve the
@@ -10,7 +11,7 @@ the cached original Fisher files or that the re-expression was clean-room.
 
 | Component | Role | Publication handling |
 | --- | --- | --- |
-| Original modem/TUI/SIP code | Application | GPL-3.0-or-later; provenance review remains open |
+| Original modem/TUI/SIP code | Application | AGPL-3.0-or-later; owner provenance review completed 2026-12-15 |
 | CPython | Bundled interpreter | PSF license and included notices; inspect actual build |
 | NumPy | DSP dependency | BSD notices and licenses of included numerical libraries |
 | Numba / llvmlite / LLVM | Optional compiled DSP | Review pinned package license files and bundled LLVM notices |
@@ -50,7 +51,8 @@ README and source index state the GNU runtime mappings and review limits.
 Existing executables and their initial manifest statuses are unchanged.
 
 I retain these documented provenance limits for the experimental GPL RC.
-Independent rights review is required before stable/commercial claims. This
+I review provenance before a stable release, and commercial terms get legal
+review before any commercial license is granted. This
 policy does not grant rights over somebody else's work or override dependency
 licenses; contributor/commercial terms remain to be finalized.
 
@@ -66,9 +68,10 @@ The application source and build scripts for the existing release are at
 Corrections on the main branch do not change the source embedded in those bytes.
 Supply exact required dependency sources and retained notices alongside the
 binary downloads; local-only source archives are not public source delivery.
-The [GPLv3 network-distribution conditions](https://www.gnu.org/licenses/gpl-3.0.html#section6)
-are the primary reference for that delivery review.
+The [AGPLv3 network-distribution conditions](https://www.gnu.org/licenses/agpl-3.0.html#section6)
+(section 6, the same terms as GPLv3) are the primary reference for that delivery review.
 
-Private historical notes, credentials, service configuration and recordings
-remain excluded. Public updates come from reviewed explicit source paths;
+Private historical notes, credentials, service configuration and call and audio
+recordings remain excluded. The demonstration clips in `docs/demo` are screen
+recordings of the El-Modem dashboard, published from an explicit filename list. Public updates come from reviewed explicit source paths;
 private Git branches/tags and sibling reference projects are not published.

@@ -32,6 +32,12 @@ CARRIER_ON_DBM0 = -43.0
 CARRIER_OFF_DBM0 = -48.0
 CARRIER_ON_POWER = DBM0_REFERENCE_POWER * 10 ** (CARRIER_ON_DBM0 / 10.0)
 CARRIER_OFF_POWER = DBM0_REFERENCE_POWER * 10 ** (CARRIER_OFF_DBM0 / 10.0)
+# A listening caller takes the channel the answerer is not using: the answerer's
+# idle mark (1300 Hz forward, 390 Hz backward) must hold as the dominant tone for
+# CHANNEL_DECIDE_BLOCKS consecutive 20-ms blocks above the carrier-on level.
+CHANNEL_BLOCK_SAMPLES = 160
+CHANNEL_DECIDE_BLOCKS = 5
+CHANNEL_TONE_QUALITY = 0.6
 
 
 def _tone_energy(samples: list[int], frequency: float) -> float:
@@ -61,48 +67,85 @@ class V23Modem:
 
     def __init__(self, calling_party: bool, *, forward_baud: int = 1200,
                  amplitude: float = 12000.0, backward_channel: bool = True,
-                 switched_call_setup: bool = False):
+                 switched_call_setup: bool = False, listen_for_channel: bool = False):
+        """``listen_for_channel`` (calling party only): after the V.25 answer
+        tone the caller stays silent and takes whichever channel the answerer
+        is not transmitting on. Videotex hosts transmit the forward channel
+        and expect the terminal on the 75-baud backward channel."""
         if forward_baud not in FORWARD_SPACE_HZ:
             raise ValueError("V.23 forward baud must be 600 or 1200")
+        if listen_for_channel and not calling_party:
+            raise ValueError("only the calling party listens for the V.23 channel")
         self.calling = bool(calling_party)
         self.switched_call_setup = bool(switched_call_setup)
         self.forward_baud = forward_baud
         self.backward_channel_enabled = bool(backward_channel)
-        self.tx_baud = forward_baud if self.calling else 75
-        self.rx_baud = 75 if self.calling else forward_baud
-        if self.calling:
-            tx_freqs = (FORWARD_MARK_HZ, FORWARD_SPACE_HZ[forward_baud])
-            rx_freqs = (BACKWARD_MARK_HZ, BACKWARD_SPACE_HZ)
-            tx_standard_role = rx_standard_role = "originate"
-        else:
-            tx_freqs = (BACKWARD_MARK_HZ, BACKWARD_SPACE_HZ)
-            rx_freqs = (FORWARD_MARK_HZ, FORWARD_SPACE_HZ[forward_baud])
-            tx_standard_role = rx_standard_role = "answer"
-        self._tx = Bell103StreamTransmitter(
-            tx_standard_role, baud=self.tx_baud, frequencies=tx_freqs,
-            amplitude=amplitude,
-            v25_call_sequence=(self.switched_call_setup and self.calling),
-            v25_answer=(self.switched_call_setup and not self.calling),
-        )
-        self._rx = Bell103Receiver(
-            rx_standard_role, baud=self.rx_baud, frequencies=rx_freqs,
-            track_clock=not self.calling,
-        )
+        self._amplitude = float(amplitude)
+        self.listening = bool(listen_for_channel)
+        self._released = not self.switched_call_setup
+        self._channel_buffer: list[int] = []
+        self._channel_run = (None, 0)
         self.events: list[tuple[str, int]] = []
+        self._build(tx_forward=self.calling, call_setup=self.switched_call_setup)
         self.connected = False
         self._rx_samples = 0
         self._carrier_samples_processed = 0
         self._carrier_transitions: list[dict] = []
         self._carrier_buffer: list[int] = []
         self._carrier_on = self._carrier_off = 0
+        self._power = 0.0
+
+    def _build(self, *, tx_forward: bool, call_setup: bool) -> None:
+        """Set up the transmit and receive channels: the forward channel one way, the backward the other."""
+        forward_freqs = (FORWARD_MARK_HZ, FORWARD_SPACE_HZ[self.forward_baud])
+        backward_freqs = (BACKWARD_MARK_HZ, BACKWARD_SPACE_HZ)
+        self.tx_forward = tx_forward
+        self.rx_backward = tx_forward
+        self.tx_baud = self.forward_baud if tx_forward else 75
+        self.rx_baud = 75 if tx_forward else self.forward_baud
+        role = "originate" if tx_forward else "answer"
+        self._tx = Bell103StreamTransmitter(
+            role, baud=self.tx_baud, frequencies=forward_freqs if tx_forward else backward_freqs,
+            amplitude=self._amplitude,
+            v25_call_sequence=(call_setup and self.calling),
+            v25_answer=(call_setup and not self.calling),
+        )
+        self._rx = Bell103Receiver(
+            role, baud=self.rx_baud, frequencies=backward_freqs if tx_forward else forward_freqs,
+            track_clock=not tx_forward,
+        )
+        self.connected = False
+        self._carrier_on = self._carrier_off = 0
+        self._carrier_buffer = []
         self._carrier_block_samples = (
-            BACKWARD_DETECT_SAMPLES if self.calling else FORWARD_DETECT_SAMPLES
+            BACKWARD_DETECT_SAMPLES if self.rx_backward else FORWARD_DETECT_SAMPLES
         )
         # V.23 §8.3: backward detector 122 must assert in <80 ms; forward
         # detector 109 uses the 300-700 ms acquisition interval at call setup.
         # Subsequent acquisition uses the steady-state 10-20 ms interval.
         self._carrier_first_acquisition = True
-        self._power = 0.0
+
+    def _listen(self, samples: list[int]) -> None:
+        """Pick our channel from the answerer's idle mark; then start transmitting."""
+        self._channel_buffer.extend(samples)
+        while self.listening and len(self._channel_buffer) >= CHANNEL_BLOCK_SAMPLES:
+            block = self._channel_buffer[:CHANNEL_BLOCK_SAMPLES]
+            del self._channel_buffer[:CHANNEL_BLOCK_SAMPLES]
+            power = sum(v * v for v in block) / len(block)
+            heard = None
+            if power >= CARRIER_ON_POWER:
+                for name, hz in (("forward", FORWARD_MARK_HZ), ("backward", BACKWARD_MARK_HZ)):
+                    if 2.0 * _tone_energy(block, hz) / (len(block) * power) >= CHANNEL_TONE_QUALITY:
+                        heard = name
+            run = self._channel_run[1] + 1 if heard and heard == self._channel_run[0] else 1
+            self._channel_run = (heard, run if heard else 0)
+            if heard and run >= CHANNEL_DECIDE_BLOCKS:
+                self.listening = False
+                self._build(tx_forward=(heard == "backward"), call_setup=False)
+                self.events.append(("V23_TAKES_" + ("FORWARD" if heard == "backward" else "BACKWARD")
+                                    + "_CHANNEL", 0))
+        if not self.listening:
+            self._channel_buffer = []
 
     @property
     def bit_rate(self) -> int:
@@ -129,11 +172,20 @@ class V23Modem:
     def stop_calling_tone(self) -> None:
         self._tx.stop_calling_tone()
 
+    @property
+    def dte_transmit_ready(self) -> bool:
+        """The session keeps terminal bytes queued until the listening caller has a channel."""
+        return not self.listening
+
     def release_call_sequence(self) -> None:
-        self._tx.release_call_sequence()
+        self._released = True
+        if not self.listening:
+            self._tx.release_call_sequence()
 
     def feed_bytes(self, data: bytes) -> None:
-        if not self.calling and not self.backward_channel_enabled:
+        if self.listening:
+            return                      # no channel yet: nothing is on the line to carry it
+        if not self.tx_forward and not self.backward_channel_enabled:
             # An absent optional backward DTE signal is transmitted as mark.
             return
         self._tx.feed_bytes(data)
@@ -142,6 +194,8 @@ class V23Modem:
         return self._tx.pending()
 
     def tx_samples(self, count: int) -> list[int]:
+        if self.listening and self._released:
+            return [0] * count          # V.25 done: silent until the answerer's channel is known
         return self._tx.samples(count)
 
     def feed_pcm(self, pcm: bytes) -> bytes:
@@ -149,8 +203,13 @@ class V23Modem:
             raise ValueError("PCM must contain whole 16-bit samples")
         # Keep byte demodulation ahead of status metering so carrier-quality
         # work cannot delay the receive decoder on a live RTP callback.
-        decoded = self._rx.feed_pcm(pcm)
         samples = [value for (value,) in struct.iter_unpack("<h", pcm)]
+        if self.listening:
+            if self._released:          # before release our own calling tone could echo back
+                self._listen(samples)
+            if self.listening:
+                return b""
+        decoded = self._rx.feed_pcm(pcm)
         self._rx_samples += len(samples)
         self._carrier_buffer.extend(samples)
         while len(self._carrier_buffer) >= self._carrier_block_samples:
@@ -158,7 +217,7 @@ class V23Modem:
             del self._carrier_buffer[:self._carrier_block_samples]
             self._update_carrier(block)
             self._carrier_samples_processed += len(block)
-        if self.calling and not self.backward_channel_enabled:
+        if self.rx_backward and not self.backward_channel_enabled:
             return b""
         return decoded
 
@@ -182,7 +241,7 @@ class V23Modem:
     def _update_carrier(self, block: list[int]) -> None:
         self._power = sum(sample * sample for sample in block) / len(block)
         mark_hz, space_hz = ((BACKWARD_MARK_HZ, BACKWARD_SPACE_HZ)
-                              if self.calling else
+                              if self.rx_backward else
                               (FORWARD_MARK_HZ, FORWARD_SPACE_HZ[self.forward_baud]))
         mark, space = _tone_energy(block, mark_hz), _tone_energy(block, space_hz)
         # V.23 §8.3 defines RLSD ON above -43 dBm0 and OFF below -48 dBm0,
@@ -191,7 +250,7 @@ class V23Modem:
         power_threshold = CARRIER_OFF_POWER if self.connected else CARRIER_ON_POWER
         power_qualified = self._power >= power_threshold
         hard_power_loss = self._power < (CARRIER_OFF_POWER if self.connected else CARRIER_ON_POWER)
-        if self.calling:
+        if self.rx_backward:
             # The 75-baud channel's tones are only 60 Hz apart, so evaluate
             # coherent tone energy over the full 40-ms detector window.
             # Normalize by window length and signal power: unnormalized
@@ -232,7 +291,7 @@ class V23Modem:
         if present:
             self._carrier_on += 1
             self._carrier_off = 0
-            if self.calling:
+            if self.rx_backward:
                 required_on = 1  # 40 ms, within circuit 122's <80 ms limit
             elif self._carrier_first_acquisition:
                 required_on = 30  # 300 ms, lower edge of circuit 109 setup range
@@ -251,7 +310,7 @@ class V23Modem:
             # Two 40-ms backward intervals remain within circuit 122's
             # 15..80-ms release range; three 10-ms forward intervals avoid
             # false circuit-109 drops on ordinary 1200-baud data.
-            spectral_miss_limit = 3 if not self.calling else 2
+            spectral_miss_limit = 3 if not self.rx_backward else 2
             required_off = 1 if hard_power_loss else spectral_miss_limit
             if self.connected and self._carrier_off >= required_off:
                 self.connected = False

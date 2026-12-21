@@ -4,6 +4,7 @@ import re
 import os
 import tempfile
 from pathlib import Path
+import sys
 import time
 import unittest
 from datetime import datetime
@@ -157,7 +158,7 @@ class DrawingTests(unittest.TestCase):
         log = [(time.time(), 'modem-3', 'RING  caller 2065550123', 'outcome'),
                (time.time(), 'modem-1', 'registered with the PBX', 'info')]
         rows = self.assert_fits(render_rack(nodes, 2, log, NOW, 80, 25), 80, 25)
-        self.assertIn('8 nodes   2 online   1 ringing   1 failed   3 waiting', rows[0])
+        self.assertIn('8 nodes   2 online   1 ringing   1 failed   3 ready', rows[0])
         self.assertTrue(rows[0].rstrip().endswith('14:48:18'), 'counts are clipped before the clock')
         numbers = [int(m.group(1)) for r in rows for m in [re.match(r'.[ >] ?(\d) ', r)] if m]
         self.assertEqual(numbers, list(range(1, 9)))
@@ -167,6 +168,16 @@ class DrawingTests(unittest.TestCase):
         self.assertTrue(all(r.endswith('\u2551') or r.endswith(('\u2557', '\u255d', '\u2562'))
                             for r in rows[1:15]), 'every framed row is closed on the right')
         self.assertTrue(any('RING  caller 2065550123' in r for r in rows), 'rings appear in the activity list')
+
+
+class CallHistoryTests(unittest.TestCase):
+    def test_f6_shows_the_whole_link(self):
+        # Demo finding 7: F6 cut 33600/V34/LAPM to 33600/V34/LA.
+        from modem_dashboard import call_rows
+        calls = [dict(wall=time.time(), direction='originate', number='*613234365249', connected=True,
+                      result='NO CARRIER', speed=33600, suffix='/LAPM', modulation='V.34', duration=77)]
+        row = call_rows(calls, datetime.now())[0].plain
+        self.assertIn('33600/V34/LAPM ', row)
 
 
 class CallFollowingTests(unittest.TestCase):
@@ -215,6 +226,20 @@ class CallFollowingTests(unittest.TestCase):
                                          engine_events=[[0.1, 'V.8 CM sent'], [1.2, 'JM received']]))
             self.assertEqual([(e[2], e[3], e[4]) for e in s.log][-2:],
                              [('V.8 CM sent', 'detail', 'call'), ('JM received', 'detail', 'call')])
+            s.close()
+
+    def test_connect_waits_for_the_result_the_terminal_received(self):
+        # Carrier can come up one status before the call record exists; that logged a bare CONNECT, without the speed.
+        with tempfile.TemporaryDirectory() as root:
+            s = Supervisor(root + '/config.json')
+            spec = s.add(serial='pty')
+            result = 'CONNECT 14400/ARQ/V32/LAPM'
+            dialing = dict(state='dialing', call=dict(number='105'))
+            early, full = dict(state='connected', call={}), dict(state='connected', call=dict(speed=14400, result_text=result))
+            steps = [{}, dialing, early, full, full, dialing, full]          # two calls; the second has no early status
+            for old, new in zip(steps, steps[1:]):
+                s._observe(spec.id, old, new)
+            self.assertEqual([e[2] for e in s.log if e[2].startswith('CONNECT')], [result, result])
             s.close()
 
     def test_no_call_yet_means_an_empty_pane(self):
@@ -446,11 +471,112 @@ class WorkerStatusTests(unittest.TestCase):
             rtt=lambda: None, path_jitter=lambda: None)), SimpleNamespace())
         self.assertEqual(nothing, dict(tx_rate=None, rx_rate=None, retrains=None, rtt_ms=None, jitter_ms=None))
 
+    def test_engine_event_feed_keeps_prose_once_and_hides_raw_diagnostics(self):
+        control = WorkerControl.__new__(WorkerControl)
+        control.event_marks = {}
+        control.event_session = None
+        control.event_seen = set()
+        engine = SimpleNamespace(events=[
+            (0.0, 'V.8 CM/JM: V.34'),
+            (0.1, None),
+            (0.2, 71149),
+            (0.3, '-1'),
+            (0.4, "{'drn_down': 22, 'peer_rate': 36000.0}"),
+            (0.5, 'data rx: 200 mapping frames, ones 1.000'),
+        ])
+        chain = SimpleNamespace(events=[(0.0, 'V.8 CM/JM: V.34')], engine=engine)
+        session = SimpleNamespace(_v22=chain)
+        self.assertEqual(control.new_engine_events(session), [[0.0, 'V.8 CM/JM: V.34']])
+
+    def test_engine_lines_reach_the_panel_in_words(self):
+        # Real lines from the 12-14/15 demo calls; six of these kinds showed a raw dictionary in the recordings.
+        mp = ("{'type': 1, 'max_c2a': 12, 'max_a2c': 14, 'aux': 0, 'trellis': 2, 'ack': 1, 'mask': 16382, "
+              "'precoder': [0, 0, 0, 0, 0, 0]}")
+        for line, shown in (
+                ("V.8 complete: {'status': 2, 'modulations': 2048, 'jm_octets': [193, 69], 'pcm_availability': None}",
+                 'V.8 complete: V.34'),
+                ("V.8 complete: {'status': 2, 'modulations': 2564, 'protocols': 1}", 'V.8 complete: V.34, V.32, V.22'),
+                ("V.8 complete: {'status': 3, 'modulations': 0}", 'far end does not use V.8'),
+                ("INFO0a received: {'rate2743': 1, 'rate2800': 1}", 'INFO0a received'),
+                ("INFO1a received: {'power_min': 0, 'max_rate': 14, 'sym_ans': 5, 'sym_call': 5}", 'INFO1a: 3429 baud'),
+                ("INFO1a received: {'max_rate': 9, 'sym_ans': 4, 'sym_call': 5}", 'INFO1a: 3429/3200 baud'),
+                ("probe analysis: {'tone_rms': 516.5927198443727, 'snr_db': 38.25167054019151, 'tone_snr_db': {150: 2.0}}",
+                 'line probed: SNR 38 dB'),
+                ("far-echo canceller: {'delay': 2845, 'erle_db': 28.9, 'enabled': True}", 'far echo cancelled 29 dB'),
+                ("far-echo canceller: {'enabled': False}", 'no far echo to cancel'),
+                ('answerer TRN length 6416; MP received: ' + mp, 'MP: max tx 28800 rx 33600'),
+                ("caller's MP received: " + mp, 'MP: max tx 33600 rx 28800'),       # we answer: we send a-to-c
+                ('connected rate peer MP: ' + mp, 'rate change: MP received'),
+                ('round trip delay estimate 556.2 ms', 'round trip 556 ms'),
+                ('L1 confirmed ranging reversal at sample 4076; round trip delay corrected from 603 to 556 samples',
+                 'round trip now 70 ms'),
+                ('phase 3: answerer 3428.5714285714284 baud @ 1959.2839899367775 Hz, caller 3428.5714285714284 baud '
+                 '@ 1959.1836734693877 Hz', 'phase 3 at 3429 baud'),
+                ('receive capability from TRN: fitted NMSE 0.00051318 (running 0.0017409) over symbols 384-768 -> '
+                 '31200 bit/s; offering 28800 bit/s', 'offering rx 28800 bit/s'),
+                ('negotiated: tx=28800 rx=31200 trellis tx=2 rx=0', 'rates: tx 28800 rx 31200'),
+                ('connected rate changed: tx=26400 rx=16800', 'rate now tx 26400 rx 16800'),
+                ('tone A phase reversal #1 at sample 4893', 'tone A reversal 1'),
+                ('R1 = 0x0FF9', 'R1: up to 14400 bit/s'), ('R3 = 0x0999', 'R3: 14400 bit/s'),
+                ('round-trip estimate NT = 360 symbols (150 ms) -> S of 616 symbols', 'round trip 150 ms'),
+                ('FAILED: reserved or zero MP directional rate', 'FAILED: reserved or zero MP directional rate')):
+            with self.subTest(line=line[:50]):
+                self.assertEqual(WorkerControl._display_engine_event((1.0, line)), (1.0, shown))
+
+    def test_v32_rate_bits_match_the_engine(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent / 'audio-peer'))
+        from v32_caller import RATE_BITS
+        import handshake_words
+        self.assertEqual({rate: 1 << bit for rate, bit in handshake_words.V32_RATES}, RATE_BITS)
+
+    def test_a_frame_decoded_several_times_shows_once(self):
+        control = WorkerControl.__new__(WorkerControl)
+        control.event_marks = {}
+        control.event_session = None
+        line = 'TRN length %d, J_16PT from symbol 7936 seen for 24 symbols (timing slips 0)'
+        chain = SimpleNamespace(events=[(6.1 + i / 50, line % (7936 + i)) for i in range(4)] + [(20.0, line % 1)])
+        shown = control.new_engine_events(SimpleNamespace(_v22=chain))
+        self.assertEqual(shown, [[6.1, 'J received: 16-point TRN'], [20.0, 'J received: 16-point TRN']])
+
+    def test_measurement_traces_stay_in_the_report(self):
+        for line in ('answerer TRN tracked (3322 symbols, slips 0), waiting for its MP',     # hid the handshake itself
+                     'INFO1c preparation progress: slice 3, steps 35', 'INFO1c projection: [(11, 0), (13, 0)]',
+                     "INFO1c preparation complete: {'slices': 4, 'total_seconds': 0.03766802104655653}",
+                     'phase-4 TRN NMSE (calibration, symbols): 128-384 0.0027228', 'scheduled B reversal at tx sample 5533',
+                     'TRN clock fit bypassed validation improvement -1.2% (gate rejected)'):
+            self.assertIsNone(WorkerControl._display_engine_event((1.0, line)), line)
+
+    def test_an_unknown_line_never_shows_a_data_structure(self):
+        shown = lambda line: (WorkerControl._display_engine_event((1.0, line)) or (None, None))[1]
+        self.assertEqual(shown("new step finished: {'a': 1, 'b': None}"), 'new step finished')
+        self.assertEqual(shown('new offers ([(1, 2), (3, 4)])'), 'new offers')
+        self.assertEqual(shown('mse 0.02994804001918504 reached'), 'mse 0.0299 reached')
+        self.assertEqual(shown("V.8 complete: {'status': broken"), 'V.8 complete')
+        self.assertIsNone(shown('result None'))
+        self.assertEqual(shown('carrier stream lost: retrain 1/2'), 'carrier stream lost: retrain 1/2')
+
+    def test_v92_data_event_is_summarized_with_directional_rates(self):
+        event = WorkerControl._display_engine_event((
+            'v92-data', {'downstream_rate': 56000, 'upstream_rate': 32000}))
+        self.assertEqual(event, (None, 'V.92 data mode established (TX 56,000, RX 32,000 bit/s)'))
+
+    def test_structured_phase_failure_displays_its_reason(self):
+        event = WorkerControl._display_engine_event((
+            'phase2-failed', {'reason': 'RTP sample gap during Phase 2', 'samples': 160}))
+        self.assertEqual(event, (None, 'Phase 2 failed: RTP sample gap during Phase 2'))
+
+    def test_v92_rate_event_displays_renegotiated_rate_when_directional_rates_absent(self):
+        event = WorkerControl._display_engine_event((
+            'v92-rate-renegotiated', {'drn_down': 48000, 'peer_rate': 31200}))
+        self.assertEqual(event, (
+            None, 'V.92 line rate changed (DRN down 48,000, peer 31,200 bit/s)'))
+
     def test_engine_events_are_sent_once_in_bounded_batches(self):
         control = WorkerControl.__new__(WorkerControl)
         control.event_marks = {}
         engine = SimpleNamespace(events=[(0.5 * i, f'event {i}') for i in range(50)])
-        chain = SimpleNamespace(events=[(0.0, 'V.8 CM/JM: V.34')], engine=engine)
+        # V8Chain forwards its chosen engine's events into its own event list.
+        chain = SimpleNamespace(events=[(0.0, 'V.8 CM/JM: V.34'), *engine.events], engine=engine)
         session = SimpleNamespace(_v22=chain)
         first = control.new_engine_events(session)
         self.assertEqual(len(first), WorkerControl.EVENT_BATCH)
@@ -459,6 +585,7 @@ class WorkerStatusTests(unittest.TestCase):
         self.assertEqual([e[1] for e in rest], [f'event {i}' for i in range(39, 50)])
         self.assertEqual(control.new_engine_events(session), [], 'nothing is sent twice')
         engine.events.append((30.0, 'x' * 500))
+        chain.events.append(engine.events[-1])
         self.assertEqual(len(control.new_engine_events(session)[0][1]), 160, 'text is clipped')
         session._v22 = SimpleNamespace(events=[(0.0, 'next call')])
         self.assertEqual(control.new_engine_events(session), [[0.0, 'next call']], 'a new engine starts its own count')

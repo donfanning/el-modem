@@ -63,6 +63,8 @@ ENV = {
  'dsp.connected_rate':('V34_CONNECTED_RATE','1',('0','1')),
  'dsp.quality_monitor':('V34_QUALITY_MONITOR','1',('0','1')),
  'dsp.auto_rate':('V34_AUTO_RATE','1',('0','1')),
+ 'dsp.gap_hold':('V34_GAP_FEEDBACK','hold',('0','hold')),
+ 'dsp.echo_rollback':('V34_ECHO_ROLLBACK','1',('0','1')),
  'dsp.native_trellis':('V34_NATIVE_TRELLIS','1',('0','1')),
  'runtime.preimport':('V34_PREIMPORT','1',('0','1')),
  'runtime.gc_pause':('EL_MODEM_GC_PAUSE','1',('0','1')),
