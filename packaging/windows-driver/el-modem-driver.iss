@@ -8,7 +8,7 @@
 ; trusted), stages it and creates the COM ports. Uninstalling runs elmodem-drvinst remove, which takes away
 ; the ports, the package and that certificate. Nothing in this installer is signed with a project key.
 ;
-;   iscc /DBundleDir=<build_driver.ps1 -Out> /DAppVersion=0.6.0 /DOutputDir=<dir> el-modem-driver.iss
+;   iscc /DBundleDir=<build_driver.ps1 -Out> /DAppVersion=1.0.0 /DOutputDir=<dir> el-modem-driver.iss
 ;
 ; Silent use:  setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/PORTS=N]   (N = 1..16, default 1)
 ; Exit codes:  0 ok, 3010 ok but Windows wants a restart (with /NORESTART), 10 the driver did not install

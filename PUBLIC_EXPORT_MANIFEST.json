@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "baseline_private_source_commit": "35f7635b4adc2aec030d6304c0fc69b37a9aa299",
-  "public_base_revision": "0f1b8dab85586ff3aff4e13ee21f57e46abf94df",
+  "public_base_revision": "8966b811d52dce90a1c70dfe06aad7f687d69551",
   "scope": "Current regular tracked public files; manifest itself excluded. Base revisions are historical anchors, not claims that changed files were built at those revisions.",
   "files": {
     ".gitattributes": {
@@ -49,7 +49,7 @@
       "mode": "100644"
     },
     "docs/AT_COMMANDS.md": {
-      "sha256": "a7d1c63d457bb47c581f7ec39028042af635f983d1131e7aff76913c466831d1",
+      "sha256": "3565f0d467c6d1348977bf7c22583cce1f0eca249ac64f52c2d29aded38c001e",
       "mode": "100644"
     },
     "docs/DESKTOP.md": {
@@ -77,7 +77,7 @@
       "mode": "100644"
     },
     "docs/REDISTRIBUTION.md": {
-      "sha256": "879713812c5ab61d09b7a8f1e1e1b0ee98e55b61881c3eb2adc91a22a0a70d5e",
+      "sha256": "b41d57863328532599de4a0890a25c59ec3a86f9d56eba0b5fa032bc3cbc2fa7",
       "mode": "100644"
     },
     "docs/RUNTIME_REQUIREMENTS.json": {
@@ -2649,7 +2649,7 @@
       "mode": "100644"
     },
     "packaging/package_native_candidate.py": {
-      "sha256": "c471d5fade16f5ae3ecabb2f14085820f5d2c4d753b25224d8481805615054bd",
+      "sha256": "6b55574c1e5a12d73f574acfac0a5feca8c7e38a0a82f8848e8f0f0ecbe4404f",
       "mode": "100644"
     },
     "packaging/public_manifest.py": {
@@ -2793,11 +2793,11 @@
       "mode": "100644"
     },
     "packaging/windows-driver/build_driver_installer.ps1": {
-      "sha256": "f463caf27b4879beb0f75476b167e3b399474d85c557d456829e2f62a2b9aa9e",
+      "sha256": "219301d5c22ae39bdea52fc2735f0bd7c821cf5f7a6c5c58f48663fe94309518",
       "mode": "100644"
     },
     "packaging/windows-driver/el-modem-driver.iss": {
-      "sha256": "fd5502afb9a4105f33fff2e8374d0338800a97c4a4843619aea6775fac918fad",
+      "sha256": "1fbf04029ab764ea91e18c17e7bc0f25b3bd0772a110282f2cf265e3bc5b45b1",
       "mode": "100644"
     },
     "packaging/windows-driver/make_overlay.py": {
@@ -2853,7 +2853,7 @@
       "mode": "100644"
     },
     "packaging/windows/el-modem.iss": {
-      "sha256": "b575a7cb1d974ae3cca41f197805a4c0936ed753ff34d0690a2b9fbc3c9661d9",
+      "sha256": "82652b9c9819f65d9723e6bb4dda42d3fb200d2e3afe9e79783e1c3d54b3a856",
       "mode": "100644"
     },
     "packaging/windows/probe_com_driver.ps1": {

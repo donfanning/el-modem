@@ -11,7 +11,7 @@ there is no catalog, certificate or key. Then compiles el-modem-driver.iss with 
 It does not run the installer: installing a driver belongs on a disposable machine
 (lab/windows-installer/clean-vm/phase5-*.ps1), not on a build runner.
 
-  build_driver_installer.ps1 -Bundle build\windows-driver -Version 0.6.0 -Out installers
+  build_driver_installer.ps1 -Bundle build\windows-driver -Version 1.0.0 -Out installers
 #>
 param([Parameter(Mandatory)][string]$Bundle, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Out,
       [string]$ISCC = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')
