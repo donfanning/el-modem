@@ -35,6 +35,20 @@ Primary references:
 - [Python license](https://docs.python.org/3/license.html)
 - [NumPy license](https://github.com/numpy/numpy/blob/main/LICENSE.txt)
 
+## Release 1.0.0
+
+The [1.0.0 release](https://github.com/donfanning/el-modem/releases/tag/v1.0.0) supplies a
+[notice supplement](https://github.com/donfanning/el-modem/releases/download/v1.0.0/el-modem-1.0.0-notice-supplement.zip)
+and a [source supplement](https://github.com/donfanning/el-modem/releases/download/v1.0.0/el-modem-1.0.0-source-supplement.tar.gz)
+alongside the binaries. The application source and build scripts for those binaries are at
+[the release source revision](https://github.com/donfanning/el-modem/tree/0f1b8dab85586ff3aff4e13ee21f57e46abf94df)
+(tag `v1.0.0`). Corrections on the main branch do not change the source embedded in those bytes.
+The 1.0.0 executables embed CPython 3.11.13 on Linux (built on AlmaLinux 8) and 3.11.9 on Windows and macOS.
+
+## Historical: the experimental `v0.1.0-rc1` release
+
+The rest of this section describes the first experimental release as it stood then.
+
 Experimental `v0.1.0-rc1` binaries are already published. Each archive includes
 the actual executable's package/native-library inventory, collected notices,
 qualification reports and member hashes. This collection identifies build
@@ -56,16 +70,18 @@ review before any commercial license is granted. This
 policy does not grant rights over somebody else's work or override dependency
 licenses; contributor/commercial terms remain to be finalized.
 
-The current CI artifacts use CPython 3.11.17 on Linux and 3.11.9 on Windows/macOS.
+The CI artifacts of that time used CPython 3.11.17 on Linux and 3.11.9 on Windows/macOS.
 The older qualified Linux LTO executable and its Debian source bundle are
 different builds. Do not substitute their dependency versions or qualification
 results for the released executables. Windows deliberately excludes Microsoft
 runtime DLLs; the x64 Visual C++ Redistributable is a prerequisite downloaded
 from Microsoft by the optional installer.
 
-The application source and build scripts for the existing release are at
-[the immutable release source revision](https://github.com/donfanning/el-modem/tree/9fd8af82f497b472869007c5623bb24063846ce9).
-Corrections on the main branch do not change the source embedded in those bytes.
+The application source and build scripts for that release are at
+[its immutable release source revision](https://github.com/donfanning/el-modem/tree/9fd8af82f497b472869007c5623bb24063846ce9).
+
+## Delivering source with binaries
+
 Supply exact required dependency sources and retained notices alongside the
 binary downloads; local-only source archives are not public source delivery.
 The [AGPLv3 network-distribution conditions](https://www.gnu.org/licenses/agpl-3.0.html#section6)

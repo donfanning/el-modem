@@ -86,7 +86,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('executable',type=Path);p.add_argument('output',type=Path)
     p.add_argument('--root',type=Path,default=Path('.'));p.add_argument('--reports',type=Path,default=Path('candidate-reports'))
     p.add_argument('--notices',type=Path,default=Path('candidate-notices'));p.add_argument('--target',required=True)
-    p.add_argument('--version',default='0.1.0-rc1');p.add_argument('--revision',required=True)
+    p.add_argument('--version',required=True);p.add_argument('--revision',required=True)
     a=p.parse_args();r=assemble(a.executable,a.root,a.reports,a.notices,a.output,a.target,a.version,a.revision)
     a.output.with_suffix('.receipt.json').write_text(json.dumps(r,indent=2)+'\n');print(json.dumps(r))
 
