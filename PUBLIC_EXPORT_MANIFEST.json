@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "baseline_private_source_commit": "35f7635b4adc2aec030d6304c0fc69b37a9aa299",
-  "public_base_revision": "8966b811d52dce90a1c70dfe06aad7f687d69551",
+  "public_base_revision": "7a1a5bdb6cac2f44a916bb59a7f77d6c66a438ef",
   "scope": "Current regular tracked public files; manifest itself excluded. Base revisions are historical anchors, not claims that changed files were built at those revisions.",
   "files": {
     ".gitattributes": {
@@ -9,7 +9,7 @@
       "mode": "100644"
     },
     ".github/workflows/build.yml": {
-      "sha256": "8102427589409f7de6023c1b9f70ac2bd064372f34df9de370ec960f528e55eb",
+      "sha256": "90c8326e85826adf6c94ebd920d2579d45c146b7ed11ead2bd687210aa44726f",
       "mode": "100644"
     },
     ".github/workflows/macos-pty.yml": {
@@ -49,7 +49,7 @@
       "mode": "100644"
     },
     "docs/AT_COMMANDS.md": {
-      "sha256": "3565f0d467c6d1348977bf7c22583cce1f0eca249ac64f52c2d29aded38c001e",
+      "sha256": "3d920c108b69fe5fcb6973b9176a96d03ac2d1f52265888f90ccf9e04eb0bd62",
       "mode": "100644"
     },
     "docs/DESKTOP.md": {
@@ -2165,7 +2165,7 @@
       "mode": "100644"
     },
     "lab/asterisk/el_modem.py": {
-      "sha256": "419c05cf16732499aea73c2b2bcb62a1085cb5cf554b32ecaacba5c9a34b00df",
+      "sha256": "5a870b1988d356b76f5207708c012b5f0709154ff413ff1ae777ac1027a489c2",
       "mode": "100644"
     },
     "lab/asterisk/handshake_words.py": {
@@ -2193,7 +2193,7 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_dce.py": {
-      "sha256": "1ae3d13c7a81dbf13319ef3fd253e2f2c1757507fef3a78a41779e2cf2a7978e",
+      "sha256": "77a29489bca9825442e874018883dcdedb2087ac685c12b24a1855a45ed1e23e",
       "mode": "100644"
     },
     "lab/asterisk/modem_diagnostics.py": {
@@ -2377,7 +2377,7 @@
       "mode": "100644"
     },
     "lab/asterisk/test_modem_dce.py": {
-      "sha256": "4ebf24941cba9c665c0f64f5d5492be089712f8d4c814912be219a3c00d9a68e",
+      "sha256": "d3ec6b99f8d0cd5f4afe25dba2907f31eba80b61fee80b13d84e4556e260c28e",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_desktop.py": {
@@ -2509,7 +2509,11 @@
       "mode": "100644"
     },
     "lab/asterisk/test_windows_timer.py": {
-      "sha256": "83181bfa1a8f866f65085bcb0718734caf99942e3d18b3c7c9a207a1354fb505",
+      "sha256": "fa4147dd76eb572a0aedbb0c9633ff56ffef2935f892a9836a89a731c3caeaef",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_worker_blas_threads.py": {
+      "sha256": "fcbc5e202364365d38cbdcca8b8007683d0df37163c7197ec2c1ff7bba845820",
       "mode": "100644"
     },
     "lab/asterisk/udp_reset.py": {
@@ -2517,7 +2521,7 @@
       "mode": "100644"
     },
     "lab/asterisk/windows_timer.py": {
-      "sha256": "6b841feb383f34ff9b19188d536eb552aa5edbb58a81b66d05d5ce19a89b90c9",
+      "sha256": "1db4fcf03e9d456de987351b486109fb5f9c4afa97d79bf13719c2ee23771e46",
       "mode": "100644"
     },
     "native/iax/.dockerignore": {

@@ -6,6 +6,10 @@ from pathlib import Path
 import sys
 import time
 
+# OpenBLAS reads its thread count once, when numpy loads. Set it before any import can load numpy: every start-up
+# fit is small, and spreading one over all cores costs far more than it saves (200x on a throttled Windows host).
+os.environ.setdefault('OPENBLAS_NUM_THREADS','1')
+
 _PACKAGING=Path(__file__).resolve().parents[2]/'packaging'
 if _PACKAGING.is_dir(): sys.path.insert(0,str(_PACKAGING))
 
@@ -51,6 +55,10 @@ def worker(path,fd=None):
     signal.signal(signal.SIGTERM,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     from modem_settings import ENV
     document=json.loads(Path(path).read_text()); spec=document['spec']; directory=Path(document['directory'])
+
+    # Reading el-modem.toml below imports the DCE, and numpy with it, before the full worker environment is applied.
+    from native_runtime import NATIVE_ENV
+    os.environ['OPENBLAS_NUM_THREADS']=NATIVE_ENV['OPENBLAS_NUM_THREADS']
 
     profile=directory/'profiles.json'
     nvram=None
