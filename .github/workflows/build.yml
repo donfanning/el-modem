@@ -13,9 +13,9 @@ on:
         type: string
         default: ''
       candidate_version:
-        description: Candidate version (for example 1.0.0 or 1.0.1-rc1)
+        description: Candidate version (for example 1.0.1 or 1.1.0-rc1)
         type: string
-        default: '1.0.0'
+        default: '1.0.1'
 permissions:
   contents: read
 jobs:

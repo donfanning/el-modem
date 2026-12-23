@@ -54,7 +54,7 @@ from sip_uac import SipOriginateCall  # noqa: E402
 from sip_uas import SipIncomingCallServer  # noqa: E402
 from iax_transport import IaxMediaSocket, IaxTransport  # noqa: E402
 
-from windows_timer import TimerResolutionRequest  # noqa: E402
+from windows_timer import PowerThrottlingOptOut, TimerResolutionRequest, release as release_windows_requests  # noqa: E402
 from modem_build import build_timestamp  # noqa: E402
 from modem_pnp import identification as pnp_identification  # noqa: E402
 from modem_diagnostics import finite, line_metrics, pcm_dbfs, recorded_fallbacks  # noqa: E402
@@ -192,8 +192,8 @@ def _metrics_json_default(value):
         return item()
     raise TypeError(f"metrics value {type(value).__name__} is not JSON serializable")
 PRODUCT = "EL-MODEM"
-VERSION = "1.0.0"
-PRODUCT_CODE = "0100"          # four digits: major, minor, patch (V1.0.0)
+VERSION = "1.0.1"
+PRODUCT_CODE = "0101"          # four digits: major, minor, patch (V1.0.1)
 STORED_NUMBER_SLOTS = 4        # phone-number slots 0-3 (AT&Zn=, ATDSn)
 PNP_ID = "ELM0001"            # three-letter vendor tag + number; not registered with any PnP authority
 PROJECT_URL = "https://github.com/donfanning/el-modem"
@@ -1284,6 +1284,7 @@ class OnlineAudioSession:
         )
         self._stop = threading.Event()
         self._timer_resolution_request = TimerResolutionRequest.from_environment()
+        self._power_throttling = PowerThrottlingOptOut()
         from v34_realtime import RealtimeStats
         self.realtime=RealtimeStats()
         from runtime_timing import TimingTrace
@@ -1375,18 +1376,22 @@ class OnlineAudioSession:
         state['end_collect_ms'] = round((time.monotonic() - started) * 1000, 1)
 
     def start(self) -> None:
-        if self._timer_resolution_request is not None:
-            self._timer_resolution_request.start()
         try:
+            self._power_throttling.start()
+            if self._timer_resolution_request is not None:
+                self._timer_resolution_request.start()
             self._gc_pause_begin()
             self._thread.start()
             if self._tx_watchdog is not None:self._tx_watchdog.start()
         except BaseException:
             self._stop.set()
-            if self._thread.is_alive():self._thread.join(timeout=1)
-            self._gc_pause_end()
-            if self._timer_resolution_request is not None:
-                self._timer_resolution_request.close()
+            try:
+                if self._thread.is_alive():self._thread.join(timeout=1)
+            finally:
+                try:
+                    self._gc_pause_end()
+                finally:
+                    release_windows_requests(self._timer_resolution_request, self._power_throttling)
             raise
 
     def _watch_tx(self) -> None:
@@ -1745,6 +1750,9 @@ class OnlineAudioSession:
             stats["v23_detector_transitions"] = list(self._v23_detector_transitions)
         if self._timer_resolution_request is not None:
             stats['windows_timer_resolution'] = self._timer_resolution_request.report()
+        throttling = getattr(self, '_power_throttling', None)
+        if throttling is not None and throttling.status != 'unsupported_platform':
+            stats['windows_power_throttling'] = throttling.report()
         if self.timing_trace is not None:
             stats['timing_trace'] = self.timing_trace.report()
         if eng is None:
@@ -2920,19 +2928,24 @@ class OnlineAudioSession:
         diagnostic = getattr(self, '_dsp_capture', None)
         metrics_path = os.environ.get('EL_MODEM_METRICS_FILE')
         failure = None
+        collecting = False
         try:
             with TerminationGuard.held():
                 self._stop.set()
-                timed("threads", join_threads)
-                capture = self._capture
-                self._capture = None
-                if capture is not None:
-                    timed("pcm_capture", close_pcm_capture)
-                writer = getattr(self, '_write_v34_evidence', None)     # absent on test stand-ins for a session
-                if writer is not None:
-                    timed("v34_events", writer)
-                if self._timer_resolution_request is not None:
-                    self._timer_resolution_request.close()
+                try:
+                    timed("threads", join_threads)
+                    capture = self._capture
+                    self._capture = None
+                    if capture is not None:
+                        timed("pcm_capture", close_pcm_capture)
+                    writer = getattr(self, '_write_v34_evidence', None) # absent on test stand-ins for a session
+                    if writer is not None:
+                        timed("v34_events", writer)
+                finally:
+                    # The process outlives the call and nothing else holds this session: a failed recording must
+                    # not leave the timer and the power setting changed for good.
+                    release_windows_requests(self._timer_resolution_request,
+                                             getattr(self, '_power_throttling', None))
                 try:
                     timed("report", lambda: self._write_call_report(metrics_path, final=False, summary=True))
                 except Exception as exc:        # noqa: BLE001 -- the rest of the teardown still runs; re-raised below
@@ -2941,6 +2954,7 @@ class OnlineAudioSession:
                 if diagnostic is not None:
                     timed("dsp_capture", diagnostic.close)
             finally:
+                collecting = True
                 timed("gc", self._gc_pause_end)  # the DCE outlives the call: never leave collection switched off
             if metrics_path and failure is None:
                 timed("report_final", lambda: self._write_call_report(metrics_path, final=True))
@@ -2951,6 +2965,10 @@ class OnlineAudioSession:
                     timed("report_call", lambda: self._write_call_report(call_stem + '.metrics.json', final=True))
                 except Exception:       # noqa: BLE001 -- a lost per-call copy must not fail the teardown
                     pass
+        except Exception:
+            if not collecting:                  # a failed step; a stop signal ends the process, so it does not wait
+                self._gc_pause_end()
+            raise
         finally:
             print("[teardown] " + " ".join(f"{name} {seconds:.2f}s" for name, seconds in steps),
                   file=sys.stderr, flush=True)
