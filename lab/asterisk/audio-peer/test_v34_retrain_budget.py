@@ -286,6 +286,11 @@ class BudgetTests(unittest.TestCase):
                 m,c=self.line(data=2);c.rx_qualification=q
                 self.hear(m,c,10.1,delivered=delivered)
                 self.assertEqual(m._retrain_budget.report()['rearms'],1,rotation)
+            # a click on the B1 of an exchange: data started all the same, and clean data proves the receiver
+            m,c=self.line(data=2)
+            c.rx_qualification=dict(q,bit_errors=7,qualified=False,standard_qualification=False,started_with_errors=True)
+            self.hear(m,c,10.1,delivered=b'TEST')
+            self.assertEqual(m._retrain_budget.report()['rearms'],1,rotation)
             for defect in (dict(bit_errors=1),dict(qualified=False),dict(convention_policy='standard-diagnostic'),
                            dict(boundary_offset=3),dict(normative_rate=31200),dict(normative_rate=None),
                            dict(differential_convention=None)):

@@ -28,7 +28,17 @@ class ReceiveDsp:
         self._source_lock=threading.RLock();self._fitting=False
         from v34_trn_clock import TrnClock
         self.clock=TrnClock() if trn_clock else None
+        self._clock_logged=False
         engine.receive_dsp=self
+
+    def new_training(self):
+        """Another phase 3 on the same engine (V.34 11.5.1.2, the far end gave up the one before): what was measured
+        on that TRN says nothing of the next. Its clock fit would keep the new one from being made, and be applied."""
+        if self.clock is not None:self.clock=type(self.clock)()
+        self._clock_logged=False
+        self.rows=[];self.clone=None                         # half a TRN observed: the rest will not come
+        self._gradient_first_error=self._gradient_activation=self._startup_timing_mode=None
+        self._startup_timing_restored=False
 
     def commit_tx(self, samples):
         """Append only samples already emitted; sample counts are never rewound."""

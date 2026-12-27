@@ -72,10 +72,10 @@ ACCOUNT_KEYS = {'sip.server', 'sip.port', 'sip.registrar', 'sip.contact_host', '
                 'iax.register', 'network.trunk'}
 
 # S-registers the DCE reads, and when. Every other S-register is stored only (round-trips, no effect yet).
-REGISTER_APPLY = {0: 'now', 2: 'now', 3: 'now', 4: 'now', 5: 'now', 12: 'now'}
+REGISTER_APPLY = {0: 'now', 2: 'now', 3: 'now', 4: 'now', 5: 'now', 7: 'next_call', 12: 'now'}
 REGISTER_NOTES = {0: 'rings before auto-answer', 2: 'escape character', 3: 'carriage return character',
                   4: 'line feed character', 5: 'backspace character', 12: 'escape guard time (1/50 s)',
-                  7: 'wait for carrier: not honoured yet', 10: 'carrier loss delay: not honoured yet'}
+                  7: 'seconds a call may take to connect; 0 for no limit', 10: 'carrier loss delay: not honoured yet'}
 
 # Profile fields the registry does not list: (key, DCE attribute, native AT, apply class, kind, choices, min, max, note)
 EXTRA = (

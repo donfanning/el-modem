@@ -221,7 +221,9 @@ class RateExchange:
         self.s_received = not self.initiating
         self.failed = None
         # V.34 11.7: a CRC-valid MP requesting zero for both data signalling rates is a cleardown, not a rate offer.
+        # So is one whose rate mask permits no rate at all: nothing can be negotiated with it, now or after a retrain.
         self.cleardown = False
+        self.cleardown_brief = False     # by the mask alone: no zero/zero MP' is promised, ours ends the call
         self.transition_at = None
         self.stage = 's'
         self.pending = deque()
@@ -244,13 +246,17 @@ class RateExchange:
                 # Type 0 leaves the previous precoding coefficients unaffected.
                 if peer['type'] == 0:
                     peer['precoder'] = deepcopy(self.previous_peer.get('precoder', [0] * 6))
-                if peer.get('max_c2a') == 0 and peer.get('max_a2c') == 0:
+                zero = peer.get('max_c2a') == 0 and peer.get('max_a2c') == 0
+                if zero or peer.get('mask') == 0:
                     # 11.7.2.2-3: answer with MP, then MP'; terminate once the peer's zero/zero MP' has arrived and
-                    # our own MP' is out. Only both-zero is a cleardown; a single zero rate stays a failure.
+                    # our own MP' is out. A single zero rate stays a failure. Two boards said it with an empty mask
+                    # (2026-12-26: End of the Line 13/0, Basement 15/15) and were gone a second later: we took it for
+                    # a fault, retrained, and NO CARRIER came 15 s late.
                     if not self.cleardown:
                         # An MP' acknowledged before the cleardown is not the zero/zero MP' 11.7.2.3 waits for.
                         self.cleardown = True
                         self.peer_prime = False
+                    self.cleardown_brief = not zero
                     self.peer = peer
                     self.peer_prime |= bool(peer['ack'])
                     self._finish_cleardown()
@@ -275,7 +281,7 @@ class RateExchange:
     CLEARDOWN = 'peer cleared down (V.34 11.7)'
 
     def _finish_cleardown(self):
-        if self.cleardown and self.peer_prime and self.prime_sent and not self.failed:
+        if self.cleardown and (self.peer_prime or self.cleardown_brief) and self.prime_sent and not self.failed:
             self.failed = self.CLEARDOWN
 
     def _profile_key(self):

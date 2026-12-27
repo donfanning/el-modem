@@ -32,7 +32,7 @@ import v34_mp
 import v34_rx
 import v34_tx
 import v34_viterbi
-from v34_call import (FS, WIN, P4_MP_BURNIN_SYMBOLS, _trn_rate_ready, mp_acknowledged, p4_stall_reason, V34Caller, ArraySrc, Silence, ToneSrc, _QamSrc,
+from v34_call import (FS, WIN, P4_MP_BURNIN_SYMBOLS, V34_DATA_RX_SYMBOL_BUDGET, RxPace, follow_echo_in_phase4, _trn_rate_ready, mp_acknowledged, p4_stall_reason, V34Caller, ArraySrc, Silence, ToneSrc, _QamSrc,
                      analyze_probe, freq_offset_units, probe_echo_tones, probe_echo_window, probing_signal,
                      received_offset_hz)
 
@@ -196,9 +196,10 @@ class ToneTracker:
 
 class V34Answerer:
     def __init__(self, rms: float = v34_tx.NOMINAL_TX_RMS, info0: dict | None = None, log=None, symbol_rates=None, data_rate: int = 4800, min_data_rate: int = 2400):
-        self.rms = rms
+        self.rms = self._nominal_rms = rms
         self.amp = rms * math.sqrt(2)
         self.data_rate = data_rate
+        self._data_rate_initial = data_rate
         self._min_data_rate = min_data_rate
         self._local_mp = v34_negotiation.offer(data_rate, minimum=min_data_rate)
         self.negotiated = None
@@ -273,6 +274,7 @@ class V34Answerer:
         self._p3 = None
         self._p4rcv = None
         self._trn_measured = {}                              # as in V34Caller
+        self._b1_shortfall = 1.0
         self._concealed = []                                 # (start sample, length) of concealed rx audio
         self._jp_scan = None
         # What the caller's phase 3 told us, learned in _p3_poll just before _start_phase4: the abs/diff
@@ -282,6 +284,7 @@ class V34Answerer:
         self._p3_last = 0
         self._t_a = None
         self._tracking_packet_poll = os.environ.get('V34_TRACKING_PACKET_POLL') == '1'
+        self._rx_pace = RxPace()
         self._connected_rate_enabled = os.environ.get('V34_CONNECTED_RATE') == '1'
         self._tx_lock = threading.RLock()
         if self._tracking_packet_poll:
@@ -409,6 +412,7 @@ class V34Answerer:
 
     def rx(self, x) -> None:
         x = np.asarray(x, dtype=float)
+        self._rx_pace.arrived(len(x))
         if self._ec is not None:
             x = self._ec.process(x, self.rx_t, data=self if getattr(self, "_rx_state", None) is not None else None)
         if self._freeze is not None and getattr(self, '_rx_state', None) is not None:
@@ -619,7 +623,10 @@ class V34Answerer:
         elif st == "l_tx":
             self._l_tx_poll()
         elif st in ("wait_b_rev", "probe_rx", "wait_info1c") and self._info1c_overdue():
-            self._phase2_retrain()
+            if st == "wait_info1c":
+                self._try_info1c(now=True)                 # one that arrived since the last look counts
+            if self.info1c is None:
+                self._phase2_retrain()
         elif st == "wait_b_rev":
             self._wait_b_rev()
         elif st == "probe_rx":
@@ -793,13 +800,18 @@ class V34Answerer:
             self._ev(f"probe analysis: {self.probe_result}")
             self._goto_wait_info1c()
 
+    def _transmit_level(self, reduction_db: int = 0) -> None:
+        """Transmit this far below the nominal level (V.34 10.1.2), whatever a training before asked for."""
+        self.rms = self._nominal_rms / 10 ** (reduction_db / 20.0)
+        self.amp = self.rms * math.sqrt(2)
+
     def _goto_wait_info1c(self) -> None:
         self._play(ToneASrc(self.amp))
         self.stage = "wait_info1c"
         self._info_checked = self.rx_t
 
-    def _try_info1c(self) -> None:
-        if self.rx_t - self._info_checked < FS // 5:
+    def _try_info1c(self, now: bool = False) -> None:
+        if not now and self.rx_t - self._info_checked < FS // 5:
             return
         self._info_checked = self.rx_t
         lo = max(0, self.rx_t - int(1.2 * FS))
@@ -817,9 +829,8 @@ class V34Answerer:
         # power_min only: power_extra is what the caller's *receiver* can tolerate on top, so using it
         # as a further instruction would be second-guessing the peer with its own number.
         red_db = max(0, min(7, int(self.info1c.get("power_min", 0) or 0)))
+        self._transmit_level(red_db)
         if red_db:
-            self.rms /= 10 ** (red_db / 20.0)
-            self.amp = self.rms * math.sqrt(2)
             self._ev(f"INFO1c requests {red_db} dB transmit power reduction; applied")
         self._send_info1a()
 
@@ -991,6 +1002,10 @@ class V34Answerer:
             self._unit_states=self._unit_states[-2:]
         qam.push(sy)
 
+    def _p3_j_starts(self) -> float:
+        """Samples from the start of our phase 3 to our J: S, S-bar, PP and TRN (_start_phase3)."""
+        return (128 + 16 + 288 + 3000) / self.ans_baud * FS
+
     P3_STALL_S = 3.0          # beyond our own phase-3 signals and two round trips: as the phase-4 MP stall
 
     def _p3_stall_due(self) -> bool:
@@ -1002,8 +1017,7 @@ class V34Answerer:
             return False
         if self._p3 is not None:
             return self._p3_j_stall_due()
-        ours = (128 + 16 + 288 + 3000) / self.ans_baud
-        bound = (ours + self.P3_STALL_S) * FS + 2 * (self.rtd_samples or 0)
+        bound = self._p3_j_starts() + self.P3_STALL_S * FS + 2 * (self.rtd_samples or 0)
         if self.rx_t - self.p3_start <= bound:
             return False
         self.p3_stalled = (f"no S from the caller {(self.rx_t - self.p3_start) / FS:.1f} s after our phase 3 started "
@@ -1037,7 +1051,11 @@ class V34Answerer:
         if self._p3_stall_due():
             return
         if self._p3 is None:
-            if self.rx_t - self.p3_start < int(0.5 * FS) or self.rx_t - self._flip_checked < FS // 100:
+            # The caller sends S once it has our J (11.3.1.1.3), so none can be here before that has gone there and back.
+            # What is, is ours: after a fixed 0.5 s, on a round trip above 0.45 s with an echo, we trained on our own
+            # S, PP and TRN and never connected (2026-12-25).
+            if (self.rx_t - self.p3_start < self._p3_j_starts() + (self.rtd_samples or 0)
+                    or self.rx_t - self._flip_checked < FS // 100):
                 return
             self._flip_checked = self.rx_t
             win = self._rx[-int(0.25 * FS):]
@@ -1217,7 +1235,8 @@ class V34Answerer:
         self._p4_trn_symbols_queued += count
 
     def _p4_poll(self) -> None:
-        if self._rx_state is not None or getattr(self, '_connected_rate', None) is not None:
+        if (self._rx_state is not None or getattr(self, '_connected_rate', None) is not None
+                or getattr(self, '_b1_qualification_task', None) is not None):      # its next stage, whatever the cadence
             self._data_rx()
             return
         # Acquisition/J-prime retains its original probe cadence. Once a
@@ -1266,6 +1285,7 @@ class V34Answerer:
         rcv.observer=getattr(self,'receive_dsp',None)
         rcv.evidence_sink = (lambda event, **details: __import__("v34_evidence").emit(self, event, "rx", **details)) if getattr(self, "_v34_event_sink", None) else None
         rcv.feed(None)
+        follow_echo_in_phase4(self, rcv, self._p3['x0'])
         if not self._p4_mp_ready and len(rcv.idx) >= P4_MP_BURNIN_SYMBOLS and _trn_rate_ready(rcv):
             V34Caller._cap_mp_from_trn(self, rcv, "answer", self.call_baud)
             # Equalizer burned in on the caller's TRN, so 11.4.1.2.2 lets us stop TRN and send MP.
@@ -1403,7 +1423,9 @@ class V34Answerer:
         update_data_baseband(self,R,self._p3['x0'])
         rate = self.rx_rate
         if self._rx_state is None:
-            if not v34_receive.initialize(self, eq, "call", self.call_baud):
+            # As the caller does: one stage per media tick, and data decoding not in the tick that ends the last one.
+            staged = os.environ.get('V34_B1_QUALIFY_STAGED', '1') != '0'
+            if not v34_receive.initialize(self, eq, "call", self.call_baud, staged=staged) or staged:
                 return
         st = self._rx_state
         drx, vit = st["drx"], st["vit"]
@@ -1439,6 +1461,9 @@ class V34Answerer:
                     else:
                         st["bits"] += raw
         limit = rate_controller.limit(eq.available()) if rate_controller is not None else eq.available()
+        # As the caller does: what arrived while B1 was being checked is caught up with over several media ticks.
+        if V34_DATA_RX_SYMBOL_BUDGET:
+            limit = min(limit, eq.k + self._rx_pace.symbols(V34_DATA_RX_SYMBOL_BUDGET))
         while eq.k < limit:
             y = eq.step(decide=self._decide)
             st["ys"].append(y)

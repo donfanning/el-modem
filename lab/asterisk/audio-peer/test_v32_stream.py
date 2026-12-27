@@ -112,18 +112,36 @@ class PartsTests(unittest.TestCase):
                 ref_pow += abs(echo) ** 2
         self.assertLess(res_pow / ref_pow, 0.01)          # at least 20 dB
 
+    @staticmethod
+    def noise(rnd, n, level):
+        return [complex(rnd.gauss(0, level), rnd.gauss(0, level)) for _ in range(n)]
+
     def test_echo_delay_search(self):
         import random
         rnd = random.Random(2)
-        tx = [complex(rnd.gauss(0, 1), rnd.gauss(0, 1)) for _ in range(3000)]
-        rx = [0j] * 230 + [0.2 * v for v in tx]
-        rx = [a + complex(rnd.gauss(0, 0.2), rnd.gauss(0, 0.2)) for a in rx]
-        lag, ratio = find_echo_delay(tx[:1400], rx, 400)
-        self.assertEqual(lag, 230)
+        tx = self.noise(rnd, 1800, 700)
+        for lag in (0, 230, 399):
+            rx = [a + b for a, b in zip([0j] * lag + [0.2 * v for v in tx], self.noise(rnd, 1800, 140))]
+            self.assertEqual(find_echo_delay(tx, rx, 400)[0], lag)
+        self.assertIsNone(find_echo_delay(tx, [0j] * 1800, 400))
+        self.assertIsNone(find_echo_delay(tx, self.noise(rnd, 1800, 140), 400))
+
+    def test_a_signal_after_digital_silence_is_no_echo(self):
+        # nothing but zeros, then the far end begins: the median of the scores was nothing, and any score stood out
+        import random
+        rnd = random.Random(3)
+        tx = self.noise(rnd, 2900, 700)
+        for heard in (1, 20, 200, 600, 1500):
+            self.assertIsNone(find_echo_delay(tx, [0j] * (2900 - heard) + self.noise(rnd, heard, 350), 1500), heard)
+        for level in (.7, .08):                                     # an echo in the same silence, -3 and -22 dB
+            self.assertEqual(find_echo_delay(tx, [0j] * 230 + [level * v for v in tx[:1400]] + [0j] * 1270, 1500)[0], 230)
+        for level in (.6, .17):                                     # and under the far end's signal
+            rx = [a + b for a, b in zip([0j] * 230 + [level * v for v in tx], self.noise(rnd, 2900, 490))]
+            self.assertEqual(find_echo_delay(tx, rx, 1500)[0], 230)
 
     def test_far_echo_found_out_to_the_measured_round_trip(self):
         import random
-        from v32_stream import V32Modem, _find_delay_gen
+        from v32_stream import V32Modem
         m = V32Modem(use_v8=False, echo=True)
         self.assertEqual(m._echo_search_lags(), 1500)                # no round trip measured: the near search
         m._round_trip_samples = lambda: 8000                         # a 1 s round trip
@@ -131,18 +149,65 @@ class PartsTests(unittest.TestCase):
         self.assertGreaterEqual(lags, 4800)
         self.assertLess(lags, 5400)
         rnd = random.Random(5)
-        tx = [complex(rnd.gauss(0, 1), rnd.gauss(0, 1)) for _ in range(1400)]
-        rx = [0j] * 4500 + [0.1 * v for v in tx] + [0j] * (lags - 4500)
-        rx = [a + complex(rnd.gauss(0, 0.1), rnd.gauss(0, 0.1)) for a in rx]
-        gen = _find_delay_gen(tx, rx, lags)
-        while True:
-            try:
-                next(gen)
-            except StopIteration as done:
-                lag, ratio = done.value
-                break
-        self.assertEqual(lag, 4500)
-        self.assertGreater(ratio, 6)
+        tx = self.noise(rnd, 1400 + lags, 700)
+        rx = [a + b for a, b in zip([0j] * 4500 + [0.1 * v for v in tx], self.noise(rnd, 1400 + lags, 70))]
+        # the far end's own signal, 20 dB over the echo, in the last 0.3 s
+        self.assertEqual(find_echo_delay(tx, rx, lags)[0], 4500)
+        rx[-1440:] = [a + b for a, b in zip(rx[-1440:], self.noise(rnd, 1440, 700))]
+        self.assertEqual(find_echo_delay(tx, rx, lags)[0], 4500)
+
+    @staticmethod
+    def our_training(role, s_length, trn_length, n):
+        """Our signal at the canceller's input from 0.1 s after the S on, where the echo search begins."""
+        from v32_caller import V32CallerTx
+        tx = V32CallerTx(role=role, s_length=s_length, trn_length=trn_length)
+        tx.start_training_now()
+        skip = 2 * (s_length + 16) + 580
+        return [v for _, v in Baseband(8000).feed(tx.tx_samples(int((skip + n + 100) / .6)))][skip:skip + n]
+
+    def test_echo_search_with_lost_audio(self):
+        # The first 0.4 s of it lost, with the whole echo of what it began with: our TRN resembles a later part of
+        # itself, and that was found (268 and 303 ms for an echo at 20 ms).
+        for role, s_length, trn in (("caller", 584, 7424), ("answerer", 256, 1280)):
+            tx = self.our_training(role, s_length, trn, 2900)
+            for lost in ((0, 2016), (700, 1900), (1000, 2900)):
+                rx = [0j] * 96 + [.1 * v for v in tx[:-96]]
+                rx[lost[0]:lost[1]] = [0j] * (lost[1] - lost[0])
+                self.assertEqual(find_echo_delay(tx, rx, 1500)[0], 96, (role, lost))
+
+    def test_the_canceller_is_fitted_past_lost_audio_and_the_far_end(self):
+        import random
+        rnd = random.Random(7)
+        tx = self.our_training("answerer", 256, 2976, 2900)
+        rx = [0j] * 96 + [.1 * v for v in tx[:-96]]
+        echo = list(rx)
+        rx[900:1800] = [0j] * 900                                    # lost
+        rx[2500:] = [a + b for a, b in zip(rx[2500:], self.noise(rnd, 400, 700))]
+        ec = EchoCanceller()
+        for v in tx:
+            ec.push_tx(v)
+        ec.configure(96 - ec.L // 2)
+        ec.fit(rx, 0)
+        left = [abs(ec.process(v, m, 0.)) ** 2 for m, v in enumerate(echo)][200:]
+        self.assertLess(sum(left) / sum(abs(v) ** 2 for v in echo[200:]), 1e-3)
+
+    def test_an_echo_is_alone_on_the_line_somewhere(self):
+        # What the canceller takes off where it takes off most: next to nothing of the far end's second transmission,
+        # which passed for an echo of ours after 1.8 s of digital silence (6.02 times chance), most of an echo that is
+        # only heard for 40 ms before the far end's signal lies over it, 20 dB louder.
+        tx = self.our_training("caller", 1464, 1280, 8000)
+        far = self.our_training("answerer", 256, 1280, 1440)
+
+        def removed(rx, lag):
+            ec = EchoCanceller()
+            for v in tx[:len(rx)]:
+                ec.push_tx(v)
+            ec.configure(lag - ec.L // 2)
+            return ec.fit(rx, 0)
+        silent = [0j] * 6400
+        self.assertLess(max(removed(silent + far, lag) for lag in range(1000, 6200, 400)), .4)
+        echo = [0j] * 6200 + [.1 * v for v in tx[:1640]]
+        self.assertGreater(removed([a + b for a, b in zip(echo, silent + far)], 6200), .5)
 
     def test_equaliser_step_on_a_near_silent_window_is_bounded(self):
         # a window over a lost frame: the plain normalised step divided by ~1e-6 and blew the taps up

@@ -11,6 +11,7 @@ import os
 import time
 from collections import deque
 from functools import lru_cache
+from statistics import NormalDist
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -1164,6 +1165,8 @@ class InputPowerGuard:
     EXIT_RATIO = 4e-4
     RETURN_SYMBOLS = 8
     MIN_REFERENCE_SAMPLES = 32
+    DATA_WINDOWS = 128, 1024        # data windows the expected spread counts for, and over how many it is measured
+    NORMAL_HOLD = 12_000_000        # symbols of normal data between two windows as low as the band: about an hour
 
     def __init__(self, mode='silence'):
         if mode not in ('silence', 'fade'):
@@ -1183,6 +1186,7 @@ class InputPowerGuard:
         self.edge_band = False      # training receivers: hold band from the reference's own measured spread
         self.edge_floor = None
         self.rereferences = 0
+        self._data = None           # what the data's own power does, once it is data: begin_data
         self._steady = []           # energies of a hold that sees steady, non-silent power (a level step, not a loss)
 
     def use_edge_band(self, window_symbols):
@@ -1207,6 +1211,47 @@ class InputPowerGuard:
             self.edge_floor = float(min(self._reference_samples)) / self.reference
         self.ENTER_RATIO = 0.5 * self.edge_floor
         self.EXIT_RATIO = 0.9 * self.edge_floor
+
+    def begin_data(self):
+        """The signal is data from here on, or data of another constellation. TRN arrives at an even power, data does
+        not: over the 12 symbols of the answerer's window it falls below half the training's several times a minute.
+        Each time the receiver held, a quality window was lost, and some holds took the dip for a new level (answered
+        calls of 2026-12-23: 36 holds in one of them). So measure how far the data's own power spreads, and open the
+        band as far as that takes, starting from the power of a constellation that fills a disc evenly: a variance of
+        1/3 for each symbol. A window long enough to even it out (the caller's) keeps the band of the TRN."""
+        if self.edge_band and self.reference:
+            self._data = dict(windows=self.DATA_WINDOWS[0], mean=self.reference,
+                              var=self.reference ** 2 / (3 * self.RETURN_SYMBOLS), skip=0)
+            self._set_data_ratios()
+
+    def _learn_data(self, energy):
+        """One symbol of data that is not held. Windows a whole window apart are independent."""
+        d = self._data
+        d['skip'] += 1
+        if d['skip'] < self.RETURN_SYMBOLS or not energy > 0:
+            return
+        d['skip'] = 0
+        d['windows'] += 1
+        weight = 1 / min(d['windows'], self.DATA_WINDOWS[1])
+        off = min(energy, 2 * d['mean']) - d['mean']    # as far up as silence is down: a click is loud
+        d['mean'] += weight * off
+        d['var'] += weight * (off * off - d['var'])
+        if d['windows'] % 16 == 0:
+            self._set_data_ratios()
+
+    def _set_data_ratios(self):
+        self._set_edge_ratios()
+        enter = self._lowest_normal(self.NORMAL_HOLD / self.RETURN_SYMBOLS)
+        if enter < self.ENTER_RATIO:
+            self.ENTER_RATIO = max(enter, type(self).ENTER_RATIO)
+            # Back once a window is as high as all but one in a thousand: asking for more only makes the hold longer.
+            self.EXIT_RATIO = max(min(self._lowest_normal(1000), self.EXIT_RATIO), type(self).EXIT_RATIO)
+
+    def _lowest_normal(self, windows):
+        """How low, against the reference, one in ``windows`` data windows gets if their power is normally distributed.
+        The power of a constellation has no longer tail downwards than that, so this errs towards not holding."""
+        d = self._data
+        return (d['mean'] - NormalDist().inv_cdf(1 - 1 / windows) * math.sqrt(d['var'])) / self.reference
 
     def ready(self):
         """Enough input-power samples for a reference: arming now gives a guard that can hold."""
@@ -1273,6 +1318,8 @@ class InputPowerGuard:
                 self.current_hold += 1
                 self.held_symbols += 1
                 self.longest_hold = max(self.longest_hold, self.current_hold)
+        elif self._data is not None:
+            self._learn_data(energy)
         return self.holding
 
     def _level_step(self, energy):
@@ -1292,6 +1339,8 @@ class InputPowerGuard:
         if len(self._steady) < 2 * self.RETURN_SYMBOLS:
             return False
         self.reference = mid
+        if self._data is not None:
+            self.begin_data()
         self._steady = []
         self.rereferences += 1
         self.holding = False
@@ -1670,6 +1719,7 @@ class SymbolEq:
         self.decision_stats=[0.0,0.0,0]       # sum |decision - output|^2, sum |decision|^2, symbols
         if self._input_guard is not None:
             self._input_guard.arm()
+            self._input_guard.begin_data()
         # The centered 81-tap input FIR revises its last 40 samples when
         # another packet arrives. Data decisions must use settled filtered
         # samples, so changing packet/poll cadence cannot change their input.
@@ -2358,6 +2408,25 @@ class Phase4Receiver:
         ridge = self.TRN_FIT_RIDGE * float(np.trace(normal).real) / unknowns
         c = np.linalg.solve(normal + ridge * np.eye(unknowns), X[fit].conj().T @ t[fit])
         return float(np.mean(np.abs(X[held] @ c - t[held]) ** 2) / np.mean(np.abs(t[held]) ** 2))
+
+    def trn_fitted_taps(self) -> np.ndarray | None:
+        """Fixed taps fitted to the settled part of the TRN (least squares on trn_rate_window()), for data mode to
+        start from; None when too few symbols were kept.
+
+        The running equalizer ends the TRN with the noise of its own steps on its taps. As the caller, which trains
+        from nothing in phase 4, that read B1 at 0.0005-0.0009 on lines these taps read at 0.00017 (simulated,
+        2026-12-24), and the 60 symbols B1 has for a refit cannot take it off again."""
+        window = self.trn_rate_window()
+        rows = [x for x in self.trn_rows if window[0] <= x[0] < window[1]] if window else []
+        if not rows or len(rows) < self.TRN_FIT_ROWS_PER_UNKNOWN * len(rows[0][1]):
+            return None
+        A = np.array([x[1] for x in rows])
+        t = np.array([x[2] for x in rows])
+        normal = A.conj().T @ A
+        ridge = self.TRN_FIT_RIDGE * float(np.trace(normal).real) / len(normal)
+        if not 0 < ridge < math.inf:                           # silence, or not numbers: nothing to fit to
+            return None
+        return np.linalg.solve(normal + ridge * np.eye(len(normal)), A.conj().T @ t)
 
     REARM_AFTER = 300                                          # symbols past the estimate with no MP frame parsed
 

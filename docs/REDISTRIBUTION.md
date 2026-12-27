@@ -35,6 +35,17 @@ Primary references:
 - [Python license](https://docs.python.org/3/license.html)
 - [NumPy license](https://github.com/numpy/numpy/blob/main/LICENSE.txt)
 
+## Release 1.0.1
+
+The [1.0.1 release](https://github.com/donfanning/el-modem/releases/tag/v1.0.1) supplies a
+[notice supplement](https://github.com/donfanning/el-modem/releases/download/v1.0.1/el-modem-1.0.1-notice-supplement.zip)
+and a [source supplement](https://github.com/donfanning/el-modem/releases/download/v1.0.1/el-modem-1.0.1-source-supplement.tar.gz)
+alongside the binaries. The application source and build scripts for those binaries are at
+[the release source revision](https://github.com/donfanning/el-modem/tree/ca623b0612d5dcc672799a28688850d9469eb820)
+(tag `v1.0.1`). Corrections on the main branch do not change the source embedded in those bytes.
+The 1.0.1 executables embed CPython 3.11.13 on Linux (built on AlmaLinux 8) and 3.11.9 on Windows and macOS.
+The virtual COM driver installer attached to 1.0.1 is the 1.0.0 one, unchanged.
+
 ## Release 1.0.0
 
 The [1.0.0 release](https://github.com/donfanning/el-modem/releases/tag/v1.0.0) supplies a

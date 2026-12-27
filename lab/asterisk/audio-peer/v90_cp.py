@@ -15,6 +15,11 @@ SYNC = (1,) * 17 + (0,)
 SYNC_BYTES = bytes(SYNC)
 
 
+def downstream_rate(drn: int) -> int:
+    """The nominal V.90/V.92 downstream rate of a DRN from 1 (28000) to 22 (56000), as CONNECT and +MS name it."""
+    return round((int(drn) + 20) * 8000 / 6)
+
+
 def _value(bits, lo: int, width: int) -> int:
     return sum(int(bits[lo + offset]) << offset for offset in range(width))
 

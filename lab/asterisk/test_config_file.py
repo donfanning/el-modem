@@ -112,6 +112,19 @@ class MigrationTests(Workspace):
                 self.assertEqual(rebuilt['ms'], expected['modems'][modem.id]['profiles'][0]['ms'], modem.id)
         self.assertIn('modem.modulation', config.modems[1].profiles[0].values)
 
+    def test_a_standard_written_by_hand_without_a_rate_loads_at_its_top(self):
+        for defaults, block, expected in ((' ', "modulation = 'V92'", ('V92', 56000)),
+                                          ("[defaults.modem]\nmodulation = 'V92'", '', ('V92', 56000)),
+                                          ("[defaults.modem]\nmax_rate = 14400\nmodulation = 'V34'",
+                                           "modulation = 'V92'", ('V92', 14400)),
+                                          (' ', "modulation = 'V92'\nmax_rate = 33600", ('V92', 33600))):
+            with self.subTest(defaults=defaults, block=block):
+                text = f"schema = 1\n{defaults}\n[[modem]]\nid = 'modem-1'\n" + (
+                    f'[modem.modem]\n{block}\n' if block else '')
+                config, _ = parse(text)
+                snapshot = config_file.profile_snapshot(config, config.modems[0], 0, self.store)
+                self.assertEqual((snapshot['ms']['mod'], snapshot['ms']['max']), expected)
+
     def test_a_modem_without_a_saved_profile_gets_no_profile_values(self):
         (self.root / 'instances' / 'modem-2' / 'profiles.json').unlink()
         self.migrate()

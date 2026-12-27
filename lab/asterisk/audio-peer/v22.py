@@ -320,6 +320,7 @@ class V22Modem(V42Layer):
         self._tx_n = 0                                       # samples emitted
         self._tx_sym = 0                                     # symbols generated
         self._tx_mode = "silence"
+        self._tx_began: dict[str, int] = {}                  # when each kind of signal was last begun, in samples sent
         self._tx_rate_now = 600 if bit_rate == 600 else 1200
         self._tx_quadrant = 1
         self._scr = Scrambler(guard=profile != "bell212a")
@@ -377,6 +378,13 @@ class V22Modem(V42Layer):
         self._qmon_pow = 0.0
         self._step_down_pending = False
         self._step_down_refused = False
+        # A 1200 start where 2400 was on offer: is the far end a 1200 modem, or has it gone to 2400 without us?
+        self._heard: deque[complex] = deque(maxlen=int(round(0.270 * BAUD)))    # the last symbols, in the span of 6.3.1
+        self._at_1200 = False                                # told: it stays at 1200
+        self._s1_run = 0                                     # symbols of the S1 heard last
+        self._s1_end: int | None = None                      # where it ended, while what follows has still to confirm it
+        self._s1_heard = False                               # since we last sent ours
+        self._round_trip = 0.0                               # ms, measured in the start (_measure_round_trip)
         self._state = "wait"
         self._rx_ready = False
         try:
@@ -491,6 +499,10 @@ class V22Modem(V42Layer):
         if self.target_rate == 600 and not (self._rx_600_active and self._tx_mode == "data"
                                             and self._tx_rate_now == 600):
             return False
+        if self.profile == "v22bis" and self._state == "v22" and self.target_rate >= 2400:
+            # A far end that only does 1200 (V.22, or V.22bis without S1). Nothing more will come: until 2026-12-26 such
+            # a call never got its CONNECT.
+            return self.connected and self._at_1200 and not self._hold_failed and self.connected_for_seconds >= hold
         if self.profile == "v22bis" and self._state == "bis":
             # A completed §6.6 downshift remains a connected, settled call even
             # though the original negotiated ceiling was 2400 bit/s.
@@ -625,6 +637,7 @@ class V22Modem(V42Layer):
         self._actions.sort(key=lambda a: a[0])
 
     def _set_tx(self, mode: str, rate: int = 1200) -> None:
+        self._tx_began[mode] = self._tx_n
         self._tx_mode, self._tx_rate_now = mode, rate
 
     def _next_symbol(self) -> complex:
@@ -780,7 +793,8 @@ class V22Modem(V42Layer):
             if data:
                 self._s1_rx_holdback.append((self._rb.symbols, data))
             released = bytearray()
-            while (self._s1_rx_holdback
+            in_doubt = self._state == "v22" and (self._s1_active or self._s1_end is not None)
+            while (self._s1_rx_holdback and not in_doubt
                    and self._rb.symbols - self._s1_rx_holdback[0][0] >= 12):
                 _, ready = self._s1_rx_holdback.popleft()
                 released.extend(ready)
@@ -1154,6 +1168,7 @@ class V22Modem(V42Layer):
     def _decide(self, z: complex):
         """Differential 4-phase decision (1200) or 16-QAM decision (2400); returns (first dibit, scrambled bits)."""
         y = z * complex(math.cos(-self._ph), math.sin(-self._ph)) / self._agc
+        self._heard.append(y)
         if not self._qam_active():
             ang = math.atan2(y.imag, y.real)
             q = int(round((ang - _DPSK_ANGLE) / (math.pi / 2))) % 4 + 1
@@ -1297,6 +1312,10 @@ class V22Modem(V42Layer):
         self._s1_active = self._alt >= 12
         s1_started = not was_s1 and self._s1_active
         s1_ended = was_s1 and not self._s1_active
+        if s1_ended:
+            self._s1_heard = True
+        if self._s1_active:
+            self._s1_run = self._alt
         if (self._state == "bis" and self.connected and self.profile == "v22bis"
                 and self._s1_active and not self._rx_data_clamped):
             # S1 is the in-band retrain request. Clamp circuit 104 as soon as
@@ -1389,6 +1408,19 @@ class V22Modem(V42Layer):
         # Before 2026-12-09 the legacy restart also fired in the V.22bis profile, beside the rate-control path that had
         # already taken the S1: one far-end retrain request produced RATE_RESTART_1200 and RATE_CHANGE_ACCEPTED 2400 in
         # the same exchange (loopback, answerer-initiated retrain).
+        if self.profile == "v22bis" and self.target_rate >= 2400 and self._rate_control is None:
+            if s1_ended and st == "bis" and not self.connected and self._rb.symbols >= self._qam_from:
+                self._start_retrain()                          # it has not heard our S1, and asks for 2400 once more
+            elif self._state == "v22" and self._s1_at_1200(s1_ended):
+                self._start_retrain()
+            elif self._state == "v22" and not self._at_1200 and self._tx_mode == "data":
+                # 765 ms after we were trained: a far end whose S1 we missed has gone to 2400 by now (600 ms after it),
+                # and will repeat its S1. One that still sends ones at 1200, or lies on the points of 1200, stays there.
+                if self._ones >= 32:
+                    self._at_1200 = True
+                elif len(self._heard) == self._heard.maxlen:
+                    self._at_1200 = self._on_points_of_1200()
+                    self._heard.clear()                        # if not, listen to as much again
         mode = os.environ.get("V22_S1_FALLBACK", "restart")
         if (self._state == "bis" and s1_ended and self.connected and self._rate >= 2400
                 and not self._hold_failed):
@@ -1409,8 +1441,9 @@ class V22Modem(V42Layer):
         if (self._state in ("bis", "retrain") and self._rate_control is None and not self._rx_ready
                 and self._qam_active() and self._qam_ones >= 32):
             self._rx_ready = True                                              # 32 consecutive scrambled ones at 2400
+            announced = self.connected and (self._rate >= 2400 or self._at_1200)
             self._rate = 2400
-            if self._state == "retrain":
+            if self._state == "retrain" and announced:
                 self._state = "bis"
                 self._rx_data_clamped = False
                 self._rx_clamp_until_symbol = None
@@ -1418,6 +1451,7 @@ class V22Modem(V42Layer):
                 self._rx_buf.clear()
                 self._event("RETRAIN_SUCCEEDED", 2400)
             else:
+                self._state = "bis"
                 self._discard_batches = 60                                     # discard ~0.4 s of the initial stream while it syncs
                 self._ready()
 
@@ -1479,15 +1513,37 @@ class V22Modem(V42Layer):
         self._start_qam_monitor(self._qam_from, fresh=True)
         self._at(600, lambda: (self._mark("SCR1_2400_TX", self._tx_n), self._set_tx("scr1", 2400)))  # 600 ms after the end of S1
         self._at(600 + 200, lambda: self._set_tx("data", 2400))                   # data after 200 ms of scrambled ones
+        self._measure_round_trip(0.0)
+        self._at(self._answer_due() - 100, self._retry_start_if_unqualified)      # counted from the end of our S1
+
+    def _measure_round_trip(self, heard_for: float) -> None:
+        """What passed until the far end answered our S1 (or, to the answerer, its unscrambled ones: 155 ms to know them,
+        456 ms of silence), ``heard_for`` ms before now. A caller that listened longer first makes it too long, never
+        too short."""
+        asked = self._tx_began.get("s1", self._tx_n) if self.calling else self._tx_began.get("unscr1", 0)
+        passed = 1000.0 * (self._tx_n - asked) / FS - heard_for - (100.0 if self.calling else 155.0 + 456.0)
+        self._round_trip = max(0.0, passed)
+
+    def _answer_due(self) -> float:
+        """How long after we begin S1 a far end that answers it has been heard at 2400, in ms: S1 is 100, its own 2400
+        ends its ones 800 after that, and 270 is what 6.3.1 gives a signal to be heard."""
+        return self._round_trip + 100 + 800 + 270
+
+    def _retry_start_if_unqualified(self) -> None:
+        """We are at 2400 and hear no 2400: the far end missed our S1 and stayed at 1200. Ask again, as in a retrain."""
+        if self._state == "bis" and not self.connected and self.profile == "v22bis":
+            self._start_retrain()
 
     def _start_retrain(self) -> None:
         """Answer a V.22bis §6.4 S1 request and reacquire the 2400-bit/s stream."""
-        if self.profile != "v22bis" or self._rate < 2400:
+        if self.profile != "v22bis" or self.target_rate < 2400:
             return
         if self._state != "retrain":
             self._event("RETRAIN_STARTED", 2400)
             self._retrain_attempts = 0
         self._state = "retrain"
+        self._s1_heard = False
+        self._s1_end = None
         self._rx_ready = False
         self._rx_data_clamped = True
         self._rx_clamp_until_symbol = None
@@ -1510,10 +1566,21 @@ class V22Modem(V42Layer):
         self._at(100, lambda: self._set_tx("scr1", 1200))
         self._at(600, lambda: self._set_tx("scr1", 2400))
         self._at(800, lambda: self._set_tx("data", 2400))
-        self._at(2000, self._retry_retrain_if_unqualified)
+        self._at(max(2000, self._answer_due()), self._retry_retrain_if_unqualified)
 
     def _retry_retrain_if_unqualified(self) -> None:
         if self._state == "retrain" and not self._rx_ready:
+            if (self._rate < 2400 and self.min_rate <= 1200 and not self._s1_heard
+                    and len(self._heard) == self._heard.maxlen and self._on_points_of_1200()):
+                # No S1 for ours, and the far end is at 1200: that is all it does.
+                self._event("RETRAIN_ENDED_AT_1200", 1200)
+                self._qam_from = self._qam_until = None
+                self._discard_batches = 0
+                self._enter_v22()
+                self._actions.clear()
+                self._set_tx("data", 1200)
+                self._at_1200 = True
+                return
             self._event("RETRAIN_RETRY", self._retrain_attempts)
             self._start_retrain()
 
@@ -1558,7 +1625,11 @@ class V22Modem(V42Layer):
         if 1200 < self.min_rate:
             self._reject_rate_below_minimum(1200)
             return
+        if self._state != "retrain":
+            self._measure_round_trip(270.0)
         self._state = "v22"
+        self._at_1200 = False
+        self._heard.clear()
         v22_rate = 600 if self.target_rate == 600 else 1200
         self._rate = v22_rate
         self._rx_ready = self.target_rate != 600
@@ -1569,6 +1640,44 @@ class V22Modem(V42Layer):
         self._at(765, lambda: self._set_tx("data", v22_rate))                  # §6.3.1.2
         if self.target_rate != 600:
             self._ready()
+
+    def _s1_at_1200(self, s1_ended: bool) -> bool:
+        """True once an S1 heard at 1200 is sure to be one. Data can look like it for a while; the scrambled ones that
+        follow S1 (17 bits to descramble, then 32 in a row as in 6.3.1) and most of S1's 100 ms it will not have too.
+        Until this is known no octet goes to the terminal."""
+        if s1_ended:
+            self._s1_end = self._rb.symbols if self._s1_run > 0.050 * BAUD else None
+            return False
+        if self._s1_end is None or self._s1_active:
+            return False
+        if self._ones >= 32:
+            return True
+        if self._zeros and (self._rb.symbols - self._s1_end) * 2 > 17 + 2 * self._shaper.span:
+            self._s1_end = None
+            if self._rx_data_clamped:                          # a dropout just before it, see _carrier_gone
+                self._rx_retrain_pending = self._rx_data_clamped = False
+        return False
+
+    def _on_points_of_1200(self) -> bool:
+        """Whether the last symbols lie on the 4 points of 1200 rather than on the 16 of 2400, in both halves of them, at
+        whatever angle and at the noise measured from them. A changing level or an echo can make 1200 look like more, so
+        a no is no proof of 2400. A symbol that fits neither says nothing."""
+        heard, half = np.array(self._heard), len(self._heard) // 2
+        dpsk = np.array([math.sqrt(10.0) * np.exp(1j * (_DPSK_ANGLE + k * math.pi / 2)) for k in range(4)])
+        level = float(np.mean(np.abs(_PTS))) / math.sqrt(10.0)      # the level control makes the mean size that of 1200
+        for y in (heard[:half], heard[half:]):
+            turns = y[None, :] * np.exp(1j * np.arange(0, math.pi / 2, math.pi / 60))[:, None]
+            far = [np.abs(turns[:, :, None] * scale - points[None, None, :]) ** 2
+                   for points, scale in ((dpsk, 1.0), (_PTS, level))]
+            # Half of all squared distances of Gaussian noise lie under ln 2 times their mean.
+            noise = min(float(np.min(np.median(np.min(d, axis=2), axis=1))) for d in far) / math.log(2.0)
+            noise = max(noise, 10.0 / len(y))
+            any_place = 1.0 / len(y) / (2.0 * abs(_PTS).max()) ** 2
+            fit4, fit16 = (float(np.max(np.sum(np.log(np.mean(np.exp(-d / noise), axis=2) / (math.pi * noise) + any_place),
+                                               axis=1))) for d in far)
+            if fit16 >= fit4:
+                return False
+        return True
 
     def _reject_rate_below_minimum(self, rate: int) -> None:
         self._hold_failed = True
@@ -1615,6 +1724,7 @@ class _Rx:
         self._quiet = 0
         self.carrier_lost_for = 0
         self.THRESH_ON, self.THRESH_OFF = 100.0, 30.0
+        self._held = 0.0                                  # what the timing phase in use rests on (_symbols)
 
     def feed(self, x: np.ndarray):
         n = self.n + np.arange(len(x))
@@ -1643,7 +1753,9 @@ class _Rx:
         self.carrier_lost_for = 0 if self.carrier else self.carrier_lost_for + len(x)
         return self._symbols()
 
-    def _timing(self) -> float | None:
+    def _timing(self) -> tuple[float, float] | None:
+        """The timing phase, and how strong the 600 Hz line is that says so: next to nothing in unscrambled ones, a
+        plain tone."""
         first = max(self.up_at + len(self.h) // 2, self.bb_base)
         last = self.bb_base + len(self.bb)
         first = max(first, last - int(0.25 * FS))
@@ -1652,23 +1764,29 @@ class _Rx:
         e = np.abs(self.bb[first - self.bb_base:]) ** 2
         n = np.arange(first, last)
         E = np.sum(e * np.exp(-2j * math.pi * BAUD * n / FS))
-        return (-np.angle(E) / (2 * math.pi * BAUD)) * FS % T
+        return (-np.angle(E) / (2 * math.pi * BAUD)) * FS % T, float(abs(E) / max(np.sum(e), 1e-12))
 
     def _symbols(self):
         out = []
         if not self.carrier:
             self.t_next = None
             return out
-        tau = self._timing()
-        if tau is None:
+        timing = self._timing()
+        if timing is None:
             return out
+        tau, line = timing
         end = self.bb_base + len(self.bb)
         if self.t_next is None:
             k = math.ceil((self.up_at + len(self.h) // 2 - tau) / T)
             self.t_next = tau + k * T
+            self._held = line ** 2 / 0.15
         else:
             ph = (self.t_next - tau + T / 2) % T - T / 2                 # smooth timing correction
-            self.t_next -= 0.15 * ph
+            # Averaged by what each estimate is worth: 0.15 of the way at a steady line. A phase found in a tone, which
+            # has none, gives way at once to the S1 that ends it: at 0.15 a block S1 was over first, and sampled between
+            # its symbols it reads as no change of phase at all (Stellar Darkness, 2026-12-26).
+            self._held = 0.85 * self._held + line ** 2
+            self.t_next -= ph * line ** 2 / max(self._held, 1e-12)
         while self.t_next + 8 < end:
             i = int(math.floor(self.t_next)) - self.bb_base
             frac = self.t_next - math.floor(self.t_next)

@@ -175,6 +175,137 @@ class B1TapRefitTests(unittest.TestCase):
         ratio = taps / prior
         self.assertGreater(np.std(ratio), 0.05)                   # not a pure gain: the shape was refitted
 
+    def line(self, seed, L=48, noise=.02):
+        """Half-symbol windows of a dispersive line, (120 + 4000) of them, and what was sent."""
+        from types import SimpleNamespace
+        rng = np.random.default_rng(seed)
+        n = 4120 + L
+        points = np.array([a + 1j * b for a in (-3, -1, 1, 3) for b in (-3, -1, 1, 3)]) / math.sqrt(10)
+        sent = rng.choice(points, n)
+        up = np.zeros(2 * n, complex)
+        up[::2] = sent
+        t = (np.arange(-24, 25)) / 2
+        pulse = np.sinc(t) * np.cos(.12 * math.pi * t) / (1 - (.24 * t) ** 2)
+        got = np.convolve(up, np.convolve(pulse, [1, .15, -.1j, .05]), 'same')
+        got += noise * (rng.standard_normal(2 * n) + 1j * rng.standard_normal(2 * n)) / math.sqrt(2)
+        k = np.arange(L // 2, 4120 + L // 2)
+        A = got[2 * k[:, None] + np.arange(L) - L // 2]
+        x = sent[k]
+        trained = np.linalg.lstsq(A[120:], x[120:], rcond=None)[0]
+        return SimpleNamespace(linear=x[:120], profile=SimpleNamespace(nonlinear=False)), A[:120], trained, rng
+
+    @staticmethod
+    def held_out(A, taps, x):
+        y = A[60:] @ taps
+        return float(np.mean(abs(y - x[60:]) ** 2) / np.mean(abs(x[60:]) ** 2))
+
+    def test_the_better_of_two_starts_is_taken(self):
+        # The caller's running taps carried more noise than half a B1 can take off again: 1 to 3 starts in 4 at
+        # 31200 cost a retrain (simulated, 2026-12-24). On a line whose clock is off, the TRN's fit is the worse one.
+        from v34_receive import _best_taps, refine_taps
+        for seed in range(6):
+            rx, A, good, rng = self.line(seed)
+            rx.diagnostics = {}
+            poor = good + .012 * (rng.standard_normal(48) + 1j * rng.standard_normal(48))
+            alone = self.held_out(A, refine_taps(rx, A, A @ poor, poor)[1], rx.linear)
+            for running, trained, source in ((poor, good, 'trn fit'), (good, poor, 'equalizer')):
+                _, taps = _best_taps(rx, A, A @ running, running, trained)
+                self.assertEqual(rx.diagnostics['taps_from'], source)
+                self.assertLess(self.held_out(A, taps, rx.linear), .8 * alone)
+            np.testing.assert_array_equal(_best_taps(rx, A, A @ poor, poor, None)[1], refine_taps(rx, A, A @ poor, poor)[1])
+
+    def test_the_choice_knows_neither_the_scale_of_the_starts_nor_the_held_out_half(self):
+        # with 60 taps or more only one gain is refitted, and what is compared is the error of that fit
+        from v34_receive import _best_taps
+        for L in (52, 60, 124):
+            for nonlinear in (False, True):
+                rx, A, prior, rng = self.stub(120, L, 7)
+                rx.linear, rx.profile.nonlinear, rx.diagnostics = A @ prior, nonlinear, {}
+                off = lambda size: prior + size * (rng.standard_normal(L) + 1j * rng.standard_normal(L))
+                near, far = off(.02), off(.2)
+                def scores(windows=A, a=1., b=1.):
+                    _best_taps(rx, windows, windows @ (a * near), a * near, b * far)
+                    return rx.diagnostics['tap_calibration_nmse_both']
+                with self.subTest(L=L, nonlinear=nonlinear):
+                    plain = scores()
+                    self.assertLess(plain[0], plain[1])
+                    self.assertEqual(rx.diagnostics['taps_from'], 'equalizer')
+                    np.testing.assert_allclose(scores(a=3.7j, b=-.02), plain, rtol=1e-6)
+                    np.testing.assert_allclose(scores(np.r_[A[:60], 23 * A[60:]]), plain, rtol=1e-9)
+
+    def test_taps_of_the_trn_are_for_the_b1_after_it_only(self):
+        from types import SimpleNamespace
+        from v34_receive import _trn_taps
+        engine = lambda taps, **k: SimpleNamespace(_p4rcv=SimpleNamespace(trn_fitted_taps=lambda: taps), **k)
+        taps = np.ones(48, complex)
+        self.assertIs(_trn_taps(engine(taps), 48), taps)
+        self.assertIs(_trn_taps(engine(taps, _connected_rate_b1=False), 48), taps)
+        self.assertIsNone(_trn_taps(engine(taps, _connected_rate_b1=True), 48))    # an exchange, long after the TRN
+        clock = lambda applied: SimpleNamespace(clock=SimpleNamespace(applied=applied))
+        self.assertIs(_trn_taps(engine(taps, receive_dsp=clock(False)), 48), taps)
+        self.assertIsNone(_trn_taps(engine(taps, receive_dsp=clock(True)), 48))    # the timing has moved since
+        self.assertIs(_trn_taps(engine(taps, receive_dsp=SimpleNamespace(clock=None)), 48), taps)
+        self.assertIsNone(_trn_taps(engine(None), 48))
+        self.assertIsNone(_trn_taps(engine(taps), 52))                             # the equalizer was widened since
+        self.assertIsNone(_trn_taps(engine(taps * math.nan), 48))
+        self.assertIsNone(_trn_taps(SimpleNamespace(), 48))
+        self.assertIsNone(_trn_taps(SimpleNamespace(_p4rcv=object()), 48))         # V.92's receiver has none
+
+    def test_good_taps_are_not_refitted_to_the_noise(self):
+        # A fixed weak ridge doubled the held-out error of 48 good taps (Level 29 2026-12-24: 137 bit errors)
+        from v34_receive import refine_taps
+        before = after = 0.
+        for seed in range(12):
+            rx, A, taps, _ = self.line(seed)
+            predicted, new = refine_taps(rx, A, A @ taps, taps)
+            before += self.held_out(A, taps, rx.linear)
+            after += self.held_out(A, new, rx.linear)
+        self.assertLess(after, 1.15 * before)
+
+    def test_taps_that_are_off_still_are(self):
+        from v34_receive import refine_taps
+        before = after = best = 0.
+        for seed in range(12):
+            rx, A, taps, rng = self.line(seed)
+            off = np.interp(np.arange(48) + .06, np.arange(48), taps.real) + 1j * np.interp(
+                np.arange(48) + .06, np.arange(48), taps.imag)                                # read a little early
+            _, new = refine_taps(rx, A, A @ off, off)
+            before += self.held_out(A, off, rx.linear)
+            after += self.held_out(A, new, rx.linear)
+            best += self.held_out(A, taps, rx.linear)
+        self.assertGreater(before, 4 * best)                                                   # the case is a real one
+        self.assertLess(after, .5 * before)
+
+    def test_noise_shared_by_neighbouring_rows_is_not_taken_for_the_line(self):
+        # A row holds all but two samples of the one before it. Left out alone it is predicted from the noise the
+        # two share: single rows then promised less error than the taps already had, and the other half got more.
+        from v34_receive import _tap_correction
+        moved = {'as it is': 0., 'single rows': 0.}
+        for seed in range(12):
+            rx, A, taps, _ = self.line(seed, noise=.05)
+            for name, how in (('as it is', {}), ('single rows', dict(blocks=60))):
+                _, new = _tap_correction(A[:60], taps, **how)(rx.linear[:60])
+                moved[name] += self.held_out(A, new, rx.linear) / self.held_out(A, taps, rx.linear) / 12
+        self.assertLess(moved['as it is'], 1.05)
+        self.assertLess(moved['as it is'], moved['single rows'])
+
+    def test_silence_leaves_the_taps_alone(self):
+        from v34_receive import _tap_correction
+        prior = np.arange(1, 5) + 0j
+        error, taps = _tap_correction(np.zeros((10, 4), complex), prior)(np.ones(10, complex))
+        np.testing.assert_array_equal(taps, prior)
+        self.assertEqual(error, 1.)
+
+    def test_nothing_received_leaves_the_taps_alone(self):
+        from v34_receive import refine_taps
+        for L in (8, 60, 124):                                     # refitted, and with one gain only
+            for nonlinear in (False, True):
+                rx, _, prior, _ = self.stub(120, L, 3)
+                rx.linear, rx.profile.nonlinear = np.ones(120, complex), nonlinear
+                error, taps = refine_taps(rx, np.zeros((120, L), complex), np.zeros(120, complex), prior)
+                self.assertEqual(error, math.inf)
+                np.testing.assert_array_equal(taps, prior)
+
 
 class EqualizedRateCapTests(unittest.TestCase):
     """v34_rate_select.project caps each symbol rate by what our phase-3 trainer reaches on the probed line."""

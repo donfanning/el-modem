@@ -112,7 +112,7 @@ class EchoBeforeCarrierCorrectionTests(unittest.TestCase):
         n = int(seconds * 2 * BAUD)
         delay = 2000
         m.ec.configure(delay - m.ec.L // 2)
-        tx = [complex(rng.choice((-1, 1)), rng.choice((-1, 1))) for _ in range(n)]
+        tx = [500 * complex(rng.choice((-1, 1)), rng.choice((-1, 1))) for _ in range(n)]
         path = [0.3, 0.6 + 0.2j, 0.1]
         m._echo_state, m._tx_started = "done", True
         m._echo_detected_delay = delay

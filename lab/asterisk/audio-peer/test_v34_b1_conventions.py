@@ -21,7 +21,8 @@ GAIN=.11*np.exp(1j*.6)
 class StubEq:
     """Minimal equalizer: one tap, window k is the k-th synthetic B1 observation."""
     class R:
-        lag=0;LEAD=0;delay=0;spl=2.;fc=1959.
+        lag=0;LEAD=0;delay=0;spl=2.;fc=1959.;_z=np.empty(0,complex)        # no samples kept: no timing to fit
+    span=0
     def __init__(self,observed):
         self.W=np.asarray(observed,complex)[:,None];self.h=np.array([1+0j])
         self.k=0;self.phase=0.;self.freq=0.;self.dt=0.;self.adapt=True;self.began=None

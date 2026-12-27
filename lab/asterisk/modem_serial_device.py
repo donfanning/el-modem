@@ -115,6 +115,7 @@ def normalize_device(path: str) -> str:
 class DeviceSerial:
     """Own a POSIX character tty and expose the modem serial interface."""
     terminal_is_internal = True
+    terminal_kind = "COM"
 
     def __init__(self, device: str, baud: int = 115200):
         self.device = normalize_device(device)

@@ -41,6 +41,33 @@ class CliTests(Workspace):
         code, out, _ = self.run_cli('set', 'display.lamps', 'classic')
         self.assertEqual((code, config_file.load(self.toml).display['lamps']), (0, 'classic'))
 
+    def test_the_highest_rate_follows_the_standard(self):
+        def stored():
+            values = config_file.load(self.toml).modems[0].profiles[0].values
+            return values['modem.modulation'], int(values['modem.max_rate'])
+
+        def put(name, value):
+            self.assertEqual(self.run_cli('set', name, value, '--modem', 'modem-1')[0], 0)
+        put('modem.modulation', 'V34')
+        put('modem.max_rate', '33600')
+        put('modem.modulation', 'V92')
+        self.assertEqual(stored(), ('V92', 56000))
+        put('modem.max_rate', '33600')                              # the user's own limit
+        put('modem.modulation', 'V92')
+        self.assertEqual(stored(), ('V92', 33600))
+        put('modem.max_rate', '56000')
+        put('modem.modulation', 'V34')
+        self.assertEqual(stored(), ('V34', 33600))
+        put('modem.max_rate', '14400')
+        put('modem.modulation', 'V92')
+        self.assertEqual(stored(), ('V92', 14400))
+
+    def test_a_standard_with_no_rate_beside_it_gets_its_own_top(self):
+        for name in ('modem.modulation', 'modem.max_rate'):
+            self.assertEqual(self.run_cli('unset', name, '--modem', 'modem-1')[0], 0)
+        self.assertEqual(self.run_cli('set', 'modem.modulation', 'V92', '--modem', 'modem-1')[0], 0)
+        self.assertEqual(self.run_cli('get', 'modem.max_rate', '--modem', 'modem-1')[1].strip(), '56000')
+
     def test_scope_mistakes_are_explained(self):
         code, _, err = self.run_cli('set', 'sip.server', 'x')
         self.assertEqual(code, 2)

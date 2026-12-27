@@ -89,6 +89,11 @@ class V34Modem(V42Layer):
         return rtd / self.fs if rtd else None
 
     @property
+    def v42_top_rate(self):
+        """Training may have capped the rate in use; a rate exchange can raise it up to what we were configured for."""
+        return self._caller_args['data_rate']
+
+    @property
     def v42_detect_extra_seconds(self) -> float:
         """The ADP comes back one round trip after our ODP, through a receive path that runs behind real time.
 
@@ -109,6 +114,8 @@ class V34Modem(V42Layer):
         # Phase-2 media timing paths keep their existing opt-in policy.
         caller._first_b_only_media_timing = not self._rtp_media_timing
         caller._trn_measured.update(getattr(old, "_trn_measured", {}))      # what this call's TRNs measured
+        caller._b1_shortfall = getattr(old, "_b1_shortfall", 1.0)           # and what its rate exchanges taught
+        caller._retrain_left = lambda: self._ladder.retrain_left
         if getattr(old, "_rx_p4_max", 16) == 4:
             caller._rx_p4_max = 4          # a 16-point MP failed to decode in this call: keep asking for 4 points
         rates=getattr(self,'_rate_fallback_rates',None)

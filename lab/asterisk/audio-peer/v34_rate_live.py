@@ -79,6 +79,33 @@ class KnownSignalEcho:
         return self.ec.track_known(total.real, first + self.source)
 
 
+class DataMeasure:
+    """What data mode measured of the line over the rate policy's last few windows (v34_auto_rate).
+
+    An engine without one has not been read in data mode since its latest B1, which then speaks for the line.
+    NOT_MEASURED says that B1 no longer does either."""
+
+    def __init__(self, nmse, damaged):
+        self.nmse = nmse                         # the worst window; inf: beyond what its decisions can measure
+        self.damaged = damaged                   # frames with errors in them
+
+    def expected_b1(self, engine):
+        """The NMSE the B1 after an exchange will read. It read 1.2 to 2.1 times worse than the mean of the windows
+        before it in 10 of the 11 exchanges recorded on real lines in December 2026. Much of that was our own refit of the
+        taps (v34_receive._tap_correction), since mended; what is left differs from call to call, so each exchange of
+        a call teaches the next (ConnectedRate._learn_shortfall)."""
+        return self.nmse * getattr(engine, '_b1_shortfall', 1.0)
+
+
+NOT_MEASURED = DataMeasure(math.inf, False)      # what was measured is out of date: nothing to raise a rate on
+
+
+def receive_ceiling(engine, offered):
+    """The fastest we may offer to receive, in units of 2400 bit/s: what this modem was configured for. The probe's and
+    the TRN's caps lowered ``offered`` for one training, and ``data_rate`` is our transmit rate once connected."""
+    return max(offered, (getattr(engine, '_data_rate_initial', 0) or 0) // 2400)
+
+
 class ConnectedRate:
     LOOKAHEAD = 160
 
@@ -118,7 +145,7 @@ class ConnectedRate:
     def _start(self, initiating, cap=None, *, resync=False, rates=None):
         e = self.engine
         local = copy.deepcopy(e._local_mp)
-        self._raise_to_measured(local)
+        self._offer_measured(local, named=cap is not None or rates is not None, asked=rates[1] if rates else 0)
         if sum((cap is not None, resync, rates is not None)) > 1:
             raise ValueError('choose scalar cap, resync, or directional rates')
         if cap is not None:
@@ -149,6 +176,7 @@ class ConnectedRate:
             tx_baud=p.tx.baud, rx_baud=p.rx.baud, tx_carrier=p.tx.carrier,
             rx_carrier=p.rx.carrier, rtd=(e.rtd_samples or 0) / tx.FS,
             cme=bool((getattr(e, 'info0a' if self.role == 'call' else 'info0c', None) or {}).get('cme')))
+        self._before = getattr(e, '_data_measure', None), getattr(e, 'rx_t', 0)
         bridge = RateQamBridge(e._qam, self.exchange, self._fill_data)
         e._src = bridge
         e._queue = []
@@ -157,35 +185,64 @@ class ConnectedRate:
         e._ev('connected rate exchange started (11.6)')
         e._ev(f'connected rate local MP: {local}')
 
-    def _raise_to_measured(self, local):
-        """An exchange restates what we can receive. If the TRN measured before the first MP capped that offer, offer
-        instead what data mode now measures (the latest B1), never above the uncapped offer and never lower than
-        the current one: an early TRN read 1.5-5x worse than B1 on Astound (2026-11-25) and the cap otherwise held
-        the whole call (B1 0.00037 at 26400 after an exchange)."""
+    def _offer_measured(self, local, named=False, asked=0):
+        """An exchange restates what we can receive: the rate in use, or more if the line was measured to carry it.
+
+        Not the offer from before the call. A TRN read 1.5-5x worse than B1 on Astound (2026-11-25), and its cap held
+        the whole call (B1 0.00037 at 26400 after an exchange). And one that was not capped still says 33600 when the
+        line has since shown that it carries 28800: the far end takes it at its word, whoever asked for the exchange.
+        ``named``: the exchange asks for given rates, which the offer has to have room for; it is raised, not cut.
+        ``asked``: the receive rate our own request names. Whoever asks has weighed what the line carries (v34_auto_rate)."""
+        e = self.engine
+        key = 'max_a2c' if self.role == 'call' else 'max_c2a'
+        offered = local[key]
+        # What we receive at now needs no evidence: an earlier exchange may have raised it past the TRN's cap, and a
+        # step down from there has to fit in the offer (v34_negotiation.directional_offer).
+        now = (getattr(e.negotiated.rx, 'rate', 0) or 0) // 2400 or offered
+        units, source = self._measured_units()
+        if asked // 2400 > units:
+            units, source = asked // 2400, 'our own request'
+        new = max(now, min(receive_ceiling(e, offered), units), offered if named else 0)
+        if new != offered:
+            e._ev(f'connected rate offer: receive {new * 2400} bit/s from {source}, was {offered * 2400}')
+        local[key] = new
+
+    def _measured_units(self):
+        """(the receive rate in units of 2400 bit/s that the next B1 can be expected to carry, what says so); 0 when
+        nothing does.
+
+        Once data mode has been measured for a while (v34_auto_rate), that replaces the one short B1, and by the worst
+        of it, not the best; damaged frames say the line has nothing to spare. And only while a failed B1 can still be
+        paid for with a retrain: Level 29 (2026-12-24) asked for an exchange, we raised 31200 to 33600, its B1 failed,
+        and after two retrains the next raise ended a call that was running well at 28800."""
         import v34_rate_select
         e = self.engine
-        # Never above what this modem was configured to offer; the probe and TRN caps only lowered it.
-        # A failed exchange's temporary directional offer can carry into the retrain it falls back to, and the
-        # TRN cap there then records that as the uncapped figure; the configured rate is the real ceiling.
-        ceiling = max(getattr(e, '_trn_cap_ceiling', 0) or 0, (getattr(e, 'data_rate', 0) or 0) // 2400)
-        if not ceiling:
-            return
-        key = 'max_a2c' if self.role == 'call' else 'max_c2a'
+        if not getattr(e, '_retrain_left', lambda: True)():
+            return 0, 'the rate in use (no retrain left)'
+        if getattr(e, '_rate_held', lambda: False)():
+            return 0, 'the rate in use (a higher one was given up a short while ago)'
         nmse = (getattr(e, 'rx_qualification', None) or {}).get('held_out_nmse')
-        units = v34_rate_select.units_supported_by_b1(nmse, e.negotiated.rx.baud)
-        source = f'the latest B1 (NMSE {nmse:.3g})' if nmse is not None else 'B1'
-        # The rate ladder's data-mode measure (v34_auto_rate), when it is what asked for this exchange: a line that
-        # recovered after a retrain under noise measures better than that retrain's B1 did.
-        measured = getattr(e, '_measured_rx_units', None)
-        e._measured_rx_units = None              # one exchange's evidence, not a standing offer
-        if measured and measured > units:
-            units, source = int(measured), 'the data-mode decision error'
-        if units > local[key]:
-            new = min(int(ceiling), units)
-            if new > local[key]:
-                e._ev(f'connected rate offer: receive {new * 2400} bit/s from {source}, '
-                      f'was {local[key] * 2400} from the TRN')
-                local[key] = new
+        source = f'the latest B1 (NMSE {nmse:.3g})' if nmse is not None else 'the rate in use (no B1)'
+        data = getattr(e, '_data_measure', None)
+        if data is not None:
+            if data.damaged:
+                return 0, 'the rate in use (damaged frames)'
+            if not math.isfinite(data.nmse):
+                return 0, 'the rate in use (the line is to be measured again)'
+            nmse = data.expected_b1(e)
+            source = f'data mode (NMSE {data.nmse:.3g}, B1 expected at {nmse:.3g})'
+        return v34_rate_select.units_supported_by_b1(nmse, e.negotiated.rx.baud), source
+
+    def _learn_shortfall(self):
+        """B1 has been read, qualified or not: how much worse than data mode was just before (DataMeasure)?"""
+        e = self.engine
+        data, began = self._before
+        b1 = (getattr(e, 'rx_qualification', None) or {}).get('held_out_nmse')
+        if data is None or not b1 or not math.isfinite(b1) or not 0 < data.nmse < math.inf:
+            return
+        if any(start + length > began for start, length in getattr(e, '_concealed', ())):
+            return                               # audio lost on the way says nothing about the next exchange
+        e._b1_shortfall = max(1.0, b1 / data.nmse)
 
     def _fill_data(self, qam, exchange):
         e = self.engine
@@ -294,18 +351,24 @@ class ConnectedRate:
         # Do not turn an 11.6 failure into terminal startup failure.
         self.phase = 'failed'
         if self.exchange is not None:
-            self.exchange.failed = reason
+            with self._shared():
+                self.exchange.failed = reason
         self.engine._rate_retrain_reason = reason
         # A cleardown (11.7) ends the call; it is not a reason to retrain. That includes its bounded timeout.
         self.engine._rate_cleardown = bool(self.exchange is not None and self.exchange.cleardown)
         self.engine.failed_reason = None
         return True
 
-    def poll(self):
-        with getattr(self.engine, '_tx_lock', nullcontext()):
-            return self._poll()
+    def _shared(self):
+        """The transmit lock, for what the sender uses too: the exchange, and where the engine transmits from.
 
-    def _poll(self):
+        Not for the receiver's own work. Held over a whole poll it kept the sender waiting for the search for S-bar and
+        the symbols that had piled up since: at every exchange packets left 18 to 43 ms late. On Level 29 (2026-12-24)
+        the audio reached the far end 50 ms later from then on; it lost our signal in mid exchange and retrained."""
+        return getattr(self.engine, '_tx_lock', None) or nullcontext()
+
+    def poll(self):
+        """Receive what has arrived. True while the exchange has the receiver."""
         e, eq = self.engine, self.eq
         if self.phase not in ('idle', 'await_s'):
             update_data_baseband(e, eq.R, self.source)
@@ -316,10 +379,11 @@ class ConnectedRate:
                 self.stop, self.origin = sbar - 128, sbar + 16
                 if self.stop < eq.k:
                     return self._failed('connected-rate S was detected after data consumed its boundary')
-                if self.exchange is None:
-                    self._start(False)
-                self.exchange.receive_s()
-                self.phase = 'drain'
+                with self._shared():
+                    if self.exchange is None:
+                        self._start(False)
+                    self.exchange.receive_s()
+                    self.phase = 'drain'
                 e._ev(f'connected rate S-bar at symbol {sbar}, fit {score:.6g}')
         if self.exchange is not None and self.exchange.failed:
             return self._failed(self.exchange.failed)
@@ -333,7 +397,9 @@ class ConnectedRate:
             with cap.phase('phase4') if cap is not None else nullcontext():
                 while eq.k < eq.available():
                     y = eq.step(decide=v34_rx.decide4)
-                    events = self.exchange.feed_rotation(tx.rotation_of(v34_rx.decide4(y)))
+                    rotation = tx.rotation_of(v34_rx.decide4(y))
+                    with self._shared():
+                        events = self.exchange.feed_rotation(rotation)
                     self.mp_spans.extend(dict(start_bit=event['start'], end_bit=event['end'], fields=event['mp'])
                         for event in events if event['kind'] == 'mp')
                     if not getattr(self, '_peer_mp_logged', True):
@@ -358,18 +424,22 @@ class ConnectedRate:
                         self.phase = 'b1'
                         break
         if self.phase == 'b1':
-            # Staged like the startup data path: one bounded qualification stage per poll. poll() holds the engine's
-            # _tx_lock, and the whole search run at once blocked the transmit thread right as our own B1 went out
-            # (live Astound 2026-11-25: 128-202 ms holes in our TX stream at every exchange; Astound rejected B1).
+            # Staged like the startup data path: one bounded qualification stage per poll, and without the transmit
+            # lock. The whole search run at once under it blocked the sender right as our own B1 went out (live Astound
+            # 2026-11-25: 128-202 ms holes in our TX stream at every exchange; Astound rejected B1).
             if v34_receive.initialize(e, eq, 'answer' if self.role == 'call' else 'call', eq.R.baud,
                                       capture_budget=v34_receive.configured_b1_capture_budget(),
                                       staged=os.environ.get('V34_B1_QUALIFY_STAGED', '1') != '0'):
-                self.exchange.receive_b1(qualified=True)
+                self._learn_shortfall()
+                with self._shared():
+                    self.exchange.receive_b1(qualified=True)
                 KnownSignalEcho.attach(e, eq, self.source)
                 self.phase = 'ready'
             elif getattr(e, 'failed_reason', None):
                 reason = e.failed_reason
-                self.exchange.receive_b1(qualified=False)
+                self._learn_shortfall()
+                with self._shared():
+                    self.exchange.receive_b1(qualified=False)
                 return self._failed(reason)
         if self.phase == 'ready' and self.exchange.tx_ready:
             p = self.exchange.negotiated
@@ -388,9 +458,10 @@ class ConnectedRate:
             e._ev(f'connected rate exchange complete: tx={p.tx.rate} rx={p.rx.rate} '
                   f'(our B1 transmitter built in {getattr(self.exchange, "b1_build_ms", float("nan")):.1f} ms, '
                   f'{getattr(self.exchange, "b1_power_source", "?")} power)')
-            self.exchange = None
-            self.phase = 'idle'
-            self.stop = self.origin = None
+            with self._shared():                         # the next request may come from another thread
+                self.exchange = None
+                self.phase = 'idle'
+                self.stop = self.origin = None
             self._guard()
             return False
         if self.phase == 'mp':

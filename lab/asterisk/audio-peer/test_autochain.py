@@ -1185,19 +1185,22 @@ class AnswerSideLowSpeedTests(unittest.TestCase):
     def test_bytes_written_before_connect_reach_a_v22_caller_once_trained(self):
         from v22 import V22Modem
 
-        chain = V8Chain(False, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21, v22_rate=1200)
-        caller = V22Modem(True, 1200, profile="v22")
-        chain.feed_bytes(b"early")
-        to_caller = bytearray()
-        for block in range(0, 25 * 8000, 160):
-            answer_pcm = struct.pack("<160h", *chain.tx_samples(160))
-            caller_pcm = struct.pack("<160h", *caller.tx_samples(160)) if chain.kind == "v22" else bytes(320)
-            to_caller.extend(caller.feed_pcm(answer_pcm))
-            chain.feed_pcm(caller_pcm)
-            if b"early" in to_caller:
-                break
-        self.assertEqual(chain.kind, "v22")
-        self.assertIn(b"early", to_caller)
+        for rate in (1200, 2400):
+            with self.subTest(rate=rate):
+                chain = V8Chain(False, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22 | V8_MOD_V21, v22_rate=rate)
+                caller = V22Modem(True, 1200, profile="v22")
+                chain.feed_bytes(b"early")
+                to_caller = bytearray()
+                for block in range(0, 25 * 8000, 160):
+                    answer_pcm = struct.pack("<160h", *chain.tx_samples(160))
+                    caller_pcm = struct.pack("<160h", *caller.tx_samples(160)) if chain.kind == "v22" else bytes(320)
+                    to_caller.extend(caller.feed_pcm(answer_pcm))
+                    chain.feed_pcm(caller_pcm)
+                    if b"early" in to_caller and chain.is_settled():
+                        break
+                self.assertEqual(chain.kind, "v22")
+                self.assertIn(b"early", to_caller)
+                self.assertTrue(chain.is_settled())
 
     def test_answerer_without_300_in_range_keeps_v22_for_a_bell103_caller(self):
         from bell103_engine import Bell103Engine

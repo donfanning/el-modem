@@ -115,6 +115,7 @@ class TrellisDetector:
         self.trace = [] if trace else None  # opt-in; retained even after flush
         self.metric_offset = 0.0
         self.erased_intervals=0
+        self.heard = None                   # deque of (interval, y0, y1) before decisions, for pcm_slip.FrameSync
         self.h = list(precoder) if precoder is not None else [0j]*3
         self.x_hist = list(x_hist) if x_hist is not None else [0j]*3
         self.w, self.nonlinear, self.energy = w, nonlinear, energy
@@ -244,6 +245,8 @@ class TrellisDetector:
             h['metric_before'] = metric_before
             h['metric_after'] = new.copy()
         self.hist.append(h)
+        if self.heard is not None and not erasure:
+            self.heard.append((interval, y0, y1))
         if self.trace is not None:
             self.trace.append(dict(h, branch_cost=cost.copy(), observation_branch_cost=observation_cost,
                 parity_choice=par0.copy(),
@@ -288,6 +291,7 @@ class TrellisDetector:
                 wave1=complex(pairs[j,1]),delta0=deltas[j,0],delta1=deltas[j,1],
                 interval=interval,native_indices=indices[j],erasure=False)
             self.hist.append(h)
+            if self.heard is not None:self.heard.append((interval,ys[j,0],ys[j,1]))
             self._native_previous[interval%len(self._native_previous)]=prevs[j]
             if len(self.hist)>self.depth:self._decide()
         self.metric=metric
@@ -306,6 +310,7 @@ class TrellisDetector:
             h['metric_before']=metric_before
             h['metric_after']=new.copy()
         self.hist.append(h)
+        if self.heard is not None and not erasure:self.heard.append((interval,ys[0],ys[1]))
         self._native_previous[interval%len(self._native_previous)]=prev
         if self.trace is not None:
             self.trace.append(dict(h,branch_cost=cost.copy(),parity_choice=parity.copy(),

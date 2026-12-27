@@ -2312,6 +2312,9 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
 
         def run_arm(*, law, gap, recovery):
             env = {
+                # what the program ships for a gap (packaging/native_runtime.py); V34_GAP_RECOVERY is an opt-in on top
+                "V34_SURVIVOR_STATE_SYNC": "1",
+                "V34_L2_GUARD": "1",
                 "V34_GAP_RECOVERY": "1" if recovery else "0",
                 "V34_GAP_FEEDBACK": "0",
                 "V34_GAP_TRELLIS_ERASURE": "0",
@@ -2395,13 +2398,13 @@ class AnalogueCallerPhase2RecoveryTests(unittest.TestCase):
                 self.assertEqual(baseline["gap_sample"],
                                  baseline["lapm_connected_sample"]
                                  + gap_after_lapm_samples)
-                # Without the transport recovery this gap used to corrupt LAPM (FCS errors, short payload).
-                # Since 2026-11-27 the receiver's input guard arms with a real reference and holds on the gap
-                # from the measured training floor (v34_rx.InputPowerGuard.use_edge_band), so the payload now
-                # survives even here; the recovered arm below still pins the transport erasure path.
-                # Measured 2026-11-27, input guard on vs off: PCMU baseline 0 vs 44 FCS errors, PCMA 4 vs 54.
+                # The shipped settings carry the payload over the gap without the transport recovery. With them off too
+                # it was luck: moved to 7 places 0-260 ms apart, in both laws, the gap ended the data in 8 of 14 calls
+                # (2026-12-24, before and after the B1 taps of the TRN, at different places); with them in none.
                 self.assertEqual(baseline["link_states"], ("lapm", "lapm"))
                 self.assertLess(baseline["stats"][0]["fcs_errors"], 10, baseline["trace"][-12:])
+                self.assertEqual((baseline["caller_rx"], baseline["answerer_rx"]),
+                                 (answer_payload, caller_payload))
 
                 self.assertEqual((recovered["caller_rx"],
                                   recovered["answerer_rx"]),

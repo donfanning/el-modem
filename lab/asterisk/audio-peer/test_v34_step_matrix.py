@@ -75,6 +75,45 @@ class RepairedStepTests(unittest.TestCase):
                     r = matrix.run(matrix.Cell(role, 'reverse', ((0.0, step),), 'data', 'fast', 0))
                     self.assertEqual((r['verdict'], r['retrains'], r['no_wrong_bytes']), ('ok', 0, True), r.get('end'))
 
+    def test_steps_of_whole_symbols_are_repaired_without_a_retrain(self):
+        # 10 ms is a whole number of symbols at 2400 and 3000 baud, 50 or 70 ms at 3200. The far end of a step
+        # decided every symbol right and framed none, for 4.5 s; we took 4 s to find our own moved echo. Three steps
+        # 12 s apart ended an idle call, whose retrain allowance does not renew.
+        thrice = ((0.0, 160), (12.0, 160), (24.0, 160))
+        for cell in (matrix.Cell('call', 'forward', thrice, 'data', 'dense', 2),
+                     matrix.Cell('answer', 'forward', thrice, 'data', 'dense', 2),
+                     matrix.Cell('answer', 'reverse', ((0.0, -160),), 'data', '3000'),
+                     matrix.Cell('call', 'reverse', ((0.0, 560),), 'data', '3200')):
+            with self.subTest(cell=cell.name):
+                r = matrix.run(cell)
+                self.assertEqual((r['verdict'], r['retrains'], r['far_retrains'], r['no_wrong_bytes']),
+                                 ('ok', 0, 0, True), r.get('end'))
+
+    def test_our_echo_moving_between_mp_and_b1_does_not_cost_the_start(self):
+        # B1 was read over the misplaced echo, 0.6 s after it moved, and failed: a full retrain at the very start.
+        for role in ('call', 'answer'):
+            for kind in ('forward', 'echo'):
+                with self.subTest(role=role, kind=kind):
+                    r = matrix.run(matrix.Cell(role, kind, ((0.0, 160),), 'before-e', 'dense'))
+                    self.assertEqual((r['verdict'], r['retrains'], r['far_retrains'], r['no_wrong_bytes']),
+                                     ('ok', 0, 0, True), r.get('end'))
+
+
+class StartTests(unittest.TestCase):
+    def test_the_caller_starts_at_31200_without_a_retrain(self):
+        # B1 failed on this clean line in most starts: the caller's equalizer brought too much noise of its own to it
+        for seed in (1, 2, 4):
+            with self.subTest(seed=seed):
+                r = matrix.run(matrix.Cell('call', 'none', (), 'data', '31200@3429', seed=seed), after=9.0)
+                self.assertEqual((r['verdict'], r['retrains'], r['rx_rate']), ('ok', 0, 31200), r.get('end'))
+
+    def test_the_answerer_starts_over_a_long_round_trip_with_an_echo(self):
+        # it took the echo of its own S for the caller's above 0.45 s
+        for echo in (-25., -45.):
+            with self.subTest(echo=echo):
+                r = matrix.run(matrix.Cell('answer', 'none', (), 'data', '33600@3429', delay=2500, echo_db=echo), after=5.0)
+                self.assertEqual((r['verdict'], r['retrains']), ('ok', 0), r.get('end'))
+
 
 class AnsweringSideTests(unittest.TestCase):
     """Cells that caught caller and B1 changes costing our own answering side (2026-12-19, both reverted)."""

@@ -42,12 +42,15 @@ def loop(seconds=16.0, switch_stage=None, delay_ms=25.0, rate=4800):
     return call, ans, switched_at, reached
 
 
-def peer_retrain_loop(switch_stage, delay_ms, seconds=40.0, rate=33600, syms=(3429,)):
-    """Caller <-> answerer over a delay line; when the caller reaches `switch_stage`, the answerer abandons the
-    exchange and initiates a retrain (11.5.2.1) from a fresh core with the retained INFO0c, as a real peer does. Its
+def peer_retrain_loop(switch_stage, delay_ms, seconds=40.0, rate=33600, syms=(3429,), prepare=None):
+    """Caller <-> answerer over a delay line; when the caller reaches `switch_stage` (or this, called with it, says so),
+    the answerer abandons the exchange and initiates a retrain (11.5.2.1) from a fresh core with the retained INFO0c, as a real peer does. Its
     audio still in flight is dropped: it never sent MP/MP' or E."""
     call = v34_call.V34Caller(symbol_rates=list(syms), data_rate=rate)
     ans = v34_ans.V34Answerer(symbol_rates=list(syms), data_rate=rate)
+    if prepare is not None:
+        prepare(call)
+    due = switch_stage if callable(switch_stage) else lambda c: c.stage == switch_stage
     d = int(delay_ms * 8)
     to_ans, to_call = [np.zeros(d)], [np.zeros(d)]
     retrained = False
@@ -60,7 +63,7 @@ def peer_retrain_loop(switch_stage, delay_ms, seconds=40.0, rate=33600, syms=(34
         to_call = [np.concatenate(to_call)[160:]]
         call.rx(xc)
         ans.rx(xa)
-        if not retrained and call.stage == switch_stage:
+        if not retrained and due(call):
             info0c = ans.info0c
             ans = v34_ans.V34Answerer(symbol_rates=list(syms), data_rate=rate)
             ans.begin_retrain(info0c)
@@ -84,6 +87,21 @@ class LongDelayPeerRetrainTests(unittest.TestCase):
                 self.assertEqual((call.stage, ans.stage), ("data", "data"), stage)
                 self.assertAlmostEqual(call.rtd_samples, 1360 * 8, delta=80)
                 self.assertEqual(call.data_rate, 33600)
+
+
+class HalfObservedTrnTests(unittest.TestCase):
+    def test_the_next_trn_is_observed_from_its_start(self):
+        # Echo cancellation and prediction copy the equalizer 1024 symbols into the TRN; the copy of the TRN given up
+        # was compared with the next one's equalizer: "frozen TRN observation lost symbol alignment"
+        from v34_receive_dsp import ReceiveDsp
+        midway = lambda call: getattr(call, "_p4rcv", None) is not None and len(call._p4rcv.idx) >= 1150
+        for option in ("cancel", "predictive"):
+            with self.subTest(option=option):
+                call, ans, retrained = peer_retrain_loop(midway, delay_ms=680,
+                                                         prepare=lambda c: ReceiveDsp(c, **{option: True}))
+                self.assertTrue(retrained)
+                self.assertEqual(call._phase_retrains, 1)
+                self.assertEqual((call.stage, ans.stage), ("data", "data"))
 
 
 class LoopbackTests(unittest.TestCase):
@@ -232,6 +250,44 @@ class AfterETests(unittest.TestCase):
     def test_broadband_signal_does_not_trigger(self):
         with patch.dict(os.environ, {"V34_RETRAIN_AFTER_E": "1"}):
             self.assertFalse(self.caller(0.06)._phase_retrain_due())
+
+    def test_the_next_training_gets_its_own_clock_fit(self):
+        # the caller stays the same object; the fit of the TRN given up kept the next from being made and was applied
+        from v34_receive_dsp import ReceiveDsp
+        with patch.dict(os.environ, {"V34_RETRAIN_AFTER_E": "1"}):
+            call = self.caller()
+            dsp = ReceiveDsp(call, cancel=False, trn_clock=True)
+            old = dsp.clock
+            old.model, old.taps, old.applied = dict(accepted=True, offset_samples=.7), np.ones(24), True
+            old.rows.append({})
+            dsp._clock_logged = True
+            self.assertTrue(call._phase_retrain_due())
+            call.info1a = dict(power_min=0, power_extra=0, md_len=0, hi_carrier=1, preemph=6, max_rate=14, sym_ans=5,
+                               sym_call=5, freq_offset=0)
+            self.assertTrue(call._setup_phase3())
+        self.assertIs(call.receive_dsp, dsp)
+        self.assertIsNone(dsp.clock.model)
+        self.assertIsNone(dsp.clock.taps)
+        self.assertFalse(dsp.clock.applied)
+        self.assertEqual(len(dsp.clock.rows), 0)
+        self.assertFalse(dsp._clock_logged)
+
+    def test_a_power_reduction_is_from_nominal_each_time(self):
+        # V.34 10.1.2: nominal again on a return to before L1/L2; the next INFO1a then asks anew. 3 dB twice made 6
+        info1a = dict(power_min=3, power_extra=0, md_len=0, hi_carrier=1, preemph=6, max_rate=14, sym_ans=5, sym_call=5,
+                      freq_offset=0)
+        with patch.dict(os.environ, {"V34_RETRAIN_AFTER_E": "1"}):
+            call = self.caller()
+            nominal = call.rms, call.amp
+            for reduction in (3, 3, 0):
+                call.info1a = dict(info1a, power_min=reduction)
+                self.assertTrue(call._setup_phase3())
+                self.assertAlmostEqual(20 * np.log10(nominal[0] / call.rms), reduction)
+                self.assertAlmostEqual(call.amp, call.rms * 2 ** .5)
+                call._phase_retrains = 0
+                call.stage, call.e_sent, call._rx_b1 = "data", True, None
+                self.assertTrue(call._phase_retrain_due())
+                self.assertEqual((call.rms, call.amp), nominal)          # tone B, INFO0c and the probe
 
     def test_bounded_and_switchable(self):
         with patch.dict(os.environ, {"V34_RETRAIN_AFTER_E": "1"}):

@@ -11,6 +11,7 @@ single-line modem this project is building.
 import logging
 import math
 import os
+import re
 import socket
 import sys
 import threading
@@ -19,7 +20,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
-from sip_uas import header_tag, parse_cseq, parse_message, parse_remote_audio
+from sip_uas import (contact_uri, header_tag, in_dialog_request, parse_cseq, parse_message, parse_remote_audio,
+                     record_routes, top_via)
 from udp_reset import no_udp_reset
 
 logger = logging.getLogger(__name__)
@@ -43,14 +45,21 @@ class _Dialog:
     uri: str = ""                                       # the INVITE's Request-URI and To; a CANCEL repeats it
     from_uri: str = ""
     remote_target: str = ""                             # the answer's Contact: in-dialog requests go to it (12.1.2)
+    routes: tuple[str, ...] = ()                        # the answer's proxies, ours first (12.1.2)
+    ack_branch: str = ""                                # the ACK of the 2xx: a transaction of its own (13.2.2.4)
 
+    def answered_by(self, headers: dict[str, str]) -> None:
+        """Take the far end's side of the dialog from its 2xx."""
+        self.to_header = headers.get("to", "")
+        self.remote_target = contact_uri(headers)
+        self.routes = tuple(reversed(record_routes(headers)))
+        self.ack_branch = "z9hG4bK" + uuid.uuid4().hex
 
-def _contact_uri(headers: dict[str, str]) -> str:
-    """The URI of a Contact header ("<sip:...>;params" or a bare URI), or ""."""
-    value = (headers.get("contact") or headers.get("m") or "").strip()
-    if "<" in value and ">" in value:
-        return value[value.index("<") + 1:value.index(">")].strip()
-    return value.split(";", 1)[0].strip()
+    def ended_by(self, headers: dict[str, str]) -> bool:
+        """Whether a BYE belongs to this dialog: the Call-ID and both tags (12.2.2)."""
+        return (headers.get("call-id") == self.call_id
+                and header_tag(headers.get("to", "")) == self.from_tag
+                and header_tag(headers.get("from", "")) == header_tag(self.to_header))
 
 
 # RFC 3261 17.1.2.2: a non-INVITE client transaction (our BYE) retransmits at T1, doubling up to T2, and gives up
@@ -58,6 +67,19 @@ def _contact_uri(headers: dict[str, str]) -> str:
 SIP_T1 = 0.5
 SIP_T2 = 4.0
 SIP_TIMER_F = 64 * SIP_T1
+
+
+def q850_cause(reason: str) -> int | None:
+    """The ISDN cause in a SIP Reason header (RFC 3326): ``SIP;cause=603, Q.850;text="Network, busy";cause=17`` -> 17.
+    Several protocols and any order of parameters are allowed; quoted text may hold every delimiter."""
+    bare = re.sub(r'"(?:\\.|[^"\\])*"', '""', reason)
+    for value in bare.split(","):
+        protocol, *parameters = (part.strip() for part in value.split(";"))
+        if protocol.lower() == "q.850":
+            for name, _, number in (part.partition("=") for part in parameters):
+                if name.strip().lower() == "cause" and re.fullmatch(r"[0-9]{1,3}", number.strip()):
+                    return int(number)
+    return None
 
 
 class SipOriginateCall:
@@ -108,7 +130,7 @@ class SipOriginateCall:
         # end's BYE was answered. After a CANCEL it means the INVITE got its final response (or Timer F ran out), and
         # that an answer which crossed the CANCEL has been hung up.
         self.cleared = threading.Event()
-        self._bye: tuple[bytes, str, int, float] | None = None   # (request, call-id, cseq, sent at) awaiting a response
+        self._bye: tuple[bytes, tuple, float] | None = None      # (request, transaction, sent at) awaiting a response
         self._cancel: tuple[bytes, float] | None = None    # (request, sent at): the INVITE's final response is due
         self.bye_result: str | None = None                 # final status of our BYE, or "timeout"
 
@@ -183,6 +205,7 @@ class SipOriginateCall:
             sock.close()
             return
         challenged = False
+        rang = False                                       # 180: the far end's line is free (183 may be an announcement)
         heard, unread = False, None
         first_deadline = time.monotonic() + 8.0            # no reply at all to the INVITE in this time: no line
 
@@ -241,6 +264,7 @@ class SipOriginateCall:
                             (self.target_host, self.target_port))
                     continue
                 if code.startswith("1"):
+                    rang = rang or code == "180"
                     if "tag=" in to_header:
                         dialog.to_header = to_header
                     continue
@@ -253,10 +277,9 @@ class SipOriginateCall:
                             if self._finished:                 # hung up after reading it: _finish_cancel takes it
                                 unread = data
                                 return
-                            dialog.to_header = to_header
-                            dialog.remote_target = _contact_uri(headers)
+                            dialog.answered_by(headers)
                             self._answered = True
-                            self._send_ack(sock, dialog, with_route=False)
+                            self._send_ack(sock, dialog, with_route=True)
                         self.hangup()
                         self.on_failed("sip g711 codec mismatch")
                         _sip_trace("failed", reason="g711_codec_mismatch")
@@ -266,12 +289,11 @@ class SipOriginateCall:
                         if self._finished:                     # hung up after reading it: _finish_cancel takes it
                             unread = data
                             return
-                        dialog.to_header = to_header
-                        dialog.remote_target = _contact_uri(headers)
+                        dialog.answered_by(headers)
                         # Publish answer state before ACK becomes visible to a
                         # peer/control thread; hangup must then choose BYE.
                         self._answered = True
-                        self._send_ack(sock, dialog, with_route=False)
+                        self._send_ack(sock, dialog, with_route=True)
                         if self._finished:                     # hung up during the ACK: hangup() sent the BYE
                             return
                     self.on_connected(remote_addr or (self.target_host, self.target_port))
@@ -286,7 +308,9 @@ class SipOriginateCall:
                 if "tag=" in to_header:
                     dialog.to_header = to_header
                 self._send_ack(sock, dialog, with_route=False)
-                self.on_failed(f"sip {code}")
+                cause = q850_cause(headers.get("reason", ""))
+                self.on_failed(f"sip {code}" + (f" cause {cause}" if cause is not None else "")
+                               + (" after ringing" if rang else ""))
                 _sip_trace("failed", reason=f"sip_{code}")
                 return
             if not heard:
@@ -320,11 +344,15 @@ class SipOriginateCall:
 
     def _send_ack(self, sock: socket.socket, dialog: _Dialog, with_route: bool) -> None:
         local_port = sock.getsockname()[1]
-        # A 2xx's ACK goes to the answer's Contact; a non-2xx's ACK repeats the INVITE's Request-URI (17.1.1.3).
-        target = dialog.remote_target or dialog.uri or f"sip:{self.target_host}"
+        # A 2xx's ACK goes to the answer's Contact, as a transaction of its own; a non-2xx's ACK repeats the INVITE's
+        # Request-URI and branch (17.1.1.3).
+        branch = dialog.ack_branch if with_route else dialog.invite_branch
+        target, route = in_dialog_request(dialog.remote_target or dialog.uri or f"sip:{self.target_host}",
+                                          dialog.routes if with_route else ())
         ack = (
             f"ACK {target} SIP/2.0\r\n"
-            f"Via: SIP/2.0/UDP {self.host}:{local_port};branch={dialog.invite_branch};rport\r\n"
+            f"Via: SIP/2.0/UDP {self.host}:{local_port};branch={branch};rport\r\n"
+            f"{route}"
             f"From: <{dialog.from_uri}>;tag={dialog.from_tag}\r\n"
             f"To: {dialog.to_header}\r\n"
             f"Call-ID: {dialog.call_id}\r\n"
@@ -357,7 +385,7 @@ class SipOriginateCall:
                     resend = not self._finished
                     if resend:
                         try:
-                            self._send_ack(sock, dialog, with_route=False)
+                            self._send_ack(sock, dialog, with_route=True)
                         except OSError as exc:
                             # Keep listening: the next retransmission gets another try,
                             # and the far end's BYE must still be heard.
@@ -367,8 +395,10 @@ class SipOriginateCall:
                     _sip_trace("ack_resent")
                 continue
             method = request_line.split(" ", 1)[0].upper()
-            if method == "BYE":
-                self._send_stateless_ok(sock, source, headers)
+            if method == "BYE" and not dialog.ended_by(headers):
+                self._send_stateless(sock, source, headers, "481 Call/Transaction Does Not Exist")
+            elif method == "BYE":
+                self._send_stateless(sock, source, headers)
                 with self._lock:
                     if self._finished:
                         if self._bye is not None and self.bye_result is None:
@@ -398,12 +428,9 @@ class SipOriginateCall:
             bye = self._bye
         if bye is None or not first.upper().startswith("SIP/2.0"):
             return False
-        _request, call_id, cseq, _sent = bye
         parts = first.split()
         code = parts[1] if len(parts) > 1 else ""
-        cseq_header = headers.get("cseq", "").split()
-        if (headers.get("call-id") == call_id and len(cseq_header) == 2 and cseq_header[1].upper() == "BYE"
-                and cseq_header[0] == str(cseq) and code[:1] in "23456"):
+        if (top_via(headers), parse_cseq(headers.get("cseq", ""))) == bye[1] and code[:1] in "23456" and code:
             self.bye_result = code
             _sip_trace("bye_final", status=code)
             return True
@@ -445,12 +472,13 @@ class SipOriginateCall:
                 confirmed = True
             elif cseq[1].upper() == "INVITE":
                 _sip_trace("cancel_final", status=fields[1])
-                if "tag=" in headers.get("to", ""):
+                answered = fields[1].startswith("2")
+                if answered:
+                    dialog.answered_by(headers)
+                elif "tag=" in headers.get("to", ""):
                     dialog.to_header = headers["to"]
-                if fields[1].startswith("2"):
-                    dialog.remote_target = _contact_uri(headers)
-                self._send_ack(sock, dialog, with_route=False)
-                if fields[1].startswith("2"):
+                self._send_ack(sock, dialog, with_route=answered)
+                if answered:
                     with self._lock:
                         self._send_bye(sock, dialog)
                 return
@@ -460,16 +488,19 @@ class SipOriginateCall:
         """Send the BYE; _finish_bye then retransmits it and takes its final response. Caller holds the lock."""
         dialog.cseq += 1
         branch = "z9hG4bK" + uuid.uuid4().hex
+        target, route = in_dialog_request(dialog.remote_target or dialog.uri or f"sip:{self.target_host}",
+                                          dialog.routes)
         request = (
-            f"BYE {dialog.remote_target or dialog.uri or 'sip:' + self.target_host} SIP/2.0\r\n"
+            f"BYE {target} SIP/2.0\r\n"
             f"Via: SIP/2.0/UDP {self.host}:{sock.getsockname()[1]};branch={branch};rport\r\n"
+            f"{route}"
             f"From: <{dialog.from_uri}>;tag={dialog.from_tag}\r\n"
             f"To: {dialog.to_header}\r\n"
             f"Call-ID: {dialog.call_id}\r\n"
             f"CSeq: {dialog.cseq} BYE\r\n"
             "Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
         ).encode()
-        self._bye = (request, dialog.call_id, dialog.cseq, time.monotonic())
+        self._bye = (request, (top_via(parse_message(request)[1]), (str(dialog.cseq), "BYE")), time.monotonic())
         try:
             sock.sendto(request, (self.target_host, self.target_port))
         except OSError:
@@ -478,10 +509,10 @@ class SipOriginateCall:
     def _finish_bye(self, sock: socket.socket) -> None:
         """Run the BYE that hangup() sent as a non-INVITE client transaction on this call's own socket."""
         with self._lock:
-            bye = self._bye
-        if bye is None or self.bye_result is not None:
+            bye, dialog = self._bye, self._dialog
+        if bye is None or dialog is None or self.bye_result is not None:
             return
-        request, call_id, cseq, start = bye                 # timers run from the BYE's own transmission
+        request, _transaction, start = bye                  # timers run from the BYE's own transmission
         interval = SIP_T1
         resend_at = start + interval
         while True:
@@ -506,25 +537,25 @@ class SipOriginateCall:
                 self.bye_result = "socket closed"
                 return
             first, headers, _ = parse_message(data)
-            if headers.get("call-id") != call_id:
+            if headers.get("call-id") != dialog.call_id:
                 continue
             if self._bye_final(first, headers):
                 return
             if first.upper().startswith("SIP/2.0"):
                 continue
             if first.split(" ", 1)[0].upper() == "BYE":          # the far end hung up as well: the dialog is over
-                self._send_stateless_ok(sock, source, headers)
+                if not dialog.ended_by(headers):
+                    self._send_stateless(sock, source, headers, "481 Call/Transaction Does Not Exist")
+                    continue
+                self._send_stateless(sock, source, headers)
                 self.bye_result = "crossed"
                 return
 
-    def _send_stateless_ok(
-        self,
-        sock: socket.socket,
-        source: tuple[str, int],
-        headers: dict[str, str],
-    ) -> None:
+    @staticmethod
+    def _send_stateless(sock: socket.socket, source: tuple[str, int], headers: dict[str, str],
+                        status: str = "200 OK") -> None:
         lines = [
-            "SIP/2.0 200 OK",
+            f"SIP/2.0 {status}",
             f"Via: {headers.get('via', '')}",
             f"From: {headers.get('from', '')}",
             f"To: {headers.get('to', '')}",

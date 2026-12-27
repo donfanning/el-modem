@@ -195,9 +195,9 @@ class SessionReleaseTests(unittest.TestCase):
             session._capture = capture = PcmCapture(str(Path(root)/"call"), "test")
             session.start()
             capture.stem = Path(root)/"gone"/"call"        # its closing note cannot be written
-            with self.assertRaises(OSError):
-                session.stop()
+            session.stop()
             self.assert_released()
+            self.assertIn("recording note not written", session._capture_stats["error"])
 
     def test_sender_that_cannot_be_joined(self):
         session = self.session()

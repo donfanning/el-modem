@@ -624,23 +624,17 @@ class StartupTests(unittest.TestCase):
         only -- power_extra is what the caller's receiver can tolerate on top, so treating it as a
         further instruction would be second-guessing the peer with its own number.
         """
-        ans = v34_ans.V34Answerer(rms=1000.0)
-        before = ans.rms
-        ans.info1c = {"power_min": 4, "power_extra": 0, "blocks": []}
-        ans._ev = lambda s: None
-        ans._send_info1a = lambda: None
-        # exercise the same path _info1c takes, without needing a demodulator to have run
-        ans.rms = before
         import v34_info as vi
-        got = vi.parse_info1c(vi.build_info1c(power_min=4, power_extra=0, blocks=[]))
-        ans.info1c = got
-        red = max(0, min(7, int(got["power_min"])))
-        self.assertEqual(red, 4)
-
-        # and the reduction itself must scale rms and amp together
-        scaled = before / (10 ** (red / 20.0))
-        self.assertAlmostEqual(scaled, before / (10 ** (4 / 20.0)), places=6)
-        self.assertAlmostEqual(scaled * (2 ** 0.5), scaled * math.sqrt(2), places=9)
+        ans = v34_ans.V34Answerer(rms=1000.0)
+        ans._send_info1a = lambda: None
+        for reduction in (4, 4, 0, 7):                              # each counts from nominal, not from the last one
+            got = vi.parse_info1c(vi.build_info1c(power_min=reduction, power_extra=7, blocks=[]))
+            ans.rx_t += v34_ans.FS
+            with patch("v34_evidence.info_decoder") as decoder:
+                decoder.return_value.decode.return_value = [got]
+                ans._try_info1c()
+            self.assertAlmostEqual(20 * math.log10(1000.0 / ans.rms), reduction)
+            self.assertAlmostEqual(ans.amp, ans.rms * math.sqrt(2))
 
     def test_answerer_phase3_trains_against_the_callers_polynomial(self):
         """The answerer receives the *caller's* TRN, which clause 7 says is transmitted with GPC.

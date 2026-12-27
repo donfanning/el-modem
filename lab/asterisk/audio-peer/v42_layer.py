@@ -22,6 +22,7 @@ from __future__ import annotations
 import threading
 import math
 import os
+import re
 import time
 
 
@@ -126,6 +127,8 @@ class V42Layer:
     V42_SILENT_DETECT_BOUND_S = 4.0
     # The round trip the modulation measured, seconds, or None: seeds LAPM's adaptive T401 (V42_T401_ADAPTIVE).
     v42_rtt_hint_seconds = None
+    # The highest rate either direction can rise to during the call, bit/s, or None: it stays what it is.
+    v42_top_rate = None
     # The call's measured state (call_measurements.CallMeasurements), shared by every engine of the call, or None.
     call_measurements = None
 
@@ -139,6 +142,21 @@ class V42Layer:
         if own:
             return own
         return state.rtt_upper() if state is not None else None
+
+    def _v42_new_link(self, calling: bool, **options):
+        """A LAPM link with what the call measured, whether it is the first or takes over from a failed one."""
+        from v42_lapm import V42Link
+        return V42Link(calling, rtt_hint=self._v42_measured_rtt(), top_rate=self.v42_top_rate,
+                       receive_bit_rate=getattr(self, "v42_receive_rate", None), **options)
+
+    def _v42_replacement_link(self, calling: bool):
+        """A link that takes over from the present one, which has got no further, with the settings it was given."""
+        rate, frame_size, window, compression, xid_fallback = self._v42_params
+        old = self._v42
+        old.close()
+        return self._v42_new_link(calling, detect=False, bit_rate=rate, frame_size=frame_size, window=window,
+                                  compression=compression, xid_fallback=xid_fallback,
+                                  default_parameters=getattr(old, "_default_parameters", None))
 
     def _v42_window_seconds(self) -> float:
         """How long establishment (or re-establishment) may take: N400 + 1 rounds of the link's current T401, which
@@ -187,10 +205,13 @@ class V42Layer:
         self._v42_rx_start_stop = _StartStopTally()   # protocol-phase receive bits read as start-stop characters
         self._v42_est_expiry_base = 0   # T401 expiries before this establishment episode
         self._v42_adp_rx_index = None    # receive-stream bit index at which the peer's ADP was recognised
+        self._v42_direct_rx_index = 0       # receive-stream bit index at which a link without ODP began
         self._v42_restart_rx_index = None   # receive-stream bit index at the last physical restart
         self._v42_left_recovery = None   # peer-left evidence handed to the modulation owner for a rate exchange
         self._v42_left_recovery_taken = False
         self._v42_left_recovery_used = False
+        self._v42_adp_tail = ''          # the last received line bits, for an ADP across two groups
+        self._v42_adp_run = None         # [first, last] receive-stream index of the ADP seen last
         self._v42_lock = threading.RLock()
         self._v42_bits = 0
         self._v42_detect_deadline = 0
@@ -326,6 +347,64 @@ class V42Layer:
                                        t401_expiries=link.stats.get('t401_expiries', 0),
                                        episode=self._v42_establishment_episode)
 
+    # Two adjacent ADPs (V.42 7.2.1.2), the characters 8 to 16 marks apart, or none at all as some modems send them.
+    ADP_AGAIN = re.compile('(?:0101000101(?:1{8,16})?0110000101(?:1{8,16})?){2,}')
+    ADP_AGAIN_BITS = 2 * 2 * (10 + 16)
+
+    def _v42_adp_again(self, link, bits) -> None:
+        """A peer that sends an ADP again although our flags should have reached it does not read us.
+
+        An answerer sends its ADP until it sees our flags or our first frame (V.42 7.2.1.3). End of the Line,
+        2026-12-26: an ADP every second, flags between them, five times, then error control off for good at 7.9 s; none
+        of our four frames was answered, and the first recovery came after 33 s, with N400. In the rate exchange it
+        began itself at 8.7 s it read us again. So this is evidence as soon as it is there: first a rate exchange
+        (_v42_check), and a retrain if the ADP comes again after that. An ADP counts when it begins after our flags
+        have had their round trip; the rest of an earlier one does not. It is judged one longest frame after it began:
+        a valid frame in that time shows that the peer does read us, or that the ADP was data inside the frame (Codex,
+        2026-12-26). One that comes later still withdraws the request (_v42_adp_disproved)."""
+        effective = getattr(link, '_t401_effective_bits', None)
+        if (not callable(effective) or not self._v42_calling or self._v42_ever_established
+                or not self._v42_can_renegotiate()
+                or getattr(link, '_phase', None) != 'protocol' or link.state != 'idle'
+                or getattr(link, 'rx_frames_ok', 1) != 0
+                or self._v42_left_recovery is not None or self._v42_establishment_request is not None):
+            self._v42_adp_tail, self._v42_adp_run = '', None
+            return
+        text = self._v42_adp_tail + ''.join(map(str, bits))
+        self._v42_adp_tail = text[-2 * self.ADP_AGAIN_BITS:]        # with what lies between two bursts
+        origin = self._v42_rx_total - len(text)
+        due = None if self._v42_direct and self._v42_establishment_episode == 0 else self._v42_reply_due_rx_index(link)
+        if self._v42_direct:
+            # Flags from this link's first bit on: one T401 is the round trip and its slack. The link may be younger
+            # than the last physical restart, so the later of the two counts.
+            flags_due = self._v42_direct_rx_index + int(
+                effective() * (getattr(self, 'rx_bit_rate', None) or link.rate) / link.rate)
+            due = flags_due if due is None else max(due, flags_due)
+        for found in self.ADP_AGAIN.finditer(text):
+            first, last = origin + found.start(), origin + found.end()
+            run = self._v42_adp_run
+            # One burst, with a damaged ADP in it perhaps; a flag after the last one ended that burst (7.2.1.3).
+            if run is not None and first <= run[1] + self.ADP_AGAIN_BITS and (
+                    '01111110' not in text[max(0, run[1] - origin):found.start()]):
+                run[1] = max(run[1], last)
+            elif run is None or due is None or run[0] < due:       # one that counts is kept until it is judged
+                self._v42_adp_run = [first, last]
+        run = self._v42_adp_run
+        if run is None or due is None or run[0] < due:
+            return
+        from v42_lapm import DEFAULT_N401, FRAME_OVERHEAD_OCTETS
+        # An XID may have DEFAULT_N401 octets whatever we offered; a fifth more with every zero stuffed.
+        frame = 8 * (max(getattr(link, 'rx_n401', 0), DEFAULT_N401) + FRAME_OVERHEAD_OCTETS) * 6 // 5
+        if self._v42_rx_total - run[0] < frame:
+            return
+        self._v42_adp_run = None
+        evidence = dict(kind='adp-again', first_rx_index=run[0], due_rx_index=due, tries=getattr(link, '_tries', 0),
+                        t401_expiries=link.stats.get('t401_expiries', 0), episode=self._v42_establishment_episode)
+        if self._v42_left_recovery_used:
+            self._v42_request_physical_recovery(link, 'ADP again after a rate exchange', peer_adp_again=True)
+        else:
+            self._v42_peer_left = evidence
+
     def v42_receive_lost(self) -> str | None:
         """A reason to retrain when the receive path is decoding noise, else None (see RX_LOST_T401); once."""
         with self._v42_lock:
@@ -406,24 +485,34 @@ class V42Layer:
         if not self.v42_physical_establishment_recovery:
             self.v42_mode = 'lost'            # confirmed V.42 must never become raw data
             return True
+        self._v42_request_physical_recovery(link, 'confirmed V.42 establishment unanswered')
+        return True
+
+    def _v42_request_physical_recovery(self, link, why, **more) -> None:
+        from v42_lapm import N400
         effective = getattr(link, '_t401_effective_bits', None)
-        evidence = dict(episode=self._v42_establishment_episode,
+        self._v42_establishment_request = dict(episode=self._v42_establishment_episode,
             adp_seen=bool(getattr(link, 'adp_seen', False)),
             peer_flag_fill=bool(getattr(link, 'peer_flag_fill', False)),
             t401_expiries=link.stats.get('t401_expiries', 0),
             tries=getattr(link, '_tries', 0), n400=N400,
             t401_bits=effective() if callable(effective) else None,
             tx_line_bits=self._v42_bits, rx_frames=getattr(link, 'rx_frames_ok', 0),
-            establishment_deadline_bits=self._v42_establish_deadline)
-        self._v42_establishment_request = evidence
+            establishment_deadline_bits=self._v42_establish_deadline, **more)
         self._v42_establishment_taken = False
-        link._event('confirmed V.42 establishment unanswered; requesting physical recovery')
-        return True
+        link._event(why + '; requesting physical recovery')
+
+    def _v42_adp_disproved(self) -> bool:
+        """A valid frame arrived after a repeated ADP asked for a recovery and before the owner began it."""
+        return getattr(self._v42, 'rx_frames_ok', 0) > 0
 
     def v42_take_establishment_recovery(self) -> dict | None:
         """One owner-side handoff per exhausted establishment episode."""
         with self._v42_lock:
             if self._v42_establishment_request is None or self._v42_establishment_taken:
+                return None
+            if self._v42_establishment_request.get('peer_adp_again') and self._v42_adp_disproved():
+                self._v42_establishment_request = None
                 return None
             self._v42_establishment_taken = True
             return dict(self._v42_establishment_request)
@@ -453,6 +542,9 @@ class V42Layer:
         with self._v42_lock:
             if self._v42_left_recovery is None or self._v42_left_recovery_taken:
                 return None
+            if self._v42_left_recovery.get('kind') == 'adp-again' and self._v42_adp_disproved():
+                self._v42_left_recovery, self._v42_left_recovery_used = None, False
+                return None
             self._v42_left_recovery_taken = True
             return dict(self._v42_left_recovery)
 
@@ -463,7 +555,8 @@ class V42Layer:
         evidence = self.v42_take_peer_left_recovery()
         if evidence is None:
             return False
-        reason = 'ADP peer idles in marks while our establishment goes unanswered'
+        reason = ('the peer repeats its ADP, so it does not read us' if evidence.get('kind') == 'adp-again' else
+                  'ADP peer idles in marks while our establishment goes unanswered')
         if self.v42_rate_exchange_active():
             self._ev(f'{reason}: a rate exchange is already under way; it restarts establishment')
             return True
@@ -564,7 +657,6 @@ class V42Layer:
                   default_parameters: bool | None = None) -> None:
         """``protocol`` "lapm" is V.42 proper (ODP/ADP detection, then LAPM); "mnp" is the Annex A alternative
         procedure (MNP 2-4 class, see mnp_link.py): the originator sends its link request at once, no detection."""
-        from v42_lapm import V42Link
         from v42_detect import AdpDetector
 
         with self._v42_lock:
@@ -585,9 +677,11 @@ class V42Layer:
             self._v42_est_expiry_base = 0
             self._v42_adp_rx_index = None
             self._v42_restart_rx_index = None
+            self._v42_direct_rx_index = 0
             self._v42_left_recovery = None
             self._v42_left_recovery_taken = False
             self._v42_left_recovery_used = False
+            self._v42_adp_tail, self._v42_adp_run = '', None
             rate = max(rate or getattr(self, "bit_rate", 0), 300)
             extra = max(0.0, float(self.v42_detect_extra_seconds)) if detect else 0.0
             detect_seconds += extra
@@ -612,12 +706,9 @@ class V42Layer:
                 self._v42_adp_detector = None
                 self._v42 = MnpLink(calling_party, bit_rate=rate, **MNP_LEVELS[mnp_level])
             else:
-                self._v42 = V42Link(calling_party, detect=detect, bit_rate=rate, frame_size=frame_size,
-                                    window=window, compression=compression, t400=0.75 + extra,
-                                    xid_fallback=xid_fallback,
-                                    default_parameters=default_parameters,
-                                    rtt_hint=self._v42_measured_rtt(),
-                                    receive_bit_rate=getattr(self, "v42_receive_rate", None))
+                self._v42 = self._v42_new_link(calling_party, detect=detect, bit_rate=rate, frame_size=frame_size,
+                                               window=window, compression=compression, t400=0.75 + extra,
+                                               xid_fallback=xid_fallback, default_parameters=default_parameters)
                 self._v42.detect_hold = self._v42_detect_hold
             self._v42_bits = 0
             self._v42_rx_chars = 0
@@ -738,6 +829,7 @@ class V42Layer:
                     if self._v42_adp_rx_index is None and getattr(link, "adp_seen", False):
                         self._v42_adp_rx_index = self._v42_rx_total   # end of the group it was recognised in: late
                     self._v42_establishment_rx(link, bits)
+                    self._v42_adp_again(link, bits)
                 self._v42_check()
                 return b""
             late = self._v42_late_flags(bits)
@@ -999,13 +1091,18 @@ class V42Layer:
             self._v42_left_recovery_used = True
             self._v42_left_recovery = dict(evidence)
             self._v42_left_recovery_taken = False
-            link._event(f"ADP peer idles in marks: {evidence['ones']:.3f} ones over {evidence['rx_bits']} received "
-                        f"bits while our establishment goes unanswered; asking the peer to restate its receive "
-                        f"rate before any non-error-correcting fallback")
+            again = evidence.get('kind') == 'adp-again'
+            if again:
+                link._event('the peer repeats its ADP although our flags have reached it: it does not read us; '
+                            'asking it to restate its receive rate')
+            else:
+                link._event(f"ADP peer idles in marks: {evidence['ones']:.3f} ones over {evidence['rx_bits']} received "
+                            f"bits while our establishment goes unanswered; asking the peer to restate its receive "
+                            f"rate before any non-error-correcting fallback")
             ladder = self.__dict__.get('_call_ladder')
             if ladder is not None:
-                ladder.record('renegotiate', 'ADP peer idles in marks', action='rate exchange before fallback',
-                              **evidence)
+                ladder.record('renegotiate', 'peer repeats its ADP' if again else 'ADP peer idles in marks',
+                              action='rate exchange' if again else 'rate exchange before fallback', **evidence)
             return
         if (self._v42_peer_left is not None and self.v42_mode == 'detect'
                 and not self._v42_ever_established):
@@ -1223,22 +1320,15 @@ class V42Layer:
             self._v42_restart_rx_index = self._v42_rx_total
             self._v42_left_recovery = None
             self._v42_left_recovery_taken = False
+            self._v42_adp_tail, self._v42_adp_run = '', None
             self._v42_establish_deadline = max(self._v42_establish_deadline,
                                                self._v42_bits + int(self._v42_window_seconds() * self._v42_params[0]))
             return True
 
     def _v42_restart_link(self, *, calling: bool) -> None:
         """Re-arm LAPM after orderly release, retaining the physical carrier."""
-        from v42_lapm import V42Link
-
-        rate, frame_size, window, compression, xid_fallback = self._v42_params
-        old = self._v42
-        old.close()
-        self._v42 = V42Link(
-            calling, detect=False, bit_rate=rate, frame_size=frame_size,
-            window=window, compression=compression,
-            xid_fallback=xid_fallback,
-        )
+        rate = self._v42_params[0]
+        self._v42 = self._v42_replacement_link(calling)
         self._v42_calling = calling
         self._v42_direct = True
         self._v42_bits = 0
@@ -1298,13 +1388,11 @@ class V42Layer:
             return False
         if verdict != "v42" or not self._odp_in_gap():
             return False
-        from v42_lapm import V42Link
-
-        rate, frame_size, window, compression, xid_fallback = self._v42_params
-        link.close()
-        self._v42 = V42Link(self._v42_calling, detect=False, bit_rate=rate, frame_size=frame_size, window=window,
-                            compression=compression, xid_fallback=xid_fallback)
+        rate = self._v42_params[0]
+        self._v42 = self._v42_replacement_link(self._v42_calling)
         self._v42_direct = True
+        self._v42_direct_rx_index = self._v42_rx_total   # the ADPs until now answered our ODP, not these flags
+        self._v42_adp_tail, self._v42_adp_run = '', None
         self._v42_bits = 0
         self._v42_recovery_peer_busy_at = None
         self._v42_detect_deadline = 10 ** 9

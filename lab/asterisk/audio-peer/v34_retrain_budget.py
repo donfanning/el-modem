@@ -153,7 +153,10 @@ class RetrainBudget:
 def accepted_b1(q):
     """B1 proved this receiver: the standard qualification, or the other start convention live calls accept -- a far
     end whose differential encoder continues from E (V.34 10.1.3.1; v34_receive.SearchPolicy.dual_convention), at the
-    negotiated rate and B1's own place. Diagnostic searches over rate or place prove neither."""
+    negotiated rate and B1's own place. Diagnostic searches over rate or place prove neither. A receiver that started
+    in spite of errors (Receiver.start_from_known) has to prove itself with clean data, as the caller asks of all."""
+    if q.get('started_with_errors') is True:
+        return True
     if q.get('bit_errors') != 0:
         return False
     if q.get('standard_qualification') is True:

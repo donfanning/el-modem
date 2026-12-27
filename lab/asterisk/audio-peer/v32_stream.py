@@ -30,6 +30,7 @@ import math
 import os
 import struct
 from collections import deque
+from itertools import zip_longest
 
 from v32_caller import (is_e_word,
     A, GPA, GPC, NR_DIFF, POINTS, RATE_BITS, RATE_WORD_BASE, TCM_BITS, V32CallerTx, V32_TCM, ZTAB4,
@@ -45,6 +46,10 @@ CARRIER = 1800.0
 IMPLEMENTED_RATES = (14400, 12000, 9600, 7200, 4800)
 
 # measured against the Smart Link answerer (seconds, from the detected second AC reversal)
+LONGEST_S = 6000                     # symbols: a caller's S covers its round trip, here up to 2.5 s
+# How much longer than any round trip the caller waits for a reversal before it acts as if one was lost. More than the
+# answerer's own margin (AC2_MARGIN_S), so that of two El-Modems only one acts.
+UNANSWERED_MARGIN_S = 1.0
 S_AFTER_REVERSAL = 0.078             # answerer's S starts this long after the back-reversal
 TRN_AFTER_S = (256 + 16) / BAUD      # its TRN follows S and S-bar
 ECHO_TRAINING_MAX_S = 8192 / BAUD     # V.32 5.4 Note 3: longest echo-canceller sequence before S
@@ -55,7 +60,7 @@ ECHO_TRAINING_MAX_S = 8192 / BAUD     # V.32 5.4 Note 3: longest echo-canceller 
 LOCATE1_MAX_S = 8.0
 # V.32 5.5 / Figure 5b: an answerer that restarts with AC wants the start-up again. While we look for its
 # first TRN, AC that follows a break (silence or echo-canceller training) and lasts this long is that.
-ANSWERER_RESTART_AC_S = 1.0             # only where nothing measured the path or the round trip
+ANSWERER_RESTART_AC_S = 1.0             # only where nothing measured the round trip
 ANSWERER_RESTARTS_MAX = 2
 # With measurements (dynamic adaptation step 2): AC after a break longer than any path dropout, still present after
 # the AC the answerer holds until it hears us stop must have ended (our second reversal + round trip + its 64T
@@ -96,6 +101,9 @@ TRN_SETTLE = 500                     # symbols before the equaliser is trusted t
 TRN_FLOOR_SPAN = 400                 # trailing window the training-error floor is measured over
 TRN_CONFIRM = 200                    # symbols an error jump must persist (taps held) to be the end of TRN, not a
                                      # dropout: a lost packet over our SIP trunk (2026-11-24) "ended" TRN at 547 symbols
+# Of the level this training has at the moment: below it nothing arrives, and the equaliser learns nothing (lost audio is
+# played as silence). The same tenth as the equaliser's own floor for a near-silent window.
+LOST_AUDIO = Equalizer.NORM_FLOOR
 TRN_RECOVER_SPAN = 32                # recent symbols whose error, back near the floor, marks the jump a glitch
 R3_WORD_BUDGET = 2.5                 # seconds of rate-word-only reading before giving the leg up
 # Loss of receive sync in data mode (V.32 bis section 7: either modem may start a retrain). Decisions are unreliable
@@ -225,8 +233,9 @@ class EchoCanceller:
         self._cen = 0.0
         self._native_frozen = os.environ.get('V32_ECHO_SAFE') == '1'
         self._weights = None
-        self._raw: deque = deque(maxlen=self.FOLLOW_WINDOW)   # what arrived before cancelling, for follow()
-        self._follow_pending = None
+        self._raw: deque = deque(maxlen=self.FOLLOW_LONGEST)  # what arrived before cancelling, for follow()
+        self._follow_pending = {}                             # window -> the lag its last check pointed at
+        self._again = []                                      # (when, samples to use) to place a moved echo again
         self.jumps: list[int] = []
         if self._native_frozen:
             import numpy as np
@@ -280,9 +289,40 @@ class EchoCanceller:
         self.enabled = True
         self._weights = None
         self._raw.clear()
-        self._follow_pending = None
+        self._follow_pending = {}
+        self._again = []
         self._reset_meters()
         self._pk = self.L // 2          # the taps are centred on the detected echo; training then finds the peak
+
+    def fit(self, rx, m: int) -> float:
+        """Set the taps to what explains best the received samples ``rx``, the first of which has the index ``m``.
+        Each at its own level, as in find_echo_delay: the far end's signal over some of them disturbs little, and lost
+        audio nothing. The adaptive steps below learned from both.
+
+        Returns how much of the power they take off in the 20 ms where they take off most."""
+        import numpy as np
+        L, first = self.L, m - self.delay - self.L + 1 - self.base
+        skip = max(0, -first)
+        rx = np.asarray(rx[skip: len(self.tx) - first - L + 1])
+        self._raw.extend(rx.tolist())
+        level = _heard_level(rx)
+        # the receive filter reaches 12 input samples into a gap
+        level[np.convolve(level == 0, np.ones(17), "same") > 0] = 0
+        use = np.flatnonzero(level)
+        if len(use) < 4 * L:
+            return 0.0
+        sent = np.asarray(self.tx[first + skip: first + skip + len(rx) + L - 1])
+        x = np.lib.stride_tricks.sliding_window_view(sent, L)[use, ::-1] / level[use, None]     # newest first
+        a = x.conj().T @ x
+        a[np.diag_indices(L)] += 1e-3 * np.trace(a).real / L
+        heard = rx[use] / level[use]
+        c = np.linalg.solve(a, x.conj().T @ heard)
+        self.c = c.tolist()
+        self._weights = None
+        self._pk = max(range(L), key=lambda i: abs(self.c[i]))
+        whole = len(use) // 96 * 96
+        before, after = (np.sum(np.abs(v[:whole].reshape(-1, 96)) ** 2, axis=1) for v in (heard, heard - x @ c))
+        return float(1 - np.min(after / before))
 
     def recenter(self) -> None:
         """Follow whole-sample drift of the echo path (e.g. a far-end clock offset): the centroid of
@@ -316,21 +356,58 @@ class EchoCanceller:
             self._cen += 1.0
 
     FOLLOW_WINDOW = 1200          # T/2 samples (0.25 s) of received signal each follow() check correlates
+    FOLLOW_LONGEST = 4800         # and, while the receiver is in trouble, up to a second: an echo 20 dB down is as
+                                  # strong as the noise of a quarter second's correlation, but not as a second's
 
-    def follow(self, m: int, span: int) -> int:
+    def follow(self, m: int, span: int, trouble: bool = False) -> int:
+        """_follow() over the last quarter second and, when data is being received worse than before (``trouble``),
+        over half a second and a second as well. A move is placed with what little had arrived since; it is placed
+        again when there is half a second of it, and a second."""
+        if self._again and m >= self._again[0][0]:
+            self._place(m, 0, self._again.pop(0)[1])
+        for window in (self.FOLLOW_WINDOW, 2 * self.FOLLOW_WINDOW, self.FOLLOW_LONGEST)[:3 if trouble else 1]:
+            shift = self._follow(m, span, window)
+            if shift:
+                return shift
+        return 0
+
+    def _place(self, m: int, shift: int, window: int) -> None:
+        """The echo has moved by about ``shift`` T/2 samples: fit its exact delay, and give the taps' trained shape
+        that delay and the turn of the carrier that comes with it.
+
+        Our signal comes back on our own carrier, so a delay that is not a whole number of its cycles (a packet or
+        two are, at 1800 Hz) turns the echo as well: 11.25 ms is a quarter turn, and cancelling without it doubles
+        the echo. Delay and turn are one unknown, looked for together within a sample either way."""
+        import numpy as np
+        L, r = self.L, np.asarray(self._raw)[-window:]
+        a = m - len(r) + 1 - self.delay - L + 1 - self.base
+        if a < 0 or a + len(r) + L - 1 > len(self.tx):
+            return
+        x, c, n = np.asarray(self.tx[a:a + len(r) + L - 1]), np.asarray(self.c), np.arange(L)
+        heard = np.array([np.vdot(x[L - 1 - k:L - 1 - k + len(r)], r) for k in n])      # of each tap's input
+        best = None
+        for part in np.arange(-50, 51) / 50:
+            taps = (np.sinc(n[:, None] - part - n) @ c) * cmath.exp(-2j * math.pi * CARRIER * (shift + part) / (2 * BAUD))
+            found = np.vdot(taps, heard).real / max(float(np.linalg.norm(taps)), 1e-30)
+            if best is None or found > best[0]:
+                best = found, taps
+        self.c = [complex(v) for v in best[1]]
+        self._weights = None
+
+    def _follow(self, m: int, span: int, window: int) -> int:
         """Follow a jump of the echo's bulk delay. A packet path moves it in whole packets when a jitter buffer
         grows or shrinks or a gap is concealed (a lab host via the lab PBX, 2026-12-02: our far echo moved 40 ms, twice,
         a few seconds into each V.32 retrain, out of the 10 ms the taps cover, and the answerer's second TRN arrived
         under an echo 13 dB below it: error floor 0.40 against 0.03-0.08 with it cancelled). recenter() follows
         drift a sample at a time; this moves the taps, trained shape and all, to where the echo now is.
-        Correlates the last FOLLOW_WINDOW received samples ``m`` back with what we sent ``span`` samples either
+        Correlates the last ``window`` received samples ``m`` back with what we sent ``span`` samples either
         side of the strongest tap; moves when a lag outside the taps correlates 2.5 times better than the tap's
         own lag and four times the median, on two checks running (replaying the lab host recordings, six times the
         median missed a jump under the answerer's TRN and three times moved on noise). Returns the shift made (0:
         none)."""
         import numpy as np
-        W = len(self._raw)
-        if not self.enabled or W < self.FOLLOW_WINDOW:
+        W = window
+        if not self.enabled or len(self._raw) < W:
             return 0
         c0 = self.delay + self._pk                               # the echo's lag at the strongest tap
         lo, hi = max(0, c0 - span), c0 + span
@@ -338,7 +415,7 @@ class EchoCanceller:
         if a < 0 or b > len(self.tx):
             return 0
         seg = np.asarray(self.tx[a:b])
-        r = np.asarray(self._raw)
+        r = np.asarray(self._raw)[-W:]
         scores = np.abs(np.correlate(seg, r, 'valid'))           # scores[n]: lag hi - n
         energy = np.convolve(np.abs(seg) ** 2, np.ones(W), 'valid')
         if len(scores) != hi - lo + 1 or not np.all(energy > 0):
@@ -350,17 +427,19 @@ class EchoCanceller:
         med = float(np.median(scores)) + 1e-12
         outside = not (self.delay <= lag < self.delay + self.L)
         if not (outside and scores[n] >= 2.5 * here and scores[n] >= 4 * med):
-            self._follow_pending = None
+            self._follow_pending.pop(W, None)
             return 0
-        if self._follow_pending is None or abs(self._follow_pending - lag) > 2:
-            self._follow_pending = lag
+        if abs(self._follow_pending.get(W, -1000) - lag) > 2:
+            self._follow_pending[W] = lag
             return 0
         shift = lag - c0
         if self.delay + shift < 0:
             return 0
-        self._follow_pending = None
+        self._follow_pending = {}
         self.delay += shift
         self._weights = None
+        self._place(m, shift, W)
+        self._again = [(m + n, n) for n in (2 * self.FOLLOW_WINDOW, self.FOLLOW_LONGEST)]
         self.jumps.append(shift)
         return shift
 
@@ -421,21 +500,114 @@ class EchoCanceller:
         return e
 
 
-def find_echo_delay(tx: list[complex], rx: list[complex], max_lag: int, threshold: float = 6.0):
-    """Cross-correlate transmitted and received baseband; return (lag, peak/median ratio) or None."""
-    n = min(len(tx), len(rx)) - max_lag
-    if n < 400:
+# Received baseband below this is no signal at all: less than a quarter of the smallest step of G.711. Lost audio, which
+# is played as zeros, and an idle digital line.
+DIGITAL_SILENCE = 1.0
+ECHO_SEARCH = 1400                    # T/2 samples of what we sent, and came back, that an echo search wants
+# The far end is silent while we train, so our echo is alone on the line at some time, and the canceller takes off most
+# of what arrives: half of it if the line's noise is as loud. Where the far end's answer was the first thing heard after
+# 1.8 s of digital silence, a likeness of the two signals passed for an echo at 876 ms (6.02 times chance; caller's TRN
+# of 1280T, 1.2 s round trip, 2026-12-26). The canceller took off 29 % at best, and spoilt two trainings.
+ECHO_ALONE = 0.5
+
+
+def _heard_level(rx):
+    """The level of ``rx`` around each sample (over 20 ms), 0 where there is digital silence."""
+    import numpy as np
+    level = np.sqrt(np.convolve(np.abs(rx) ** 2, np.ones(96) / 96, "same"))
+    return np.where((level >= DIGITAL_SILENCE) & (np.abs(rx) > 0), level, 0)
+
+
+def find_echo_delay(tx, rx, max_lag: int, threshold: float = 6.0):
+    """Look for our signal ``tx`` in what we received from the same moment on: (lag in samples, how many times it stands
+    above what two signals that have nothing to do with each other would score), or None.
+
+    All that was sent is compared with all that arrived, each stretch at its own level. So audio lost meanwhile counts
+    for nothing, and the far end, which begins when it has heard us, for no more than the quiet echo before it. With
+    the first 1400 samples alone the echo of a lost stretch was missed, or our TRN found in a later part of itself.
+    Each lag is judged by how much was heard for it, and must also stand out from the median: a tone scores high at
+    all of them. In 69,000 simulated searches without an echo, most of them with lost audio, two were false."""
+    import numpy as np
+    n = min(len(tx), len(rx))
+    if n < max_lag + 400:
         return None
-    ref = tx[:n]
-    scores = []
-    for lag in range(max_lag):
-        acc = 0j
-        for a, b in zip(ref, rx[lag:lag + n]):
-            acc += a.conjugate() * b
-        scores.append(abs(acc))
-    best = max(range(max_lag), key=lambda i: scores[i])
-    med = sorted(scores)[len(scores) // 2] + 1e-9
-    return (best, scores[best] / med) if scores[best] / med >= threshold else None
+    tx, rx = np.asarray(tx[:n]), np.asarray(rx[:n])
+    level = _heard_level(rx)
+    heard = level > 0
+    size = 1 << math.ceil(math.log2(2 * n))
+
+    def compare(a, b):
+        return np.fft.ifft(np.fft.fft(a, size) * np.fft.fft(b, size).conj())[:max_lag]
+    scores = np.abs(compare(np.where(heard, rx / np.where(heard, level, 1), 0), tx))
+    energy = compare(heard.astype(float), np.abs(tx) ** 2).real      # of what we sent, where its echo was heard
+    enough = energy >= 400 * max(float(np.mean(np.abs(tx) ** 2)), 1e-12)
+    if not enough.any():
+        return None
+    scores = np.where(enough, scores / np.sqrt(math.log(2) * np.where(enough, energy, 1)), 0)    # Rayleigh's median: 1
+    best = int(np.argmax(scores))
+    if scores[best] < threshold or scores[best] < 4 * np.median(scores[enough]):
+        return None
+    return best, float(scores[best])
+
+
+class GoodStates:
+    """The data receiver as it was while it worked, to go back to once a moved echo has been found again.
+
+    Until then the decisions are wrong, and equalizer and carrier follow them: a -12 dB echo that moved by 10 ms was
+    found after 0.4 s, and the call still retrained 1.5 s later (paired modems at 14400, 2026-12-25). v34_rollback is
+    the same for V.34."""
+    EVERY = 240                     # symbols (0.1 s) between states: more than twice what the error is averaged over
+    KEEP = 40                       # about four seconds of them
+    ENOUGH = 8                      # states that make a level
+
+    def __init__(self):
+        self.points = None                      # the constellation these states belong to
+        self.rows = deque(maxlen=self.KEEP)     # (error, taps, their normaliser, symbol, slip, carrier phase and rate)
+        self.bad = 0                            # looks in a row at which reception was worse than its level
+        self.next = 0
+
+    def limit(self) -> float:
+        """The highest error the line gives while nothing is wrong: the middle of the levels kept and their spread."""
+        level = sorted(r[0] for r in self.rows)
+        middle = level[len(level) // 2]
+        spread = sorted(abs(v - middle) for v in level)[len(level) // 2]
+        return middle + max(6 * 1.4826 * spread, middle)
+
+    def troubled(self, mse: float) -> bool:
+        return len(self.rows) >= self.ENOUGH and mse > self.limit()
+
+    def symbol(self, modem) -> None:
+        if modem._dd_points is not self.points:                 # a new rate, or data after a training: a new level
+            self.points = modem._dd_points
+            self.rows.clear()
+            self.bad = 0
+            self.next = modem._sym_count + 2 * self.EVERY       # the average is still forming
+        if modem._sym_count < self.next:
+            return
+        self.next = modem._sym_count + self.EVERY
+        if self.troubled(modem._mse):
+            self.bad += 1
+            if self.bad >= self.KEEP:                           # not a disturbance: the line is like this now
+                self.rows.clear()
+                self.bad = 0
+            return
+        self.bad = 0
+        eq = modem.eq
+        self.rows.append((modem._mse, list(eq.w), eq._norm_avg, modem._k, modem._cofs, modem._ph_acc, modem._freq))
+
+    def restore(self, modem) -> bool:
+        """Not the latest state, whose average may hold the first wrong decisions, but the one before; its carrier
+        carried on at the rate it had."""
+        if len(self.rows) < self.ENOUGH or not (self.bad or self.troubled(modem._mse)):
+            return False
+        self.rows.pop()
+        _, w, norm, k, cofs, phase, _ = self.rows[-1]
+        rates = sorted(r[6] for r in self.rows)
+        freq = rates[len(rates) // 2]
+        modem.eq.w, modem.eq._norm_avg = list(w), norm
+        modem._cofs, modem._freq = cofs, freq
+        modem._ph_acc = phase + freq * (modem._k - k)
+        return True
 
 
 class V32Modem(V42Layer):
@@ -560,6 +732,7 @@ class V32Modem(V42Layer):
         self._txn = 0
         self._blockbuf: list[int] = []
         self._c600 = [cmath.exp(-2j * math.pi * 600 * i / fs) for i in range(self.blk)]
+        self._c1800 = [cmath.exp(-2j * math.pi * 1800 * i / fs) for i in range(self.blk)]
         self._c3000 = [cmath.exp(-2j * math.pi * 3000 * i / fs) for i in range(self.blk)]
         # Opt-in: V.32 5.4.1 has the caller send AA once it has heard the answer tone for at least 1 s,
         # before AC. A Banksia MyModem 144 does (Gough Lui's stereo V.32bis capture: AA 0.16 s before AC);
@@ -576,6 +749,9 @@ class V32Modem(V42Layer):
         self._ans_blocks = 0
         self._ans_gone = 0
         self._ac_gone = 0               # blocks without pure AC/CA while we send AA/CC
+        self._far_tone = 0.0            # the power of the far end's AA/CC or AC/CA when last heard in this call
+        self._maybe_s_blocks = 0        # blocks in a row that hold nothing but such tones and ours, but may be S
+        self._own_echo: list[complex] = []          # our own tones as they last came back
         # Opt-in: make the AA->CC 180 degree reversal a constant-amplitude phase ramp over a few ms rather than a
         # one-sample jump. On most rounds the Patton answered our CC with 90 ms of silence (V.32 5.4.2's
         # response to an amplitude drop) instead of its CA->AC reversal, then echo-canceller training and a restart;
@@ -585,8 +761,15 @@ class V32Modem(V42Layer):
             if os.environ.get("EL_MODEM_V32_CC_RAMP") == "1" else 0
         self._ramp_left = 0
         self._ac_run = 0
-        self._ph_hist: list[float] = []
-        self._prev_age = 0
+        self._ph_hist: list[tuple[int, float, float, int]] = []     # the far end's tone: see _reversed_at
+        self._turn = 0.0                # how far its phase turns in a sample: its carrier is not exactly ours
+        self._held_to = 0               # until when it certainly held before the last reversal: see _reversed_at
+        self._silent_at = -10 ** 9      # the last received T/2 sample with nothing in it at all
+        self._lost_rx = 0               # samples lost on the way to us and filled with silence, so far
+        # A reversal that never comes, see _unanswered: since when we wait, when the tone last went and the gap it left
+        # (first and last sample), when we stopped without having heard the second one, and how much longer the
+        # answerer's count of the round trip may be than ours.
+        self._asked_at, self._gone_at, self._gap, self._quiet_at, self._s_extra = None, 0, None, None, 0
         self._tone_phase = cmath.phase(A)
         self._tone_n = 0
         self._cc_tx_at = None
@@ -595,13 +778,13 @@ class V32Modem(V42Layer):
         self._tx_start_sample = None
         self._tx_fallback = None
         self._phase = "r1"
-        self._reset_training_error()
         self._tx_started = False
         # rx symbol stream
         self.u: list[complex] = []
         self.upos: list[float] = []
         self.ubase = 0
         self.eq = Equalizer(32)
+        self._reset_training_error()
         self._rev2_at = None
         self._locate1_shift = 0.0       # how far the answerer-TRN search window has slid past the prediction
         self._restart_gap = 0           # non-tone blocks seen since the back-reversal (answerer-restart watch)
@@ -618,6 +801,7 @@ class V32Modem(V42Layer):
         self._ph_acc = 0.0
         self._freq = 0.0
         self._rx_power = 0.0
+        self._good = GoodStates()
         self._fcorr_step = 0.0
         self._phi = 0.0
         self._fcorr_total = 0.0
@@ -629,7 +813,7 @@ class V32Modem(V42Layer):
         self._tx_out = 0
         self._ref_from_train = True
         self._ref_power = 8.0e6
-        self._echo_state = "idle"       # idle | collect | search | done
+        self._echo_state = "idle"       # idle | collect | done
         self._centroid0 = None
         self._sym_count = 0
         self._tmse = 10.0
@@ -764,7 +948,7 @@ class V32Modem(V42Layer):
         keep.update({k:self.__dict__[k] for k in ('_line_lock','_cap_rx','_cap_tx',
             'events','_out','_blockbuf','_configured_rates','_retrain_kwargs',
             '_retrain_history','_retrain_budget','_call_ladder','_retrain_untrusted_samples',
-            '_retrain_counts', 'call_measurements', '_answerer_restarts', '_rate_cap',
+            '_retrain_counts', 'call_measurements', '_answerer_restarts', '_rate_cap', '_far_tone',
             '_rate_changes_enabled','_rate_change_history') if k in self.__dict__})
         keep['v42_mode'] = self.v42_mode
         keep['_event_offset'] = self._event_offset+self._t/self.fs
@@ -938,7 +1122,10 @@ class V32Modem(V42Layer):
         return allowed or (min(rates),)
 
     def _offer_trained_rates(self) -> None:
-        """R2 offers only the rates our training on the answerer's first TRN leaves (see _rates_training_allows)."""
+        """R2 offers only the rates our training on the answerer's first TRN leaves (see _rates_training_allows). One cut
+        short by lost audio does not tell what the line can carry; the second one will."""
+        if self._trn_lost:
+            return
         allowed = self._rates_training_allows(self.my_rates)
         if allowed and allowed != tuple(self.my_rates):
             word = RATE_WORD_BASE
@@ -1004,8 +1191,8 @@ class V32Modem(V42Layer):
         rtd = self._round_trip_samples()                         # the reversal fell inside its block
         if os.environ.get("V32_SLEN") or rtd is None:
             return
-        nt = rtd / self.fs * BAUD
-        self.tx.s_length = int(min(max(nt + 256 + 16, 256 + 64), 6000))      # 6000T = 2.5 s round trip
+        nt, extra = rtd / self.fs * BAUD, self._s_extra / self.fs * BAUD
+        self.tx.s_length = int(min(max(nt + 256 + 16, 256 + 64), LONGEST_S) + extra)
         self._tx_train_symbols = self.tx.s_length + 16 + self.tx.trn_length
         self._ev(f"round-trip estimate NT = {nt:.0f} symbols ({nt / BAUD * 1000:.0f} ms) -> S of {self.tx.s_length} symbols")
 
@@ -1090,6 +1277,7 @@ class V32Modem(V42Layer):
 
     def note_concealed_rx(self, n):
         n = max(0, int(n))
+        self._lost_rx += n
         self.note_transport_discontinuity_rx(n)
         threshold = self._auto_loss_retrain_ms * self.fs // 1000
         if (threshold and n >= threshold and self.connected and self.state == 'data'
@@ -1150,12 +1338,15 @@ class V32Modem(V42Layer):
         self._t += len(x)
         if self._v8 is not None:
             self._v8_rx(x)
+        waiting = False                 # not in the block in which we go quiet: our own tone is still in it
         if self.state in ("listen", "aa", "cc"):
             self._handshake_tones(x)
-        elif (self.state == "train1" and self._rx_mode == "locate1") or self._awaiting_second_leg():
-            self._watch_answerer_restart(x)
+        else:
+            waiting = (self.state == "train1" and self._rx_mode == "locate1") or self._awaiting_second_leg()
         for pos, v in self.bb.feed(x):
             self._on_baseband(pos, v)
+        if waiting:
+            self._watch_answerer_restart(x)
         self._step()
 
     def _v8_rx(self, x) -> None:
@@ -1198,12 +1389,19 @@ class V32Modem(V42Layer):
     def _held_ac_end(self):
         """Receive time after which AC cannot be the AC the answerer holds until it hears our tone stop (V.32 5.4.2):
         our second reversal, when we went silent, plus the round trip it takes our silence to reach it and its AC to
-        stop reaching us, plus its 64T turnaround. None where nothing measured the round trip."""
+        stop reaching us, plus its 64T turnaround. None where nothing measured the round trip.
+
+        The automode chain enters our own measurement in the call's state; in a forced V.32 mode nobody does, and it
+        is taken from here, by the same rule. There, a second of AC after a break was a restart until 2026-12-26: over
+        a round trip of 1 s the AC it holds lasts that long, and the echo of our own last tone makes a break in it."""
         state = getattr(self, "call_measurements", None)
         rtt = state.rtt_upper() if state is not None else None
+        own = self.measured_round_trip()
+        if rtt is None and own:
+            rtt = own[0] + 2 * (state.timing_uncertainty(own[2]) if state is not None else own[2])
         if rtt is None or self._rev2_at is None:
             return None
-        return self._rev2_at + (rtt + 64 / BAUD) * self.fs
+        return (self._quiet_at or self._rev2_at) + (rtt + 64 / BAUD) * self.fs
 
     def _awaiting_second_leg(self) -> bool:
         """Our training is on the line and the answerer's second transmission (S, TRN, R3) has not yet delivered R3.
@@ -1216,19 +1414,29 @@ class V32Modem(V42Layer):
     def _watch_answerer_restart(self, x) -> None:
         """A Patton dial-in pool, after a silence and 3.6 s of echo-canceller training, sent AC for 5 s
         instead of S/TRN while we waited silently for its TRN (2026-11-21): answer it with AA again."""
-        a6 = sum(v * c for v, c in zip(x, self._c600)) / len(x)
-        a30 = sum(v * c for v, c in zip(x, self._c3000)) / len(x)
-        power = sum(v * v for v in x) / len(x)
-        tone = (abs(a6) * 2 > TONE_FLOOR_2 and abs(a30) * 2 > TONE_FLOOR_2 and power > 0
-                and 2 * (abs(a6) ** 2 + abs(a30) ** 2) / power >= .85)
-        if not tone:
+        held_end, under_echo = self._held_ac_end(), False
+        if self.ec.enabled:                 # our training is on the line, and its echo can be as loud as the AC
+            tone = self._clean_tone(-1200, 1200)
+        else:
+            a6, a18, a30 = (sum(v * c for v, c in zip(x, ref)) / len(x) for ref in (self._c600, self._c1800, self._c3000))
+            power = sum(v * v for v in x) / len(x)
+            ac = 2 * (abs(a6) ** 2 + abs(a30) ** 2) if min(abs(a6), abs(a30)) * 2 > TONE_FLOOR_2 else 0
+            tone = 0 < ac and ac >= .85 * power
+            # The echo of our own last tone over the AC it holds is no break, nor a new AC. After a round trip that echo
+            # is over, and AC with our frequency in it is the S that begins its training.
+            under_echo = (0 < ac and not tone and ac >= .85 * (power - 2 * abs(a18) ** 2)
+                          and (held_end is None or self._t <= held_end))
+        if not tone and not under_echo:
             self._restart_gap += 1
             self._restart_ac = 0
             return
         if self._restart_gap < self._restart_break_blocks(len(x)):    # still the AC it holds until it hears us stop
+            self._restart_gap = 0                                     # one break, not single lost packets added up
+            return
+        if under_echo:
+            self._restart_ac = 0
             return
         self._restart_ac += 1
-        held_end = self._held_ac_end()
         if held_end is None:
             if self._restart_ac * len(x) < ANSWERER_RESTART_AC_S * self.fs:
                 return
@@ -1245,13 +1453,20 @@ class V32Modem(V42Layer):
                                      _retrain_attempts=getattr(self, '_retrain_attempts', 0))
             self.state = "aa"
             return
-        self.state = "aa"
+        self._new_attempt()
         self._rx_mode = "idle"
-        self._rev2_at = self._cc_rx_at = self._cc_tx_at = None
         self._locate1_shift = 0.0
         self._restart_gap = self._restart_ac = 0
-        self._ph_hist, self._prev_age = [], 0
         self._tone_n = 0
+
+    def _clean_tone(self, *tones) -> bool:
+        """Do the last 20 ms, with our own echo taken off, hold these tones (Hz from the carrier) and little else?"""
+        import numpy as np
+        heard = np.asarray(self.u[-2 * BAUD // 50:])
+        power = float(np.mean(np.abs(heard) ** 2)) if len(heard) else 0.0
+        levels = [abs(np.mean(heard * np.exp(-2j * np.pi * f / (2 * BAUD) * np.arange(len(heard))))) for f in tones] \
+            if power else [0.0]
+        return min(levels) > tone_floor(len(tones)) and sum(v * v for v in levels) >= .85 * power
 
     def _answer_tone_ended(self, x) -> bool:
         """True on the third block without 2100 Hz after at least 1 s of it (a phase reversal can blank
@@ -1279,12 +1494,84 @@ class V32Modem(V42Layer):
             return False
         return True
 
+    def _longest_far_s(self) -> float:
+        """Seconds the S of the far end's training can last: an answerer's is 256T (V.32 5.4)."""
+        return 256 / BAUD
+
+    def _is_far_tone(self, x, tone: float, *own, turned: bool = False) -> bool:
+        """Is this block the far end's AA/CC or AC/CA, whose power in it is ``tone``, and nothing else but our ``own``
+        tones, which come back while we send them? The S that begins the far end's training has the tones of both ends,
+        half its power in each: without ours it looks like the far end's, and a Patton that went on to its training
+        without us was taken for a reversal. What tells them apart:
+        - our echo was there before and stays as it is. S changes what is heard at our frequencies, by about as much
+          as it brings at its own (0.7 of it from that Patton);
+        - where the echo itself changes (it begins, or our own reversal comes back) the far end's level does not, and
+          S has half of it;
+        - S ends. A tone that outlasts it is one, whatever has changed. Until then it is in doubt (_maybe_s_blocks).
+        ``turned``: we have reversed our tones, and the far end's reversal may come together with that echo.
+        Blocks are 20 ms, so the V.32 tones (600, 1800 and 3000 Hz) do not leak into each other."""
+        power = sum(v * v for v in x) / len(x)
+        heard = [sum(v * c for v, c in zip(x, ours)) / len(x) for ours in own]
+        echo = 2 * sum(abs(h) ** 2 for h in heard)
+        changed = min(2 * sum(abs(h - sign * b) ** 2 for h, b in zip_longest(heard, self._own_echo, fillvalue=0))
+                      for sign in ((1, -1) if turned else (1,)))
+        alone = 0 < tone and tone >= .85 * (power - echo)
+        present = alone and (tone >= .85 * power or changed <= .4 * tone or tone >= .8 * self._far_tone > 0)
+        self._maybe_s_blocks = self._maybe_s_blocks + 1 if alone and not present else 0
+        present = present or (self._maybe_s_blocks - 1) * len(x) > self._longest_far_s() * self.fs
+        if present:
+            self._far_tone = tone
+        if present or echo >= .85 * power:              # nothing else is heard that could be taken for our echo
+            self._own_echo = heard
+        return present
+
+    def _tone_goes_on(self, gap: int, lost: int) -> bool:
+        """Is what we hear after a ``gap`` still the same tone, so that its phase tells of a reversal in between?
+        ``lost`` samples of the gap were ours to hear. An answerer can stop its tone and begin a fresh one, whose
+        phase is any: a fresh AC then "reversed" against an old CA and faked the round trip."""
+        return gap - lost <= 4 * self.blk
+
+    def _reversed_at(self, ph: float, tone: float) -> int | None:
+        """When the far end's tone, heard now with the phase ``ph``, reversed (in received samples); None if it did not.
+        That was before now where the first blocks after it were in doubt. ``_ph_hist`` has the blocks before this one:
+        when, phase, the tone's power where it was in doubt (infinite where it was not), and ``_lost_rx`` then.
+
+        A reversal shows against one of the three blocks before it: inside a block it leaves that one weak or split, so
+        a jump from block to block can be missed. The steady turn of a carrier a few Hz off (V.32 allows 7) is taken
+        off first: in two blocks it hid a reversal, and in six it looked like one.
+        Blocks in doubt count if the tone outlasted S, or if they were as loud as it is now: S has half its power."""
+        def turned(by):
+            return abs((by + math.pi) % (2 * math.pi) - math.pi)
+        outlasted, recent, at = self._maybe_s_blocks > 0, [], None
+        known = [block for block in self._ph_hist if block[2] == math.inf]
+        for block in (*self._ph_hist, (self._t, ph, math.inf, self._lost_rx)):
+            when, phase, power, lost = block
+            if not outlasted and power < .8 * tone:
+                continue
+            if recent and when - recent[-1][0] > 4 * self.blk:
+                # What was in doubt before a gap stays so, and so does a reversal among it.
+                goes_on = self._tone_goes_on(when - recent[-1][0], lost - recent[-1][3])
+                recent, at, self._turn = known if goes_on else [], None, self._turn if goes_on else 0.0
+            steps = [(b[1] - a[1] + math.pi) % (2 * math.pi) - math.pi for a, b in zip(recent, recent[1:])
+                     if b[0] - a[0] == self.blk]
+            if steps:
+                self._turn = sum(steps) / len(steps) / self.blk
+            if any(turned(phase - h - self._turn * (when - t)) > 2.2 for t, h, *_ in recent[-3:]):
+                self._held_to = recent[-1][0]
+                recent, at = [], when
+            recent = recent[-7:] + [(when, phase, math.inf, lost)]
+        self._ph_hist = recent
+        return at
+
     def _handshake_tones(self, x) -> None:
         a6 = sum(v * c for v, c in zip(x, self._c600)) / len(x)
         a30 = sum(v * c for v, c in zip(x, self._c3000)) / len(x)
-        power = sum(v * v for v in x) / len(x)
-        present = (abs(a6) * 2 > TONE_FLOOR_2 and abs(a30) * 2 > TONE_FLOOR_2 and power > 0
-                   and 2 * (abs(a6) ** 2 + abs(a30) ** 2) / power >= .85)
+        # our own AA or CC left out while we send it: the answerer's tones are judged by what is not ours
+        own = (self._c1800,) if self.state != "listen" else ()
+        heard = abs(a6) * 2 > TONE_FLOOR_2 and abs(a30) * 2 > TONE_FLOOR_2
+        tone = 2 * (abs(a6) ** 2 + abs(a30) ** 2) if heard else 0
+        present = self._is_far_tone(x, tone, *own)
+        in_doubt = self._maybe_s_blocks > 0 and not present
         ph = cmath.phase(a6)
         if self.state == "listen":
             if self._aa_after_ans and self._answer_tone_ended(x):
@@ -1304,50 +1591,89 @@ class V32Modem(V42Layer):
         else:
             # AC/CA judged by purity here: the answerer's other automode signals let stray blocks through the
             # amplitude test and keep a stale phase history alive (2026-11-21: a 4.8 s "round trip").
-            self._ac_gone = 0 if present else self._ac_gone + 1
-            if self._ac_gone * len(x) >= self._ac_gone_samples(len(x)) and (self._ph_hist or self.state == "cc"):
+            if present:
+                if self._asked_at is None:
+                    self._asked_at = self._t
+                elif self._ac_gone >= 2:
+                    self._gap = (self._gone_at, self._t)
+            elif not in_doubt and not self._ac_gone:
+                self._gone_at = self._t - len(x)
+            if not in_doubt:
+                self._ac_gone = 0 if present else self._ac_gone + 1
+            if (not in_doubt and self._ac_gone * len(x) >= self._ac_gone_samples(len(x))
+                    and (self._ph_hist or self.state == "cc")):
                 if self.state == "cc":
                     self._ev("answerer's AC/CA stopped before our CC was answered: back to AA for its next attempt")
-                self.state = "aa"
-                self._cc_rx_at = self._cc_tx_at = None
-                self._ph_hist, self._prev_age = [], 99
-        if self.state != "listen" and present:
-            if self._prev_age > 3:
-                # Past the reversal hysteresis: the old phases are stale. Keeping them (merged with the resumed
-                # tone) let a fresh AC "reverse" against an old CA and fake the round trip (review #992).
-                self._ph_hist = []
-                if self.state == "cc" and getattr(self, "_ca_broken", False):
-                    # Another signal, not just a gap, broke the CA epoch: this tone is the answerer's fresh AC
-                    # attempt (a Patton 1771 restarting its automode, 2026-11-21), so answer it with AA again.
-                    self._ev("answerer's CA gave way to another signal: treating the tone as a fresh AC, back to AA")
-                    self.state = "aa"
-                    self._cc_rx_at = self._cc_tx_at = None
+                    self._new_attempt()
+                self._ph_hist, self._turn = [], 0.0
+        if self.state != "listen" and (present or in_doubt):
+            if in_doubt:                    # S, or a tone: its phases count once that is known
+                self._ph_hist.append((self._t, ph, tone, self._lost_rx))
+                return
+            if self.state == "cc" and getattr(self, "_ca_broken", False):
+                # Another signal, not just a gap, broke the CA epoch: this tone is the answerer's fresh AC
+                # attempt (a Patton 1771 restarting its automode, 2026-11-21), so answer it with AA again.
+                self._ev("answerer's CA gave way to another signal: treating the tone as a fresh AC, back to AA")
+                self._new_attempt()
+                self._asked_at = self._t
             self._ca_other_blocks, self._ca_broken = 0, False
-            # compare with the last good block (a reversal inside a block leaves it weak or split
-            # across two blocks, so a block-to-block jump alone can be missed)
-            hist = self._ph_hist if self._prev_age <= 3 else []
-            flip = any(abs((ph - h + math.pi) % (2 * math.pi) - math.pi) > 2.2 for h in hist)
-            if flip and self.state == "aa":
-                self.state = "cc"
-                self._cc_rx_at = self._t
-                self._tone_phase += math.pi
-                self._ramp_left = self._cc_ramp
-                self._ev("AC->CA reversal -> sending CC")
-            elif flip:
+            at = self._reversed_at(ph, tone)
+            if at is not None and self.state == "aa":
+                self._send_cc("AC->CA reversal -> sending CC")
+            elif at is not None:
                 self.state = "train1"
-                self._rev2_at = self._t
+                self._rev2_at = at
                 self._rx_mode = "locate1"
                 self._ev("CA->AC reversal: round trip done")
-            self._ph_hist = ([] if flip else self._ph_hist)[-2:] + [ph]
-            self._prev_age = 0
+            else:
+                self._unanswered()
             return
-        self._prev_age += 1
         if self.state == "cc":
-            level = sum(v * v for v in x) / len(x)
             # energy that is not AC/CA (an automode answerer's other signals) vs a gap or concealed packet loss
+            level = sum(v * v for v in x) / len(x) - 2 * abs(sum(v * c for v, c in zip(x, self._c1800)) / len(x)) ** 2
             self._ca_other_blocks = getattr(self, "_ca_other_blocks", 0) + 1 if level > 100.0 ** 2 else 0
             if self._ca_other_blocks > 3:
                 self._ca_broken = True
+
+    def _new_attempt(self) -> None:
+        """The answerer begins anew and we answer its AC with AA again. Nothing we measured in its last attempt holds for
+        this one: not its phases or its carrier, nor how long we waited, what was lost and how much longer S must be."""
+        self.state = "aa"
+        self._rev2_at = self._quiet_at = self._cc_rx_at = self._cc_tx_at = None
+        self._ph_hist, self._turn = [], 0.0
+        self._asked_at, self._gap, self._s_extra = None, None, 0
+
+    def _send_cc(self, why: str) -> None:
+        self.state = "cc"
+        self._cc_rx_at, self._cc_tx_at = self._t, None
+        self._tone_phase += math.pi
+        self._ramp_left = self._cc_ramp
+        self._asked_at, self._gap = self._t, None
+        self._ev(why)
+
+    def _unanswered(self) -> None:
+        """The answerer's tone goes on without a reversal for longer than any round trip: one was lost with the audio
+        around it, and each end waits for the other (V.32 names no way out). What was lost is told by the gap in what
+        we heard: with one, the answerer's reversal was in it; without one it is ours that did not arrive.
+
+        The answerer counted its round trip on through all this, and lets that time pass after our S begins before
+        it looks for our training: our S must last as long (_s_extra)."""
+        state = getattr(self, "call_measurements", None)
+        rtt = state.rtt_upper() if state is not None else None
+        waited = (self._t - (self._gap[1] if self._gap else self._asked_at)) / self.fs
+        if waited <= (LONGEST_S / BAUD if rtt is None else rtt) + UNANSWERED_MARGIN_S:
+            return
+        if self.state == "aa" and self._gap:
+            self._s_extra += self._t - self._gap[0]
+            self._send_cc(f"no reversal for {waited:.1f} s after a gap: it was in the gap -> sending CC")
+        elif self.state == "cc" and self._gap:
+            self.state = "train1"
+            self._rev2_at, self._quiet_at = self._gap[1], self._t
+            self._rx_mode = "locate1"
+            self._ev(f"no second reversal for {waited:.1f} s after a gap: it was in the gap, round trip done")
+        elif self.state == "cc":
+            self._s_extra += self._t - self._asked_at
+            self._send_cc(f"our CC not answered for {waited:.1f} s: reversing again")
 
     def _on_baseband(self, pos: float, v: complex) -> None:
         mu = 0.0
@@ -1361,7 +1687,7 @@ class V32Modem(V42Layer):
             # follow()'s job.
             echo_s = (self._echo_detected_delay or 0) / (2 * BAUD)
             training = (self._txn - self._tx_tm0) / self.fs < self._tx_train_symbols / BAUD + echo_s
-            mu = 0.1 if training else 0.0
+            mu = 0.1 if training and abs(v) >= DIGITAL_SILENCE else 0.0      # lost audio is not our echo gone
         # Cancel our echo before correcting the far end's carrier offset. The offset belongs to the far transmitter;
         # our own echo comes back on our carrier, so derotating first spun the echo at the far offset and the
         # canceller chased that rotation instead of the path (NIST ACTS 2026-12-14: -0.07 Hz turned a static
@@ -1373,9 +1699,12 @@ class V32Modem(V42Layer):
         if self.ec.enabled and (self.ubase + len(self.u)) % 256 == 0:
             self.ec.recenter()
         if self.ec.enabled and self._echo_state == "done" and (self.ubase + len(self.u)) % (EchoCanceller.FOLLOW_WINDOW // 2) == 0:
-            shift = self.ec.follow(self.ubase + len(self.u) - 1, self._echo_follow_span())
+            shift = self.ec.follow(self.ubase + len(self.u), self._echo_follow_span(), self._good.troubled(self._mse))
             if shift:
-                self._ev(f"echo: moved {shift / (2 * BAUD) * 1000:+.0f} ms to {self.ec.delay / (2 * BAUD) * 1000:.0f} ms")
+                self._ev(f"echo: moved {shift / (2 * BAUD) * 1000:+.0f} ms to {self.ec.delay / (2 * BAUD) * 1000:.0f} ms"
+                         + (", receiver put back to before it did" if self._good.restore(self) else ""))
+        if abs(v) < DIGITAL_SILENCE:
+            self._silent_at = self.ubase + len(self.u)
         self.u.append(clean)
         self.upos.append(pos)
         self._rx_power = 0.995 * self._rx_power + 0.005 * (clean.real ** 2 + clean.imag ** 2)
@@ -1498,7 +1827,7 @@ class V32Modem(V42Layer):
         # 64T turnaround; S_AFTER_REVERSAL alone only fits short paths (a 1.3 s VoIP round trip missed it).
         rtd = self._round_trip_samples()
         extra = max(0.0, rtd / self.fs - 64 / BAUD) if rtd is not None else 0.0
-        predicted = self._rev2_at / self.fs + S_AFTER_REVERSAL + extra + TRN_AFTER_S
+        predicted = (self._quiet_at or self._rev2_at) / self.fs + S_AFTER_REVERSAL + extra + TRN_AFTER_S
         loc = self._locate(predicted + self._locate1_shift, 0.5, GPA)
         if loc == "wait":
             return
@@ -1511,9 +1840,7 @@ class V32Modem(V42Layer):
             # A burst can take the answerer's training (9 % loss in 200 ms bursts, seed 3, 2026-11-28: a retrain's TRN
             # was lost and the call cleared down with retrain budget left, the answerer still training). Restart
             # through the call ladder like any lost training; carrier stays as it was, and an exhausted budget ends it.
-            if not self._restart_line("answerer TRN not found", connected=self.connected) and self.state != "failed":
-                return self._fail("answerer TRN not found")
-            return
+            return self._begin_again("answerer TRN not found")
         if self._locate1_shift:
             self._ev(f"answerer TRN found {self._locate1_shift:.1f} s past the prediction (echo-canceller training first)")
         score, self._s0, self._ph, f_hz = loc
@@ -1528,6 +1855,12 @@ class V32Modem(V42Layer):
         self._tx_fallback = int(self._time_of_m(m_end) + 1.5 + TX_AFTER_TRN_END * self.fs)
         self._rx_mode = "train1"
 
+    def _begin_again(self, why: str) -> None:
+        """This start-up leads nowhere any more: another one, if the call's ladder has one left. Carrier and CONNECT
+        stay as they are."""
+        if not self._restart_line(why, connected=self.connected) and self.state != "failed":
+            self._fail(why)
+
     def _reset_training_error(self) -> None:
         """Clear the training-error average and the trailing floor it is judged against."""
         self._tmse = 10.0
@@ -1538,6 +1871,8 @@ class V32Modem(V42Layer):
         self._trn_jump = None           # an error jump waiting to be confirmed as the end of TRN (see _train_known)
         self._trn_ph = 0.0              # carrier loop on the known TRN: phase (rad) and frequency (rad per symbol)
         self._trn_freq = 0.0
+        self._trn_lost = 0              # symbols of it that did not arrive
+        self.eq._norm_avg = None        # the level of this training, not of the one before
 
     def _train_known(self, tap: int, upto: int, next_mode: str) -> None:
         trn = expected_trn(upto, tap)
@@ -1570,12 +1905,29 @@ class V32Modem(V42Layer):
                 g = 1 / corr
                 self._ev(f"second TRN: reused taps rescaled by measured gain {abs(g):.2f} at "
                          f"{math.degrees(cmath.phase(g)):+.0f} degrees over {span} symbols")
+        if self.eq._norm_avg is None:
+            # Its level, from where it was found: loudest where part of that is lost. Judged by its first window only, a
+            # training that began in a gap had the level of silence, and the taps blew up.
+            import numpy as np
+            i = max(0, self._uidx(2 * self._s0 + self._ph))
+            found = np.abs(self.u[i:i + 600]) ** 2
+            if len(found) >= n:
+                self.eq._norm_avg = float(np.quantile(found[:len(found) // n * n].reshape(-1, n).sum(axis=1), .9))
         while self._k - self._s0 < upto:
             c = self._ph + n // 2 + self._cofs
             end = self._uidx(c + 2 * self._k)
             if end >= len(self.u):
                 return
-            x = self.u[end - n + 1: end + 1][::-1]
+            x = self.u[max(0, end - n + 1): end + 1][::-1]
+            pending = getattr(self, "_trn_jump", None)
+            if not self._arrived(x):
+                # The far end's clock runs on, so the training goes on where it is after the gap.
+                self._trn_ph += self._trn_freq
+                self._trn_lost += 1
+                self._k += 1
+                if pending is not None:
+                    pending["at"] += 1
+                continue
             y = sum(w * v for w, v in zip(self.eq.w, x))
             # The carrier offset measured where TRN was located is biased on a strongly distorted line: ISI enters
             # the block correlations it is taken from. V.56bis 7a and 8a (AD-9 with EDD-3) read 0.4 Hz where there
@@ -1585,7 +1937,6 @@ class V32Modem(V42Layer):
             want = trn[self._k - self._s0]
             rot = cmath.exp(-1j * self._trn_ph)
             err = (want - y * rot) / rot
-            pending = getattr(self, "_trn_jump", None)
             if pending is None:
                 self.eq.adapt(x, err, self._mu_tr)
                 perr = (y * rot * want.conjugate()).imag / (abs(want) ** 2 + 1e-9)
@@ -1629,20 +1980,23 @@ class V32Modem(V42Layer):
                 self._tmse_traj.append((done, self._tmse))
             if self.debug and done % 1000 == 0:
                 self._ev(f"   training {done}: mse {self._tmse:.3f} centroid {self._centroid():.2f}")
-            if done == 3000 and self._ref_from_train:
-                self._ref_power = self._rx_power
-                self._ref_from_train = False
-            if done == 1500:
+            if done >= 1500 and self._centroid0 is None:
                 self._centroid0 = self._centroid()          # reference once the taps have formed
             elif done > 1500 and done % self._track_every == 0:
                 self._track_timing()
         self._trained_floor = self._tmse_min if self._tmse_min < 1e8 else None
-        self._ev("equaliser trained" + (f" (error floor {self._trained_floor:.3f})" if self._trained_floor is not None else ""))
-        if self._ref_from_train:
-            # The far end's level, from its training. A TRN shorter than 3000 symbols (ours ends at ~2980, V.32
-            # allows far shorter) used to leave the reference at its fixed start-up value, so "the far end is
-            # transmitting again" became an absolute level and a line 6 dB down never got past wait_resume.
-            self._ref_power = self._rx_power
+        self._ev("equaliser trained" + (f" (error floor {self._trained_floor:.3f})" if self._trained_floor is not None else "")
+                 + (f", {self._trn_lost} symbols of it did not arrive" if self._trn_lost else ""))
+        if not self._learned():
+            # Taps from a lost training are worse than none: the next one started from them and failed as well.
+            self._ev("   nothing learned from it: beginning with a fresh equaliser")
+            self.eq, self._cofs, self._centroid0, self._trained_floor = Equalizer(n), 0, None, None
+            if next_mode != "dd1":              # the caller's first one: it goes by the prediction, and trains again
+                return self._begin_again("training lost")
+        elif self._ref_from_train:
+            # The far end's level, from its training: of what the equaliser was trained on. The level at this moment
+            # can be that of a gap, and then our own echo was "the far end is transmitting" for the rest of the call.
+            self._ref_power = self.eq._norm_avg / n
             self._ref_from_train = False
         if self._tmse_traj:
             # symbols until the training error first came within 2x of its floor: this call's equaliser settling time
@@ -1667,6 +2021,21 @@ class V32Modem(V42Layer):
         else:
             self._rx_mode = next_mode
 
+    def _arrived(self, x) -> bool:
+        """Is this equaliser window whole? Not where it reaches back before the buffer (that left the equaliser without
+        taps for the rest of the call), nor where lost audio, which arrives as silence, fills its newest or its oldest
+        quarter: a window halfway into a gap teaches as little as one inside it."""
+        if len(x) < self.eq.n:
+            return False
+        level, part = self.eq._norm_avg, self.eq.n // 4
+        return level is None or min(sum(abs(v) ** 2 for v in x[:part]),
+                                    sum(abs(v) ** 2 for v in x[-part:])) >= LOST_AUDIO * level / 4
+
+    def _learned(self) -> bool:
+        """Did the last training teach the equaliser anything? Not if its error rules out the lowest rate too."""
+        return (self._trained_floor is not None
+                and self._trained_floor / self._decision_gate(POINTS) < SYNC_LOSS_NORMALISED_MSE)
+
     def _centroid(self) -> float:
         e = [abs(w) ** 2 for w in self.eq.w]
         tot = sum(e) + 1e-12
@@ -1678,12 +2047,18 @@ class V32Modem(V42Layer):
             return
         if self.debug and (self._t // self.blk) % 25 == 0:
             self._ev(f"   wait_resume: rx power {self._rx_power:.3g}, silent blocks {self._silent_blocks}, ec in {self.ec.p_in:.3g} out {self.ec.p_out:.3g}")
+        tx_len, sent = self._tx_train_symbols / BAUD, (self._txn - self._tx_tm0) / self.fs
+        trip = self._round_trip_samples()
+        # It answers our R2 after a round trip. An answerer that has lost our training begins again with AC, and
+        # that we follow; only one that waits as well leaves us here. Longer than such an answerer waits (below).
+        if sent > tx_len + (LONGEST_S / BAUD if trip is None else trip / self.fs) + ECHO_TRAINING_MAX_S \
+                + R3_WORD_BUDGET + UNANSWERED_MARGIN_S:
+            return self._begin_again("answerer did not come back after our training")
         if self._rx_power < self.SILENT_FRAC * self._ref_power:
             self._silent_blocks += 1
             return
         if self._rx_power > self.ACTIVE_FRAC * self._ref_power:
-            tx_len = self._tx_train_symbols / BAUD
-            ready = (self._txn - self._tx_tm0) / self.fs >= tx_len - 0.3
+            ready = sent >= tx_len - 0.3
             if ready and self._silent_blocks >= 10:
                 self._resume_at = self._t / self.fs
                 self._ev("answerer's second transmission started")
@@ -1775,6 +2150,8 @@ class V32Modem(V42Layer):
                 self._freq += self._pll_ki * perr
                 self._ph_acc += self._pll_kp * perr + self._freq
             self._mse = 0.99 * self._mse + 0.01 * abs(d - yr) ** 2
+            if self.state == 'data':
+                self._good.symbol(self)
             if self.debug:
                 a_err = cmath.phase(yr * d.conjugate()) if abs(d) > 0 else 0.0
                 self._dbg.append((a_err, abs(yr) / (abs(d) + 1e-9)))
@@ -1889,9 +2266,9 @@ class V32Modem(V42Layer):
                 if self._r3_deadline is not None and self._t > self._r3_deadline:
                     self._r3_deadline = None
                     if getattr(self, "_r3_after_trn", False):
-                        return self._fail("answerer's rate word R3 did not decode after its second training")
-                    return self._fail("answerer sent no second training sequence and its "
-                                      "repeated rate word did not decode")
+                        return self._begin_again("answerer's rate word R3 did not decode after its second training")
+                    return self._begin_again("answerer sent no second training sequence and its "
+                                             "repeated rate word did not decode")
                 return
             self._r3 = w
             agreed = w & self.my_rate_word
@@ -2038,62 +2415,31 @@ class V32Modem(V42Layer):
                                  "lags": self._echo_search_lags()}
             self._echo_state = "collect"
         elif self._echo_state == "collect":
-            lags = self._echo_search["lags"]
-            if len(self._echo_search["tx"]) >= 1400 and len(self._echo_search["rx"]) >= 1400 + lags:
-                self._echo_state = "search"
-                self._echo_gen = _find_delay_gen(self._echo_search["tx"][:1400], self._echo_search["rx"], lags)
-        elif self._echo_state == "search":
-            for _ in range(1):
-                try:
-                    next(self._echo_gen)
-                except StopIteration as fin:
-                    res = fin.value
-                    tx, rx = self._echo_search["tx"], self._echo_search["rx"]
-                    if res is None:
-                        self._ev("echo: none detected")
-                        self.ec.enabled = False
-                    else:
-                        lag, ratio = res
-                        # the two arrays start at different absolute output indices
-                        lag += self._echo_search["rx0"] - self._echo_search["tx0"]
-                        self._echo_detected_delay = lag
-                        self._ev(f"echo: delay {lag / (2 * BAUD) * 1000:.0f} ms (peak/median {ratio:.0f})")
-                        # taps centred on the peak: a far echo has come through the trunk's and the far hybrid's
-                        # filters and spreads both sides of it
-                        self.ec.configure(max(0, lag - self.ec.L // 2))
-                        # pre-train on what we recorded (the canceller already holds the tx history)
-                        r0 = self._echo_search["rx0"] - (self._echo_search["tx0"] - 0)
-                        for idx, b in enumerate(rx):
-                            self.ec.process(b, self._echo_search["rx0"] + idx, 0.2)
-                    self._echo_state = "done"
-                    self._echo_search = None
-                    return
-
-
-def _find_delay_gen(tx, rx, max_lag, threshold: float = 6.0):
-    """Generator version of find_echo_delay: yields every 20 lags so it can be time-sliced."""
-    if os.environ.get('V32_ECHO_SAFE') == '1':
-        import numpy as np
-        scores = np.abs(np.correlate(np.asarray(rx),np.asarray(tx),'valid')[:max_lag])
-        if len(scores) != max_lag:
-            raise ValueError('echo delay search requires full reference support')
-        best = int(np.argmax(scores))
-        med = float(np.partition(scores,len(scores)//2)[len(scores)//2])+1e-9
-        ratio = float(scores[best]/med)
-        return (best,ratio) if ratio >= threshold else None
-    # numpy in slices of lags, a slice per call: a far echo's search covers thousands of lags (a 1.2 s round trip:
-    # 6300), seconds of CPU as a Python loop
-    import numpy as np
-    n = len(tx)
-    ref, sig = np.asarray(tx), np.asarray(rx)
-    scores = []
-    for start in range(0, max_lag, 200):
-        stop = min(max_lag, start + 200)
-        scores.extend(np.abs(np.correlate(sig[start:stop + n - 1], ref, 'valid')).tolist())
-        yield
-    best = max(range(max_lag), key=lambda i: scores[i])
-    med = sorted(scores)[len(scores) // 2] + 1e-9
-    return (best, scores[best] / med) if scores[best] / med >= threshold else None
+            search = self._echo_search
+            tx, rx, want = search["tx"], search["rx"], ECHO_SEARCH + search["lags"]
+            if len(rx) < want or len(tx) < want:
+                return
+            if sum(abs(v) >= DIGITAL_SILENCE for v in rx) < ECHO_SEARCH and len(rx) < 2 * want:
+                return                                  # audio was lost, or there is no echo: listen on
+            # the two arrays start at different absolute output indices
+            found, offset = find_echo_delay(tx, rx, search["lags"]), search["rx0"] - search["tx0"]
+            if found is not None:
+                lag = found[0] + offset
+                # taps centred on the peak: a far echo has come through the trunk's and the far hybrid's
+                # filters and spreads both sides of it
+                self.ec.configure(max(0, lag - self.ec.L // 2))
+                # on what we recorded: the canceller holds what we sent
+                if self.ec.fit(rx, search["rx0"]) < ECHO_ALONE:
+                    found = None
+            if found is None:
+                self._ev("echo: none detected")
+                self._echo_detected_delay = None
+                self.ec.enabled = False
+            else:
+                self._echo_detected_delay = lag
+                self._ev(f"echo: delay {lag / (2 * BAUD) * 1000:.0f} ms ({found[1]:.0f} times chance)")
+            self._echo_state = "done"
+            self._echo_search = None
 
 
 class _AsyncDeframer:

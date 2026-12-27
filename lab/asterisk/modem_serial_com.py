@@ -396,7 +396,7 @@ class ComSerial:
     """DCE side of a virtual COM pair on Windows. See module docstring."""
 
     supports_modem_control = True
-    is_com = True
+    terminal_kind = "COM"
 
     def __init__(self, device, baud=115200, _kernel=None):
         short, path = normalize_com_device(device)

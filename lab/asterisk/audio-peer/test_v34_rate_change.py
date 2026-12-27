@@ -317,9 +317,9 @@ class ExchangeTests(unittest.TestCase):
             e.receive_b1(qualified=True)
 
     @staticmethod
-    def _zero_rate_mp(ack, c2a=0, a2c=0):
+    def _zero_rate_mp(ack, c2a=0, a2c=0, mask=0):
         """A CRC-valid Type 0 MP with the given rate fields (build_mp refuses the zeros a cleardown uses)."""
-        bits = v34_mp.build_mp(0, max_c2a=1, max_a2c=1, ack=ack, mask=0)
+        bits = v34_mp.build_mp(0, max_c2a=1, max_a2c=1, ack=ack, mask=mask)
         bits[20:24] = [(c2a >> i) & 1 for i in range(4)]       # fields are LSB first
         bits[24:28] = [(a2c >> i) & 1 for i in range(4)]
         info = bits[18:34] + bits[35:51] + bits[52:68]
@@ -426,10 +426,28 @@ class ExchangeTests(unittest.TestCase):
         e.transmitted(e.next_unit())
         self.assertEqual(e.check_timeout(100), RateExchange.CLEARDOWN)
 
+    def test_an_mp_that_permits_no_rate_is_a_cleardown(self):
+        # End of the Line sent 13/0 and Basement 15/15, both with an empty mask (2026-12-26). They leave without the
+        # zero/zero MP' of 11.7.2.3: our MP' ends it.
+        for c2a, a2c in ((13, 0), (15, 15), (12, 12)):
+            with self.subTest(c2a=c2a, a2c=a2c):
+                e = self.make('call')
+                for _ in range(4):
+                    e.transmitted(e.next_unit())
+                sy, _ = tx.bit_symbols(self._zero_rate_mp(0, c2a, a2c) * 2, 'answer', tx.Scrambler('answer'))
+                for r in rotations(sy):
+                    e.feed_rotation(r)
+                self.assertTrue(e.cleardown)
+                self.assertIsNone(e.failed)
+                unit = e.next_unit()
+                self.assertEqual(unit.kind, 'mp_prime')
+                e.transmitted(unit)
+                self.assertEqual(e.failed, RateExchange.CLEARDOWN)
+
     def test_a_single_zero_rate_is_not_a_cleardown(self):
         e = self.make('call')
         sc = tx.Scrambler('answer')
-        sy, _ = tx.bit_symbols(self._zero_rate_mp(0, c2a=0, a2c=12) * 3, 'answer', sc)
+        sy, _ = tx.bit_symbols(self._zero_rate_mp(0, c2a=0, a2c=12, mask=0xfff) * 3, 'answer', sc)
         for r in rotations(sy):
             e.feed_rotation(r)
         self.assertFalse(e.cleardown)
@@ -514,6 +532,33 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(qam.underrun_symbols if hasattr(qam, 'underrun_symbols') else 0, 0)
         self.assertEqual(e.transition_at, (len(old) + 128) / baud)
         self.assertTrue(e.rx_clamped)  # no receive-side qualification supplied
+
+
+class CleardownEndsTheCallTests(unittest.TestCase):
+    def test_the_session_ends_with_the_cleardown_and_waits_through_a_retrain(self):
+        """Basement, 2026-12-26: NO CARRIER came 10 s after the goodbye had been read."""
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from modem_dce import OnlineAudioSession
+        from v34_answer_modem import V34AnswerModem
+        from v34_modem import V34Modem
+        for cls, name in ((V34Modem, 'caller'), (V34AnswerModem, 'answerer')):
+            for cleardown in (True, False):
+                with self.subTest(cls.__name__, cleardown=cleardown):
+                    m = cls(with_v8=False)
+                    m.state, m._phase, m.bit_rate = 'data', 'p2', 33600
+                    setattr(m, name, SimpleNamespace(
+                        rx=lambda x: None, events=[], failed_reason=None, stage='data', data_rate=33600, rx_rate=33600,
+                        info0c=dict(rate3429=1), _rate_cleardown=cleardown, _rate_retrain_reason='the exchange ended'))
+                    session = object.__new__(OnlineAudioSession)
+                    session._v22, session._auto, session._was_up, session._carrier_down_at = m, None, True, None
+                    session._created = session._last_rtp_at = time.monotonic()
+                    session._carrier_loss_seconds, session._want_v42 = 10.0, False
+                    with patch.object(m, 'request_retrain') as retrain:
+                        m.feed_pcm(bytes(320))
+                    session._track_carrier()
+                    self.assertEqual((session.link_lost, retrain.called), (cleardown, not cleardown))
 
 
 if __name__ == '__main__':

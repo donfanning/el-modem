@@ -183,6 +183,11 @@ def with_echo(probe: dict | None, echo: dict | None) -> dict | None:
 # retrain rate clearly inside what the line carries rather than on its edge (31 dB failed 31200 narrowly).
 B1_GAP_DB = 3.0
 B1_STEPDOWNS = 4                  # retrains that lower the rate, beyond the shared retrain budget
+# With more than this in hand, noise damages no frame. On the calls recorded in December 2026 (fifteen minutes of data
+# mode, all far ends) frames were damaged 15 times a second at 3.2 dB, 3.5 at 4.2, 0.9 at 5.2, 0.3 at 6.2, and never
+# in 500 s at 6.5 to 8 dB. Losses on a line that reads better have another cause, and a lower rate has them too. On one
+# that reads worse, clicks and lost audio may still add theirs: the reading does not tell them apart.
+LOSS_FREE_GAP_DB = 6.5
 
 
 # The receiver's own floor in the TRN error: an ideal line (no noise, no impairments) reads 0.0009-0.0010 over the
@@ -232,6 +237,14 @@ def units_supported_by_b1(nmse: float | None, baud: float | None) -> int:
         return 0
     bits = math.log2(1 + 10 ** ((-10 * math.log10(nmse) - B1_GAP_DB) / 10))
     return max(0, min(14, int(bits * baud / 2400)))
+
+
+def noise_damages_frames(nmse: float, rate: int, baud: float) -> bool:
+    """Whether a line that reads ``nmse`` in data mode (inf: beyond measuring) is noisy enough to damage frames at
+    ``rate``."""
+    if nmse <= 0:
+        return False
+    return -10 * math.log10(nmse) - 10 * math.log10(2 ** (rate / baud) - 1) < LOSS_FREE_GAP_DB
 
 
 def min_rate(baud: float | None) -> int:

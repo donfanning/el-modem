@@ -208,6 +208,7 @@ def small_buffers(sock: socket.socket) -> socket.socket:
 class PtySerial:
     supports_modem_control = False
     supports_dte_baud = True
+    terminal_kind = "PTY"
 
     def __init__(self, link: str | None = None):
         import pty  # noqa: PLC0415 -- POSIX only
@@ -413,6 +414,7 @@ class TcpSerial:
     _DTE_BAUD_RATES = tuple(sorted(
         {300, 600, 1200, 1800, 2400, 4800, 7200, 9600, 14400, 19200, 28800,
          38400, 57600, 115200, 230400, 460800, 921600} | set(range(1170, 1213))))
+    terminal_kind = "TCP"
 
     def __init__(self, host: str = "127.0.0.1", port: int = 9100, exclusive: bool = False,
                  baud_control_port: int | None = None):

@@ -132,16 +132,17 @@ def calibrate(observed, linear, nonlinear, *, fit_indices=None):
     return g,e,nmse,ref
 
 
-def _align_wide_b1(eq, windows, centers, phase, freq, prior, receiver):
+def _align_b1(eq, windows, centers, phase, freq, prior, receiver):
     """Fit one static sample offset, preserving the TRN filter and clock rate.
+
+    One number, so half a B1 gives it well at any equalizer length. It was once fitted only where the taps could not
+    be: 48 taps then had to make up for the timing themselves (Level 29 2026-12-24: 26 bit errors, none this way).
 
     Project out complex gain before fitting delay. Use the same interpolator
     as SymbolEq, including the absolute origin of its trimmed baseband. Never
     search a different symbol or use qualification bits to select timing.
     """
     n = len(receiver.linear) // 2
-    if len(prior) < n:
-        return windows, 0.
     offsets = (np.arange(len(prior)) - eq.span) * eq.R.spl / 2
     positions = np.asarray(centers)[:, None] - getattr(eq.R, '_bb_origin', 0) + offsets
     # A trimmed capture cannot support this fit. Avoid extrapolating either edge.
@@ -192,9 +193,42 @@ def _align_wide_b1(eq, windows, centers, phase, freq, prior, receiver):
     return np.vstack((aligned, sample(delta, slice(n, None)))), delta
 
 
-def refine_taps(receiver, windows, observed, prior, *, fit_symbols=None,
-                ridge_scale=1e-4):
-    """Refine equalizer taps against known B1 waveform observations.
+def _tap_correction(A, prior, blocks=4):
+    """How far to move ``prior`` towards the taps that fit the rows of ``A``: a function of the wanted outputs that
+    returns (error, taps), the error being that of each block of rows predicted from the others.
+
+    The strength of the ridge that holds the taps to ``prior`` is the one that predicts best; keeping ``prior`` as it
+    is competes too. A fixed weak ridge moved 48 taps on 60 rows whatever the line said. That is right when the
+    prior is off (Level 29 2026-12-24, at the connect: 0.0058 -> 0.0005) and fits noise when it is good (the same
+    call after an exchange: the fitted half read 0.00015 and the other 0.00105, with 137 bit errors where the prior
+    had none).
+
+    Blocks, not single rows: a row and the next share all but two of their samples, and with them the noise, so a
+    single row is predicted from its neighbours better than any other symbol will be."""
+    ridges=max(float(np.linalg.norm(A,2))**2,1e-300)*10.**np.arange(-6,1.5,.5)
+    base=A@prior
+    parts=[]
+    for held in np.array_split(np.arange(len(A)),min(blocks,len(A))):
+        rest=np.setdiff1d(np.arange(len(A)),held)
+        U,s,Vh=np.linalg.svd(A[rest],full_matrices=False)
+        parts.append((held,rest,U.conj().T,A[held]@Vh.conj().T,s[:,None]/(s[:,None]**2+ridges)))   # [.., ridge]
+    U,s,Vh=np.linalg.svd(A,full_matrices=False)
+    def fit(target):
+        missing=target-base
+        errors=np.zeros(len(ridges))
+        for held,rest,Uh,seen,weight in parts:
+            errors+=np.sum(abs(missing[held,None]-seen@(weight*(Uh@missing[rest])[:,None]))**2,axis=0)
+        errors/=len(A)
+        stay=float(np.mean(abs(missing)**2))
+        best=int(np.argmin(errors))
+        if not errors[best]<stay:
+            return stay,prior.copy()
+        return float(errors[best]),prior+Vh.conj().T@(s/(s*s+ridges[best])*(U.conj().T@missing))
+    return fit
+
+
+def refine_taps(receiver, windows, observed, prior, *, fit_symbols=None):
+    """Refine equalizer taps against known B1 waveform observations. Returns (calibration NMSE, taps).
 
     Offline state comparisons must call this for every hypothesis, rather than
     reusing outputs that were fitted against a different B1 reference. The
@@ -204,29 +238,32 @@ def refine_taps(receiver, windows, observed, prior, *, fit_symbols=None,
     first=(len(receiver.linear)//2 if fit_symbols is None else int(fit_symbols))
     if not 1 <= first <= len(receiver.linear):
         raise ValueError('tap-refinement fit_symbols must be inside B1')
-    if not math.isfinite(float(ridge_scale)) or float(ridge_scale)<0:
-        raise ValueError('tap-refinement ridge_scale must be finite and nonnegative')
     A=np.asarray(windows)[:first]
-    ridge=float(ridge_scale)*float(np.linalg.norm(A,ord=2)**2)
-    normal=A.conj().T@A+ridge*np.eye(A.shape[1])
+    prior=np.asarray(prior)
     # Half a B1 is 60-64 symbols. With fewer rows than taps (an equalizer widened for a dispersive line: span 62 is
-    # 124 taps) the least-squares refit is underdetermined and only the ridge holds it: it reproduces the fitted
-    # half and is wrong everywhere else (V.56bis 7a: phase-4 TRN NMSE 0.010, B1 held-out 0.18 with 153 errors). There
+    # 124 taps) the least-squares refit is underdetermined and only a ridge holds it: it reproduced the fitted
+    # half and was wrong everywhere else (V.56bis 7a: phase-4 TRN NMSE 0.010, B1 held-out 0.18 with 153 errors). There
     # the phase-4 taps, trained on ~1500 TRN symbols, keep their shape and only one complex gain is refitted.
     gain_only=A.shape[0]<=A.shape[1]
-    Ap=A@np.asarray(prior) if gain_only else None
+    if gain_only:
+        Ap=A@prior
+    else:
+        correct=_tap_correction(A,prior)
     def fit(log_energy):
         energy=math.exp(log_energy)
         ref=projection(receiver.linear,energy) if receiver.profile.nonlinear else receiver.linear
         g=np.vdot(ref[:first],observed[:first])/np.vdot(ref[:first],ref[:first])
         target=g*ref[:first]
+        power=float(np.mean(abs(target)**2))
+        if not power>0:                                              # silence: nothing to fit to
+            return math.inf,prior.copy()
         if gain_only:
             c=np.vdot(Ap,target)/max(float(np.vdot(Ap,Ap).real),1e-30)
-            taps=c*np.asarray(prior)
+            taps=c*prior
+            error=float(np.mean(abs(A@taps-target)**2))
         else:
-            taps=np.linalg.solve(normal,A.conj().T@target+ridge*prior)
-        error=float(np.mean(abs(A@taps-target)**2)/np.mean(abs(target)**2))
-        return error,taps
+            error,taps=correct(target)
+        return error/power,taps
     if not receiver.profile.nonlinear:
         return fit(0)
     center=math.log(float(np.mean(abs(receiver.linear)**2)))
@@ -240,6 +277,41 @@ def refine_taps(receiver, windows, observed, prior, *, fit_symbols=None,
         else:
             lo,a,fa=a,b,fb; b=lo+ratio*(hi-lo); fb=fit(b)[0]
     return fit((lo+hi)/2)
+
+
+def _delayed(taps, delay):
+    """The same equalizer reading ``delay`` tap spacings later: its taps, moved by a windowed sinc."""
+    at=np.arange(len(taps))
+    t=at-(at[:,None]+delay)
+    return (np.sinc(t)*np.cos(np.pi*np.clip(t/20,-.5,.5))**2)@taps
+
+
+def _trn_taps(engine, length):
+    """Taps fitted to the phase-4 TRN just before this B1 (Phase4Receiver.trn_fitted_taps), or None. After an
+    exchange in a connected call there was no TRN: the equalizer has followed the line since the one long ago.
+
+    None as well once the clock fit has moved the timing: these belong to the timing before it. An accepted fit gives
+    the equalizer taps fitted to the TRN as moved; the gate's fallback keeps the running ones. Over the 8 such B1s recorded on real lines (2026-12-24) these read
+    1.8 times worse, and B1's calibration half, too short to tell, took them twice."""
+    fitted=getattr(getattr(engine,'_p4rcv',None),'trn_fitted_taps',None)
+    clock=getattr(getattr(engine,'receive_dsp',None),'clock',None)
+    if fitted is None or getattr(engine,'_connected_rate_b1',False) or getattr(clock,'applied',False):
+        return None
+    taps=fitted()
+    return taps if taps is not None and len(taps)==length and np.all(np.isfinite(taps)) else None
+
+
+def _best_taps(receiver, windows, observed, running, trained):
+    """refine_taps() from the running equalizer's taps and from those fitted to the TRN, whichever B1's calibration
+    half shows to be better: the fit averages over the TRN, the running taps carry the noise of their own steps."""
+    best=refine_taps(receiver,windows,observed,running)
+    if trained is not None:
+        other=refine_taps(receiver,windows,np.asarray(windows)@trained,trained)
+        receiver.diagnostics.update(taps_from='trn fit' if other[0]<best[0] else 'equalizer',
+                                    tap_calibration_nmse_both=(best[0],other[0]))
+        if other[0]<best[0]:
+            best=other
+    return best
 
 
 def calibration_scores(observed, linear, nonlinear):
@@ -483,6 +555,147 @@ class Receiver:
             self.diagnostics['qualification_timing_cpu_ns'] = timings
         return g,ref
 
+    def start_from_known(self, candidates):
+        """Take up data after a B1 with bit errors, from what is known to have been sent instead of what was decoded.
+
+        ``candidates``: (taps, windows, timing offset) of equalizers to choose from. Returns the one that reads all of
+        B1 with the least noise, and its gain; None when no data can be received this way. The noise is told by the
+        median, so that a click on a few symbols does not count as noise, and symbols far outside of it do not enter
+        the gain. The limit is where data mode could not measure the line either (v34_quality) and would retrain: B1
+        read at a wrong place or in a wrong state is far beyond it. A click is over when data begins; after a step of
+        the delay nothing fits any more, however well B1 read until then. So the last frame must fit throughout."""
+        from v34_quality import _FOLD
+        best=None
+        for taps,W,delta in candidates:
+            y=np.asarray(W)@taps
+            use=np.arange(len(y))
+            try:
+                for _ in range(8):
+                    g,energy,_,ref=calibrate(y,self.linear,self.profile.nonlinear,fit_indices=use)
+                    error=abs(y/g-ref)**2
+                    noise=float(np.median(error))/math.log(2)
+                    fits=error<=2*math.log(len(y))*noise                      # beyond it: one symbol in len(y)**2
+                    kept=np.flatnonzero(fits)
+                    if len(kept)==len(use):
+                        break
+                    use=kept
+            except ValueError:
+                continue
+            if math.isfinite(noise) and (best is None or noise<best[0]):
+                best=noise,g,energy,(taps,W@taps,delta),len(y)-len(use),float(np.mean(abs(ref)**2)),fits[-8:].all()
+        if best is None or not best[0]<_FOLD[-1][1]*2/3 or not best[-1]:
+            return None
+        noise,g,self.energy,chosen,hit,power,_=best
+        self.b1_gain=g
+        self.drx=vr.DataRx(self.profile.rate,self.profile.baud,expanded=self.profile.shaping,precoder=self.h)
+        self.drx.conv.d=list(self.initial_state)
+        bits=[]
+        for i in range(0,len(self.expected_mapper),8):
+            bits.extend(self.drx.decode_frame(list(self.expected_mapper[i:i+8]))[0])
+        if bits!=self.expected:
+            raise RuntimeError('the B1 reference does not decode to itself')
+        self.bits=bits
+        self.slicer_hist=list(self.drx.x_hist)
+        self._native_hist_synced=False
+        self.vit=self.detector(start=True)
+        self.diagnostics.update(started_with_errors=True,symbols_hit=hit,energy=self.energy,gain_real=g.real,
+            gain_imag=g.imag,held_out_nmse_as_read=self.diagnostics['held_out_nmse'],held_out_nmse=noise/power)
+        return (*chosen,g)
+
+    def start_from_decisions(self, windows, taps, states):
+        """Take up data after a B1 that is not the standard sequence all through, from what the far end did send.
+
+        Real modems garble the start of B1 and are right by the end of it (2026-12-26): Basement BBS sends one mapping
+        frame of filler first, Shurato's starts from another encoder state after a retrain, and Magnum, Heights and
+        Absolute Oldschool send 35 to 65 right bits, then others, then right ones again. All of it is on the grid and
+        in step with the frames, so it is no trouble to a receiver that does not insist on the first bits: a
+        descrambler finds its place by itself within 23.
+
+        The block is decided without a reference, and its second half has to be the scrambled ones to the last bit: what
+        the standard check asks of the half it was not fitted to, and proof of rate, frames, trellis, scrambler and a
+        line that carries them. (All ones before descrambling as well prove nothing: a steady tone reads like that.)
+
+        ``taps``: equalizers to choose from; without a reference to fit it to, the timing is searched for as well. A
+        generator, so that a caller with a call to serve does a few milliseconds per step; its value is (taps, outputs,
+        0., gain) as start_from_known returns, or None. For the plain profile only, which is what we ask for: elsewhere
+        the points sent are not on the grid."""
+        if any(self.h) or self.profile.nonlinear:
+            return None
+        A=np.asarray(windows);n=len(A)
+        grid=lambda z:2*np.round((z.real-1)/2)+1+1j*(2*np.round((z.imag-1)/2)+1)
+        reach=float(max(abs(self.drx._pts.real).max(),abs(self.drx._pts.imag).max()))
+        power=float(np.mean(abs(self.linear)**2))
+        def gain(y):
+            """(miss, gain): the level of one block tells the gain to some percent only, the grid tells it exactly.
+            Steps small enough that the outermost points stay well inside their cells."""
+            level=math.sqrt(float(np.mean(abs(y)**2))/power)
+            if not (math.isfinite(level) and level>0):
+                return math.inf,0j
+            gains=level*(1+np.arange(-.2,.2,.25/reach))
+            z=y/gains[:,None]
+            g=complex(gains[int(np.argmin(np.mean(abs(z-grid(z))**2,axis=1)))])
+            for _ in range(3):
+                u=grid(y/g)
+                g=complex(np.vdot(u,y)/np.vdot(u,u))
+            return float(np.mean(abs(y/g-grid(y/g))**2)),g
+        best=(math.inf,)
+        delays=np.arange(-10,11)*.02                                            # half symbols; _align_b1's range
+        pauses=delays[6::7]
+        for h in taps:
+            for delay in delays:
+                moved=_delayed(h,delay)
+                miss,g=gain(A@moved)
+                if miss<best[0]:
+                    best=miss,g,moved
+                if delay in pauses:
+                    yield
+        if not math.isfinite(best[0]):
+            return None
+        _,g,h=best
+        def decisions(y,g,state):
+            initial,self.initial_state=self.initial_state,tuple(state)
+            try:
+                det=self.detector()
+            finally:
+                self.initial_state=initial
+            det.record_snapshots=False
+            det.feed_many((y/g).reshape(-1,2))
+            det.flush()
+            u=np.array([x for pair in det.decided for x in pair])
+            return abs(y/g-u)**2,u
+        chosen=None
+        for state in states:
+            error,u=decisions(A@h,g,state)
+            if chosen is None or error.sum()<chosen[0].sum():
+                chosen=error,u,tuple(state)
+            yield
+        error,u,state=chosen
+        nmse=float(np.mean(error)/np.mean(abs(u)**2))
+        if n>A.shape[1]:                                         # as in refine_taps: enough symbols to fit the taps to
+            missed,h=_tap_correction(A,h)(g*u)
+            nmse=missed/float(np.mean(abs(g*u)**2))
+            _,g=gain(A@h)
+            yield
+            u=decisions(A@h,g,state)[1]
+        drx=vr.DataRx(self.profile.rate,self.profile.baud,expanded=self.profile.shaping,precoder=self.h)
+        drx.conv.d=list(state)
+        bits=[]
+        for i in range(0,n,8):
+            bits.extend(drx.decode_frame(list(u[i:i+8]))[0])
+        plain=vr.descramble_stream(bits,[0]*23,self.role)
+        first=max((i+1 for i,bit in enumerate(plain) if not bit),default=0)
+        if first>len(bits)//2 or all(bits[first:]):
+            return None
+        self.initial_state,self.drx,self.bits,self.b1_gain=state,drx,bits,g
+        self.slicer_hist=list(drx.x_hist)
+        self._native_hist_synced=False
+        self.vit=self.detector(start=True)
+        self.diagnostics.update(started_with_errors=True,started_from='decisions',right_from_bit=first,
+            gain_real=g.real,gain_imag=g.imag,initial_trellis_state=list(state),
+            differential_convention='continued' if any(state) else 'reset',
+            held_out_nmse_as_read=self.diagnostics['held_out_nmse'],held_out_nmse=nmse)
+        return h,A@h,0.,g
+
     def decide(self, y):
         """Forward waveform target for NLMS/PLL; separate from delayed trellis decisions."""
         x=inverse_projection(y,self.energy) if self.profile.nonlinear else y
@@ -600,9 +813,9 @@ def initialize(engine, eq, remote_role, baud, policy=None, capture_budget=None,
 
     If ``staged`` is omitted, this function's standalone environment default
     is synchronous; ``V34_B1_QUALIFY_STAGED=1`` opts into one bounded stage
-    per call. The V.34 caller data path passes this argument explicitly and
-    defaults it to staged unless ``V34_B1_QUALIFY_STAGED=0``. The answerer
-    does not use that caller override. Staging preserves the captured B1
+    per call. The V.34 caller, answerer and rate exchange pass this argument
+    explicitly and default it to staged unless ``V34_B1_QUALIFY_STAGED=0``.
+    Staging preserves the captured B1
     observations and acceptance rule while allowing PCM buffering between
     stages.
     """
@@ -710,7 +923,6 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
     windows=np.asarray(windows)
     if timing_enabled:
         init_timing['b1_window_capture_ns'] = capture_cpu_ns
-        stage_started = time.thread_time_ns()
     source_offset=getattr(engine,'_p4_x0',None)
     if source_offset is None:
         source_offset=engine._p3['x0']
@@ -729,6 +941,7 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         engine._b1_inputs['timing_start']=np.array([timing_state_start['sample_position'],
             timing_state_start['samples_per_symbol'],timing_state_start['timing_velocity'],timing_state_start['carrier_phase']])
     yield False
+    stage_started = time.thread_time_ns() if timing_enabled else 0      # not the calls between two stages
     candidates=[]
     states=policy.initial_states
     candidate_scores=[]
@@ -772,14 +985,14 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         return False
     stage_started = time.thread_time_ns() if timing_enabled else 0
     receiver=Receiver(selected_profile,remote_role,state)
-    yield False
     if timing_enabled:
         init_timing['receiver_construct_ns'] = time.thread_time_ns() - stage_started
+    yield False
     receiver.diagnostics.update(search_evidence)
     receiver.diagnostics.update(differential_convention='continued' if any(state) else 'reset',
         convention_policy=policy.label,boundary_offset=shift-margin,calibration_nmse=score,
         rate_candidates=len(profiles),state_candidates=len(states),boundary_candidates=len(policy.boundary_offsets))
-    refined_h=None
+    refined_h=trained=None
     timing_delta=0.
     stage_started = time.thread_time_ns() if timing_enabled else 0
     if score>1e-4:
@@ -787,15 +1000,15 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         # with the linear channel; a channel mismatch must not masquerade as
         # nonlinear expansion. Held-out windows are never used in the fit.
         W=windows[shift:shift+len(receiver.linear)]
-        if len(snapshot['h']) >= len(receiver.linear)//2:
-            W,timing_delta=_align_wide_b1(eq,W,centers[shift:shift+len(W)],
-                snapshot['phase']+(shift-margin)*snapshot['freq'],snapshot['freq'],snapshot['h'],receiver)
-            receiver.diagnostics['b1_timing_delta_samples']=timing_delta
-            if timing_delta:
-                observed=W@snapshot['h']
-                if getattr(engine,'_receive_trace',False):
-                    engine._b1_inputs.update(aligned_windows=W,timing_delta_samples=timing_delta)
-        refined_score,refined_h=refine_taps(receiver,W,observed,snapshot['h'])
+        W,timing_delta=_align_b1(eq,W,centers[shift:shift+len(W)],
+            snapshot['phase']+(shift-margin)*snapshot['freq'],snapshot['freq'],snapshot['h'],receiver)
+        receiver.diagnostics['b1_timing_delta_samples']=timing_delta
+        if timing_delta:
+            observed=W@snapshot['h']
+            if getattr(engine,'_receive_trace',False):
+                engine._b1_inputs.update(aligned_windows=W,timing_delta_samples=timing_delta)
+        trained=_trn_taps(engine,len(snapshot['h']))
+        refined_score,refined_h=_best_taps(receiver,W,observed,snapshot['h'],trained)
         observed=W@refined_h
         receiver.diagnostics['tap_calibration_nmse']=refined_score
     if timing_enabled:
@@ -822,6 +1035,33 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         engine.failed_reason=str(exc)
         return False
     yield False
+    started=None
+    if (not receiver.diagnostics['qualified'] and policy.label in ('standard',DUAL_CONVENTION)
+            and selected_profile.rate==profile.rate and shift==margin):
+        plain=windows[shift:shift+len(receiver.linear)]
+        if getattr(engine,'_connected_rate_b1',False):
+            # After an exchange the equalizer has already received data and nothing was trained: a full retrain (about
+            # ten seconds) would only find the same line. B1's errors say that something hit it, or that this rate is
+            # too much for the line. Data mode tells which, and the way back from there is another exchange
+            # (v34_auto_rate).
+            started=receiver.start_from_known([(snapshot['h'],plain,0.)]
+                +([(refined_h,W,timing_delta)] if refined_h is not None else []))
+        if started is None:
+            search=receiver.start_from_decisions(plain,[h for h in (snapshot['h'],trained) if h is not None],states)
+            spent=0
+            while True:
+                stage_started = time.thread_time_ns() if timing_enabled else 0
+                try:
+                    next(search)
+                except StopIteration as done:
+                    started=done.value
+                    break
+                finally:
+                    if timing_enabled:
+                        spent += time.thread_time_ns() - stage_started
+                        init_timing['decision_search_ns'] = spent
+                yield False
+        yield False
     # Restore and advance exactly to the selected B1/data boundary.
     eq.__dict__.update(snapshot)
     eq.adapt=False; eq.k=engine._rx_b1-margin; eq.phase-=margin*eq.freq
@@ -838,14 +1078,23 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
         and policy.label in ('standard',DUAL_CONVENTION) and selected_profile.rate==profile.rate
         and not any(state) and shift==margin)
     engine._dbg_b1=(observed.copy(),ref.copy(),g)
-    engine._ev(f"B1: errors={receiver.diagnostics['bit_errors']} held-out NMSE={receiver.diagnostics['held_out_nmse']:.6g}")
+    engine._ev(f"B1: errors={receiver.diagnostics['bit_errors']} held-out NMSE={receiver.diagnostics.get('held_out_nmse_as_read',receiver.diagnostics['held_out_nmse']):.6g}")
     rcv = getattr(engine, "_p4rcv", None)
     if rcv is not None and getattr(rcv, "trn_errors", None):
         end = rcv.trn_end if rcv.trn_end is not None else None
         windows = [(a, b, rcv.trn_nmse(a, b)) for a, b in ((128, 384), (384, 768), (768, end)) if b is None or a < b]
         engine._ev("phase-4 TRN NMSE (calibration, symbols): "
                    + ", ".join(f"{a}-{b or 'end'} {v:.5g}" for a, b, v in windows if v is not None))
-    if not receiver.diagnostics['qualified']:
+    if started is not None:
+        refined_h,observed,timing_delta,g=started
+        q=receiver.diagnostics
+        if q.get('started_from')=='decisions':
+            engine._ev(f"B1 is not the standard one but right from bit {q['right_from_bit']} of {q['bit_count']} on "
+                       f"(NMSE {q['held_out_nmse']:.6g}): data starts from what was sent")
+        else:
+            engine._ev(f"B1 had {q['bit_errors']} errors: data starts from the known sequence "
+                       f"(NMSE {q['held_out_nmse']:.6g}, {q['symbols_hit']} symbols hit)")
+    if not (receiver.diagnostics['qualified'] or receiver.diagnostics.get('started_with_errors')):
         engine.b1_failed=True                 # V34Modem retrains on this (11.5.1.1) instead of ending the call
         engine.failed_reason='B1 receive qualification failed'
         return False

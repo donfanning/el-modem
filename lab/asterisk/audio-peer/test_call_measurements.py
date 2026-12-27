@@ -262,6 +262,37 @@ class V32RestartTests(unittest.TestCase):
         self.assertEqual(m._answerer_restarts, 1)
         self.assertEqual(m.state, "aa")
 
+    def test_our_echo_over_the_held_ac_and_single_lost_packets_are_no_break(self):
+        # An answerer that notices our silence late holds its AC past the end we expect; nothing before it was a break.
+        import math
+        own = lambda t0: [a + 2500.0 * math.sin(2 * math.pi * 1800 * (t0 + i) / 8000) for i, a in enumerate(self.ac(t0))]
+        for name, before in (("echo", [own] * 5), ("lost packets", [self.ac, None, self.ac, None, self.ac, None]),
+                             ("lost packets under echo", [None, own, None, own, None])):
+            with self.subTest(name):
+                m = self.modem(rtt=0.5)
+                self.assertEqual(m._restart_break_blocks(160), 2)
+                late = m._held_ac_end() + 20 * 160
+                self.feed(m, [b and b(m._t) for b in before])
+                while m._t < late:
+                    self.feed(m, [self.ac(m._t)])
+                self.assertEqual(m._answerer_restarts, 0)
+                # Its S has the same three lines as AC with our echo in it, and comes when no echo of ours can.
+                self.feed(m, [own(m._t) for _ in range(5)])
+                self.feed(m, [self.ac(m._t) for _ in range(3)])
+                self.assertEqual(m._answerer_restarts, 1)
+
+    def test_our_own_round_trip_counts_where_nobody_entered_it(self):
+        # A forced V.32 mode. 700 ms lost on the way of our CC: the round trip we measured is 0.8 s, the true one 60 ms,
+        # and the new AC comes 0.2 s after we went quiet. It may last for little more than a second.
+        m = self.modem()
+        m._cc_rx_at = m._rev2_at - m.blk // 2 - 6400
+        self.feed(m, [None] * 10)
+        while m._t + 160 <= 8000 + 6400:                                                 # may still be the AC it holds
+            self.feed(m, [self.ac(m._t)])
+        self.assertEqual(m._answerer_restarts, 0)
+        self.feed(m, [self.ac(m._t) for _ in range(5)])
+        self.assertEqual(m._answerer_restarts, 1)
+
     def test_without_measurements_the_old_one_second_rule_holds(self):
         m = self.modem()
         self.feed(m, [None] * 4 + [self.ac(0)] * 49)

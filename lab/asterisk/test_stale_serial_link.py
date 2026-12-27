@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -50,6 +51,10 @@ class StaleSerialLinkTest(unittest.TestCase):
         worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', '--worker'])
         try:
             (self.dir / 'worker.pid').write_text(str(worker.pid))
+            cmdline = Path(f'/proc/{worker.pid}/cmdline')       # empty for a moment after Popen returns
+            deadline = time.monotonic() + 10
+            while cmdline.exists() and b'--worker' not in cmdline.read_bytes() and time.monotonic() < deadline:
+                time.sleep(.001)
             with self.assertRaisesRegex(ValueError, 'running worker'):
                 clear_stale_serial_link(self.dir)
             self.assertTrue(self.link.is_symlink())

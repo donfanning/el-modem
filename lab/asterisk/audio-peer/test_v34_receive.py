@@ -1,7 +1,10 @@
 """Receive-domain and known-bit tests; expected samples include independent equations."""
+import os
 import random
+import time
 import unittest
 from itertools import product
+from unittest.mock import patch
 import numpy as np
 import v34_data as vd
 import v34_datarx as dr
@@ -155,13 +158,13 @@ class ReceiveTests(unittest.TestCase):
             rx.Receiver(vn.DirectionParameters(9600,3200,1800,trellis=2),'answer')
 
 
-class WideB1TimingTests(unittest.TestCase):
-    def fixture(self, offset, role='answer', nonlinear=False):
+class B1TimingTests(unittest.TestCase):
+    def fixture(self, offset, role='answer', nonlinear=False, L=60, sent=None):
         from types import SimpleNamespace as NS
         from v34_rx import SymbolEq
         profile=vn.DirectionParameters(28800,3429,1959,nonlinear=nonlinear)
         receiver=rx.Receiver(profile,role)
-        x=receiver.linear
+        x=receiver.linear if sent is None else sent
         if nonlinear:
             x=rx.projection(x,500.)
         # Independently synthesize a Nyquist waveform with a known clock
@@ -171,9 +174,9 @@ class WideB1TimingTests(unittest.TestCase):
         centers=100+np.arange(n)*spl
         phase,freq=.3,.001
         z=np.sinc((np.arange(520)[:,None]-centers-offset)/spl)@(x*np.exp(1j*(phase+freq*np.arange(n))))
-        h=np.zeros(60,complex)
-        h[30]=1
-        R=NS(_span=30,taps=h,spl=spl,fc=1959.,baud=24000/7,_z=z,
+        h=np.zeros(L,complex)
+        h[L//2]=1
+        R=NS(_span=L//2,taps=h,spl=spl,fc=1959.,baud=24000/7,_z=z,
              _bb_origin=500,lag=600.,LEAD=0,delay=0)
         eq=SymbolEq(R,0)
         eq.phase,eq.freq=phase,freq
@@ -195,6 +198,177 @@ class WideB1TimingTests(unittest.TestCase):
                 self.assertEqual(eq.k,len(r.linear))
                 self.assertAlmostEqual(eq.phase,.3+eq.k*.001)
 
+    def test_shorter_equalizers_are_timed_as_well(self):
+        # 48 taps can hide a wrong timing in the half they are fitted to, and only there (Level 29 2026-12-24)
+        for L in (24,48,52):
+            for role,offset in (('answer',.12),('call',-.10)):
+                with self.subTest(L=L,role=role):
+                    engine,eq,r,_=self.fixture(offset,role,L=L)
+                    self.assertTrue(rx.initialize(engine,eq,role,3429,capture_budget=0,staged=False),engine.failed_reason)
+                    self.assertAlmostEqual(engine.rx_qualification['b1_timing_delta_samples'],offset,delta=.01)
+                    self.assertEqual(eq.dt,engine.rx_qualification['b1_timing_delta_samples'])
+                    self.assertLess(engine.rx_qualification['held_out_nmse'],1e-4)
+
+    def after_exchange(self, hit=(), noise=0., connected=True, first=0, seed=3, step=None, **kw):
+        """B1 of a 11.6 exchange, received on an equalizer already in use; ``hit``: symbols a click lands on; ``step``:
+        (symbol, baseband samples) from which on everything arrives later."""
+        engine,eq,r,_=self.fixture(0.,**kw)
+        engine._connected_rate_b1,engine._rx_b1=connected,first
+        size=np.sqrt(np.mean(abs(r.linear)**2));spl=7/3
+        for k in hit:
+            eq.R._z[round(100+k*spl)]+=(-1)**k*1.5j*size
+        if step is not None:
+            at,n=round(100+step[0]*spl),round(step[1])
+            z=eq.R._z
+            eq.R._z=np.r_[z[:at],np.zeros(n),z[at:-n]] if n>0 else np.r_[z[:at],z[at-n:],np.zeros(-n)]
+        rng=np.random.default_rng(seed)
+        eq.R._z=eq.R._z+np.sqrt(noise/2)*(rng.standard_normal(len(eq.R._z))+1j*rng.standard_normal(len(eq.R._z)))
+        done=rx.initialize(engine,eq,'answer',3429,capture_budget=0,staged=False)
+        return done,engine,eq,r
+
+    def test_a_click_on_b1_does_not_cost_the_receiver_of_an_exchange(self):
+        for nonlinear in (False,True):
+            done,clean,eq0,r=self.after_exchange(nonlinear=nonlinear)
+            self.assertTrue(done and clean.rx_qualification['qualified'])
+            self.assertNotIn('started_with_errors',clean.rx_qualification)
+            for hit in (range(20,24),range(80,85),range(105,110)):
+                with self.subTest(nonlinear=nonlinear,hit=hit):
+                    done,engine,eq,_=self.after_exchange(hit,nonlinear=nonlinear)
+                    q=engine.rx_qualification
+                    self.assertTrue(done,engine.failed_reason)
+                    self.assertGreater(q['bit_errors'],0)
+                    self.assertFalse(q['qualified'] or q['standard_qualification'])      # told as it was read
+                    self.assertTrue(q['started_with_errors'])
+                    self.assertIsNone(engine.failed_reason)
+                    self.assertFalse(getattr(engine,'b1_failed',False))
+                    self.assertGreaterEqual(q['symbols_hit'],2)
+                    self.assertLess(q['held_out_nmse'],1e-4)                             # the line, without the click
+                    for name in ('m4','frame_pos'):
+                        self.assertEqual(getattr(engine._rx_state['drx'],name),getattr(clean._rx_state['drx'],name))
+                    self.assertEqual(engine._rx_state['drx'].conv.d,clean._rx_state['drx'].conv.d)
+                    np.testing.assert_allclose(engine._rx_state['drx'].x_hist,clean._rx_state['drx'].x_hist)
+                    self.assertEqual(engine._rx_state['hist'],clean._rx_state['hist'])
+                    got,want=engine._rx_state['receiver'],clean._rx_state['receiver']
+                    np.testing.assert_allclose(got.slicer_hist,want.slicer_hist)
+                    np.testing.assert_array_equal(got.vit.metric,want.vit.metric)
+                    np.testing.assert_allclose(got.vit.x_hist,want.vit.x_hist)
+                    self.assertAlmostEqual(got.vit.energy/want.vit.energy,1,delta=.05)
+                    self.assertEqual((got.vit.m4,engine._rx_state['vit']),(want.vit.m4,got.vit))
+                    self.assertEqual((eq.k,eq.dt,eq.phase),(eq0.k,eq0.dt,eq0.phase))
+                    self.assertLess(np.linalg.norm(eq.h-eq0.h),.01*np.linalg.norm(eq0.h))
+
+    def test_a_delay_step_inside_b1_is_not_a_click(self):
+        # From the step on every symbol is wrong, and so is all that follows; most of B1 can still read perfectly.
+        # What hits the last symbols only cannot be told from it.
+        for case in (dict(step=(75,16)),dict(step=(100,16)),dict(step=(108,-2)),dict(hit=range(117,120))):
+            with self.subTest(**case):
+                done,engine,_,_=self.after_exchange(**case)
+                q=engine.rx_qualification
+                self.assertGreater(q['bit_errors'],0)
+                self.assertFalse(done or 'started_with_errors' in q)
+                self.assertTrue(engine.b1_failed)
+                self.assertEqual(engine.failed_reason,'B1 receive qualification failed')
+
+    def test_too_much_noise_for_the_rate_starts_and_a_lost_place_does_not(self):
+        done,engine,_,_=self.after_exchange(noise=.65,seed=1)                    # wrong decisions, but data mode can tell
+        self.assertGreater(engine.rx_qualification['bit_errors'],0)
+        self.assertTrue(done and engine.rx_qualification['started_with_errors'])
+        for case in (dict(noise=2.),dict(first=1)):                       # noise fills the cells; not where B1 is
+            with self.subTest(**case):
+                done,engine,_,_=self.after_exchange(**case)
+                self.assertFalse(done)
+                self.assertTrue(engine.b1_failed)
+                self.assertEqual(engine.failed_reason,'B1 receive qualification failed')
+
+    def test_after_a_training_b1_still_has_to_be_right(self):
+        done,engine,_,_=self.after_exchange(range(80,85),connected=False)
+        self.assertFalse(done)
+        self.assertTrue(engine.b1_failed)
+
+    def garbled(self, role, wrong, state=(0,0,0,0), seed=7):
+        """(symbols, bits, transmitter) of a B1 whose bits in the slice ``wrong`` are others; the scrambler starts from
+        zero again where they end, as the real ones do (Basement, Magnum, Heights: 2026-12-26)."""
+        tx=vd.DataTx(28800,3429);tx.conv.d=list(state)
+        ones=rx.Receiver(vn.DirectionParameters(28800,3429,1959),role).expected
+        bits=list(ones);gen=random.Random(seed)
+        bits[wrong]=[gen.getrandbits(1) for _ in bits[wrong]]
+        bits[wrong.stop:]=ones[:len(ones)-wrong.stop]
+        return np.asarray(tx.data_frame(bits)),bits,tx
+
+    def test_a_b1_garbled_at_its_start_is_as_good_as_a_standard_one(self):
+        for role in ('answer','call'):
+            for name,wrong,state in (('a frame of filler',slice(0,68),(0,0,0,0)),('a bad buffer',slice(65,256),(0,0,0,0)),
+                                     ('another encoder state',slice(0,0),(1,0,1,1)),('all right',slice(0,0),(0,0,0,0))):
+                for offset,staged in ((0.,False),(.09,True),(-.13,True)):
+                    with self.subTest(role=role,what=name,offset=offset):
+                        x,bits,tx=self.garbled(role,wrong,state)
+                        engine,eq,r,_=self.fixture(offset,role,L=48,sent=x)
+                        said=[];engine._ev=said.append
+                        steps=next((k for k in range(40) if rx.initialize(engine,eq,role,3429,capture_budget=0,staged=staged)),None)
+                        q=engine.rx_qualification
+                        self.assertIsNotNone(steps,engine.failed_reason)
+                        self.assertFalse(getattr(engine,'b1_failed',False))
+                        if name=='all right':
+                            self.assertTrue(q['qualified'] and 'started_from' not in q)
+                            continue
+                        self.assertFalse(q['qualified'] or q['standard_qualification'])            # told as it was read
+                        self.assertEqual((q['started_with_errors'],q['started_from']),(True,'decisions'))
+                        # the trellis finds an unknown state within some symbols, decided wrongly until then
+                        self.assertLessEqual(q['right_from_bit'],wrong.stop+23+(128 if any(state) else 68))
+                        self.assertLess(q['held_out_nmse'],1e-3 if any(state) else 1e-4)
+                        self.assertIn('not the standard one',said[-1])
+                        # and what follows is received: everything stands where the far end's transmitter does
+                        state_=engine._rx_state;drx=state_['drx']
+                        self.assertEqual(state_['hist'],bits[-23:])
+                        self.assertEqual((drx.conv.d,drx.frame_pos,drx.m4,eq.k),(tx.conv.d,15,60,120))
+                        more=[random.Random(k).getrandbits(1) for k in range(len(bits))]
+                        y=np.asarray(tx.data_frame(more))
+                        vit=state_['vit'];vit.feed_many(y.reshape(-1,2));vit.flush()
+                        got=[];points=[u for pair in vit.decided for u in pair]
+                        for i in range(0,len(points),8):
+                            got.extend(drx.decode_frame(points[i:i+8])[0])
+                        self.assertEqual(got,more)
+
+    def test_the_time_of_the_start_from_decisions_is_counted(self):
+        with patch.dict(os.environ,V34_EQ_STEP_PROFILE='1'):
+            for sent in (self.garbled('answer',slice(0,68))[0],self.garbled('answer',slice(300,560))[0]):       # taken, refused
+                engine,eq,_,_=self.fixture(.05,L=48,sent=sent)
+                began=time.thread_time_ns()
+                rx.initialize(engine,eq,'answer',3429,capture_budget=0,staged=False)
+                took=time.thread_time_ns()-began
+                spent=engine.rx_qualification['initialization_timing_cpu_ns']
+                self.assertGreater(spent['decision_search_ns'],spent['qualification_ns'])
+                self.assertGreater(spent['total_ns'],.75*took)
+
+    def test_the_work_between_two_stages_is_not_counted(self):
+        def burn(ns):
+            until=time.thread_time_ns()+ns
+            while time.thread_time_ns()<until: pass
+        with patch.dict(os.environ,V34_EQ_STEP_PROFILE='1'):
+            for between in (0,20_000_000):
+                engine,eq,_,_=self.fixture(.05,L=48,sent=self.garbled('answer',slice(0,68))[0])
+                spent=0
+                for _ in range(40):
+                    began=time.thread_time_ns()
+                    done=rx.initialize(engine,eq,'answer',3429,capture_budget=0,staged=True)
+                    spent+=time.thread_time_ns()-began
+                    if done: break
+                    burn(between)
+                self.assertTrue(done)
+                self.assertLess(engine.rx_qualification['initialization_timing_cpu_ns']['total_ns'],spent)
+
+    def test_a_b1_wrong_in_its_second_half_or_a_tone_is_none(self):
+        x,_,_=self.garbled('answer',slice(300,560))
+        tone=np.full(120,1+1j)*np.sqrt(np.mean(abs(x)**2)/2)
+        late=rx.Receiver(vn.DirectionParameters(28800,3429,1959),'answer').linear.copy()
+        late[90:92]*=-1
+        for name,sent in (('second half',x),('tone',tone),('late errors',late)):
+            with self.subTest(what=name):
+                engine,eq,_,_=self.fixture(.05,L=48,sent=sent)
+                self.assertFalse(rx.initialize(engine,eq,'answer',3429,capture_budget=0,staged=False))
+                self.assertTrue(engine.b1_failed)
+                self.assertNotIn('started_with_errors',engine.rx_qualification)
+
     def test_wide_timing_does_not_rescue_a_wrong_symbol_boundary(self):
         engine,eq,_,_=self.fixture(.12)
         engine._rx_b1=1
@@ -207,7 +381,7 @@ class WideB1TimingTests(unittest.TestCase):
             _,eq,r,c=self.fixture(offset,nonlinear=True)
             W=np.array([eq.window(k)*np.exp(-1j*(eq.phase+k*eq.freq)) for k in range(len(c))])
             def fit():
-                return rx._align_wide_b1(eq,W,c,eq.phase,eq.freq,eq.h,r)[1]
+                return rx._align_b1(eq,W,c,eq.phase,eq.freq,eq.h,r)[1]
             d=fit()
             if offset==.45:
                 self.assertEqual(d,0.)

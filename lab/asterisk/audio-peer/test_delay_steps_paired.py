@@ -50,16 +50,23 @@ def modems(v92):
     return [V8Chain(calling, protocols=V8_PROTOCOL_LAPM_V42, **o) for calling, o in zip((False, True), options)]
 
 
-def call(v92, seconds, steps):
-    """(when both reported data, retrains, bytes received and whether they are exact, per direction)"""
+DATA_SECONDS = 9
+
+
+def call(v92, up_by, steps):
+    """(when both reported data, retrains, bytes received and whether they are exact, per direction).
+
+    The call ends DATA_SECONDS after both reported data, or at ``up_by`` if they had not."""
     clock = [1000.0]
     with mock.patch.object(time, "monotonic", lambda: clock[0]):
         pair = modems(v92)
         paths = [Path(2400, [s[1:] for s in steps if s[0] == way]) for way in ("down", "up")]
         rng, sent, got = random.Random(1), [bytearray(), bytearray()], [bytearray(), bytearray()]
         connected = None
-        for tick in range(int(seconds * 50)):
+        for tick in range(int((up_by + DATA_SECONDS) * 50)):
             at = tick * .02
+            if at > (up_by if connected is None else connected + DATA_SECONDS):
+                break
             clock[0] = 1000 + at
             blocks = []
             for chain in pair:
@@ -98,31 +105,33 @@ def call(v92, seconds, steps):
 
 
 class DelayStepTests(unittest.TestCase):
-    def check(self, v92, steps, seconds=25, retrains=0, least=15000):
-        connected, count, received = call(v92, seconds, steps)
-        self.assertIsNotNone(connected)
+    def check(self, v92, up_by, steps, retrains=0):
+        connected, count, received = call(v92, up_by, steps)
+        self.assertIsNotNone(connected, f"no CONNECT within {up_by} s")
         self.assertEqual(count, retrains)
         for way, (size, exact) in zip(("down", "up"), received):
             self.assertTrue(exact, way)
-            self.assertGreater(size, least, way)
+            self.assertGreater(size, 16000, way)            # 2000 a second are offered, and the last are on their way
 
     def test_v90_rides_through_steps_in_data_both_ways(self):
-        self.check(False, [("up", 18.0, 80), ("down", 19.0, 160), ("up", 20.0, -160), ("down", 21.0, -80)])
+        self.check(False, 16, [("up", 18.0, 80), ("down", 19.0, 160), ("up", 20.0, -160), ("down", 21.0, -80)])
 
     def test_v90_rides_through_steps_before_lapm_is_up(self):
-        for way in ("up", "down"):
+        # Without a step CONNECT comes at 15.1 s. One on the downstream moves it to 17.0: the new alignment is
+        # confirmed twice before it is used.
+        for way, up_by in (("up", 16), ("down", 18)):
             with self.subTest(way=way):
-                self.check(False, [(way, 14.0, 160)])
+                self.check(False, up_by, [(way, 14.0, 160)])
 
     def test_v92_rides_through_steps_in_data_both_ways(self):
-        self.check(True, [("up", 18.0, 80), ("down", 19.0, 160), ("up", 20.0, -160), ("down", 21.0, -80)])
+        self.check(True, 17, [("up", 18.0, 80), ("down", 19.0, 160), ("up", 20.0, -160), ("down", 21.0, -80)])
 
     def test_v92_rides_through_a_step_in_phase_4(self):
         # the live call of 2026-12-16: 20 ms inserted into TRN2d, never decoded again
-        self.check(True, [("down", 13.1, 160)])
+        self.check(True, 17, [("down", 13.1, 160)])
 
     def test_v92_retrains_when_a_step_stalls_the_training(self):
-        self.check(True, [("down", 11.0, 80)], seconds=46, retrains=1, least=8000)
+        self.check(True, 41, [("down", 11.0, 80)], retrains=1)
 
 
 if __name__ == "__main__":

@@ -138,6 +138,9 @@ def set_value(dce, name, value):
         candidate = dict(dce.ms)
         candidate[MS[name]] = value
         if name != 'modem.modulation': candidate[MS[name]] = int(value)
+        elif value != dce.ms['mod']:
+            from modem_dce import MS_TOP_RATE, ms_max_for
+            if value in MS_TOP_RATE: candidate['max'] = ms_max_for(value,dce.ms)
         # The Hayes +MS parser is the authoritative profile validator.
         command = 'AT+MS={mod},{auto},{min},{max}'.format(**candidate)
         quiet, verbose = dce.quiet, dce.verbose

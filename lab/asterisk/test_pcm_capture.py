@@ -187,6 +187,28 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("truncated True", note)
         self.assertIn("rx_seconds 0.01", note)
 
+    def test_a_note_that_cannot_be_written_keeps_the_audio_and_the_error(self):
+        # It used to raise out of close(), and the call lost its report (Codex 1630).
+        import builtins
+        real = builtins.open
+
+        def disk_full(path, mode='r', *args, **kwargs):
+            if str(path).endswith('.txt') and 'a' in mode:
+                raise OSError('No space left on device')
+            return real(path, mode, *args, **kwargs)
+        for asynchronous in ('0', '1'):
+            with self.subTest(asynchronous=asynchronous):
+                with patch.dict(os.environ, {'MODEM_CAPTURE_ASYNC': asynchronous}):
+                    cap = PcmCapture(self.prefix, f'note-{asynchronous}', max_seconds=2 / 8000)
+                cap.rx(self._pcm([1, 2, 3]))                # one sample over the limit
+                with patch.object(builtins, 'open', disk_full):
+                    cap.close()
+                report = cap.report()
+                self.assertIn('recording note not written: No space left on device', report['error'])
+                self.assertTrue(report['closed'] and report['truncated'])
+                with open(cap.stem + '.rx.raw', 'rb') as f:
+                    self.assertEqual(f.read(), self._pcm([1, 2]))
+
     def test_disabled_unless_the_prefix_is_set(self):
         self.assertIsNone(capture_from_env("originate-ms"))
         os.environ["MODEM_CAPTURE"] = self.prefix

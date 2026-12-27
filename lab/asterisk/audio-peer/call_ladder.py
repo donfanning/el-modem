@@ -31,6 +31,11 @@ class CallLadder:
     def retrain_limit(self) -> int:
         return self.budget.limit
 
+    @property
+    def retrain_left(self) -> bool:
+        """Whether the budget still admits a retrain: what a step up needs, since one that fails costs a retrain."""
+        return self.budget.used < self.budget.limit
+
     def record(self, rung: str, what: str, t: float | None = None, **fields) -> None:
         if rung not in RUNGS:
             raise ValueError(f"unknown ladder rung {rung!r}")

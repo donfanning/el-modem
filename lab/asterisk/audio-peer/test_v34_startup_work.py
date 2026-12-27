@@ -128,6 +128,123 @@ class WorkTests(unittest.TestCase):
         self.assertGreaterEqual(work.max_step_seconds,.03)
         self.assertLess(work.feedback.atomic.mean,.001)
 
+    def replay(self,costs,service=.002,packet=.02,seconds=2.6):
+        """Run steps of these costs, one callback a packet: (work, packets used, how late each callback ended)."""
+        clock=Clock()
+        def steps():
+            for cost in costs:
+                clock.now+=cost
+                yield dict(step='work')
+            return [{'max_rate':14}]
+        work=StartupWork(steps(),int(seconds*8000),0,clock=clock,dynamic=True)
+        late=[]
+        while not work.done:
+            due=len(late)*packet
+            clock.now=begin=max(clock.now,due)
+            before=work.total_seconds
+            clock.now+=service
+            work.advance(len(late)*160,packet_samples=160,callback_started=begin)
+            work.record_callback(work.total_seconds-before,clock.now-begin,160,'test')
+            late.append(max(0.,clock.now-due-packet))
+        return work,len(late),late
+
+    def test_one_slow_step_costs_its_own_time_and_little_more(self):
+        # The reserve it left behind used to hold work to one step a packet: 22 packets after a first step of 30 ms.
+        fast=[.0005]*600
+        _,steady,late=self.replay(fast)
+        self.assertEqual(max(late),0)
+        for name,costs,stall in (('first',[.03]+fast,.03),('middle',fast[:300]+[.03]+fast[300:],.03),
+                                 ('long',fast[:300]+[.1]+fast[300:],.1)):
+            with self.subTest(name):
+                work,packets,late=self.replay(costs)
+                self.assertFalse(work.expired)
+                self.assertLessEqual(packets,steady+stall/.02+3)
+                self.assertLess(max(late),stall)
+
+    def test_repeated_slow_steps_meet_the_deadline_without_a_growing_backlog(self):
+        # Before: the last three expired, and the first ended 104 ms late, since no overrun was ever made up.
+        for name,costs,stall in (('12 ms in 20',([.0005]*19+[.012])*30,.012),
+                                 ('30 ms in 50',([.0005]*49+[.03])*12,.03),
+                                 ('30 ms in 20',([.0005]*19+[.03])*30,.03),
+                                 ('slow host',([.001]*49+[.03])*20,.03),
+                                 ('slow host, uneven',([.001]*30+[.005]+[.001]*37+[.04])*14,.04)):
+            with self.subTest(name):
+                work,_,late=self.replay(costs)
+                self.assertFalse(work.expired)
+                self.assertEqual(work.steps_completed,len(costs))
+                self.assertLess(max(late),stall)
+
+    def test_an_overrun_is_made_up_before_more_work(self):
+        budget=self.budget_with_prediction()
+        budget.callback(.045,.02)
+        self.assertAlmostEqual(budget.overrun,.025)
+        self.assertEqual(budget.allowance(2,.001,.001),0)
+        self.assertEqual(budget.last['service_capacity_seconds'],0)
+        budget.callback(.001,.02);budget.callback(.001,.02)
+        self.assertEqual(budget.overrun,0)
+        self.assertGreater(budget.allowance(2,.001,.001),0)
+
+    def test_time_without_packets_clears_an_overrun(self):
+        clock=Clock();work=StartupWork(iter(()),80000,0,clock=clock,dynamic=True)
+        def callback(starts,seconds):
+            clock.now=starts+seconds
+            work.record_callback(0.,seconds,160,'test')
+        callback(0.,.1)
+        self.assertAlmostEqual(work.feedback.overrun,.08)
+        callback(.1,.005)                                       # at once: it was waiting
+        self.assertAlmostEqual(work.feedback.overrun,.065)
+        callback(.3,.002)                                       # nothing waited for 195 ms: nothing is owed
+        self.assertEqual(work.feedback.overrun,0)
+        callback(.302,.035)
+        self.assertAlmostEqual(work.feedback.overrun,.015)
+
+    def test_a_network_gap_and_its_burst_cost_no_more_than_the_gap(self):
+        # The callbacks after a gap run back to back, so the work goes on at full speed while the queue waits. What is
+        # left of the queue then drains at the cost of receiving alone.
+        for costs in ([.0005]*1600,[.0005]*300+[.03]+[.0005]*1300,([.0005]*49+[.0156])*32):
+            ends=[]
+            for gap in ((0,0),(.3,.5),(.3,.8)):
+                clock=Clock()
+                def steps():
+                    for cost in costs:
+                        clock.now+=cost
+                        yield dict(step='work')
+                    return [{'max_rate':14}]
+                work=StartupWork(steps(),int(2.6*8000),0,clock=clock,dynamic=True)
+                packet=0
+                while not work.done:
+                    due=packet*.02
+                    clock.now=begin=max(clock.now,gap[1] if gap[0]<=due<gap[1] else due)
+                    before=work.total_seconds
+                    clock.now+=.002
+                    work.advance(packet*160,packet_samples=160,callback_started=begin)
+                    work.record_callback(work.total_seconds-before,clock.now-begin,160,'test')
+                    packet+=1
+                self.assertFalse(work.expired)
+                ends.append(clock.now-(gap[1]-gap[0]))
+            self.assertLess(max(ends)-ends[0],.02,ends)
+
+    def test_the_callback_that_starts_the_work_is_charged_for_it(self):
+        # It ran the first step, often the slowest, and only its time outside the step was noted: next to nothing,
+        # as the first measure of what receiving costs.
+        c=V34Caller();c.stage='toneB2';clock=Clock()
+        def steps():
+            clock.now+=.03
+            while True:
+                yield dict(step='work')
+        def begin():
+            if c.stage=='toneB2':
+                clock.now+=.004
+                c._begin_info1c()
+                c._info1c_work.clock=clock
+        with patch('v34_call.time.perf_counter',clock),patch.object(c,'_info1c_steps',steps), \
+                patch.object(c,'_analyze'),patch.object(c,'_toneB2',begin):
+            c.rx(np.zeros(160))
+        budget=c._info1c_work.feedback
+        self.assertEqual(c.stage,'info1c_preparing')
+        self.assertAlmostEqual(budget.overrun,.014)
+        self.assertIsNone(budget.service.mean)
+
     def test_slices_return_to_receive_before_completion(self):
         clock=Clock()
         def steps():

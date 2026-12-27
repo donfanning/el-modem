@@ -220,13 +220,13 @@ class PeerLeftV42PairedTests(unittest.TestCase):
         caller-to-answerer to 28800 (as Party Bowl's did). At that rate it decodes us and answers: LAPM, no retrain,
         no fallback."""
         import v34_rate_live
-        original = v34_rate_live.ConnectedRate._raise_to_measured
+        original = v34_rate_live.ConnectedRate._offer_measured
 
-        def peer_limit(rate_self, local):
-            original(rate_self, local)
+        def peer_limit(rate_self, local, *args, **kwargs):
+            original(rate_self, local, *args, **kwargs)
             if rate_self.role == 'answer':
                 local['max_c2a'] = min(local['max_c2a'], 12)
-        with patch.object(v34_rate_live.ConnectedRate, '_raise_to_measured', peer_limit):
+        with patch.object(v34_rate_live.ConnectedRate, '_offer_measured', peer_limit):
             caller, answerer, up, down, state = self.run_pair(
                 answerer_ready=lambda c: c.bit_rate <= 28800,
                 stop=lambda c, a, u, d: c.v42_mode == a.v42_mode == 'lapm')
@@ -293,6 +293,222 @@ class PeerLeftV42PairedTests(unittest.TestCase):
         self.assertEqual(m.state, 'failed')
         self.assertEqual(m.v42_mode, 'lost')
         self.assertEqual(bytes(m._v42_hold), b'held DTE')
+
+
+class PeerRepeatsItsAdpTests(unittest.TestCase):
+    """End of the Line 2026-12-26: V.8 agreed LAPM, so we began with flags; the board sent an ADP every second with
+    flags between, five times, and then switched error control off for good. It answered nothing until the next rate
+    exchange. ``Board`` does the same with an El-Modem's receiver, which starts to be heard when ``reads`` says so."""
+
+    FLAG = [0, 1, 1, 1, 1, 1, 1, 0]
+
+    class Board:
+        def __init__(self, modem, reads, tries=5, first=0):
+            self.modem, self.reads, self.tries = modem, reads, tries
+            self.state, self.sent, self.next = 'adp', 0, first
+            self.flag = 0
+
+        def step(self, caller, samples, rate):
+            m = self.modem
+            if self.state != 'adp':
+                return
+            if self.reads(caller):
+                self.state = 'v42'
+                m._plain_bits.clear()
+                m.start_v42(False, rate=m.bit_rate, frame_size=128, detect=False, establish_seconds=60)
+                return
+            if samples >= self.next:
+                if self.sent == self.tries:
+                    self.state = 'off'                       # error control off: marks for the rest of the call
+                    m._plain_bits.clear()
+                    return
+                self.sent, self.next = self.sent + 1, self.next + 8000
+                m._plain_bits.extend(adp_bits(repeats=10))
+            while self.sent and len(m._plain_bits) < rate // 25:
+                m._plain_bits.extend(PeerRepeatsItsAdpTests.FLAG * 8)
+
+    def run_board(self, reads, *, one_way=0.0, seconds=60, tries=5, first=0.0):
+        """One call; ``one_way`` seconds of delay each way. Returns caller, answerer, board, seconds from data to the
+        end of the wait (LAPM on both sides or the caller's failure), seconds of the call."""
+        from collections import deque
+        with patch.dict(os.environ, PRODUCT_V34):
+            caller, answerer = V34Modem(data_rate=33600), V34AnswerModem(data_rate=33600)
+            hold = round(one_way * 50)
+            up, down = deque([np.zeros(160)] * hold), deque([np.zeros(160)] * hold)
+            board, began, up_at = None, None, None
+            for tick in range(seconds * 50):
+                up.append(caller.tx_samples(160)); down.append(answerer.tx_samples(160))
+                answerer.feed_pcm(pcm(up.popleft())); caller.feed_pcm(pcm(down.popleft()))
+                if began is None and caller.connected and answerer.connected:
+                    began = tick
+                    board = self.Board(answerer, reads, tries, round(first * 8000))
+                    caller.start_v42(True, rate=caller.bit_rate, frame_size=128, detect=False)
+                if board is not None and not answerer._retraining:
+                    board.step(caller, (tick - began) * 160, answerer.bit_rate)
+                if caller.failed_reason or answerer.failed_reason:
+                    break
+                if board is not None and caller.v42_mode == answerer.v42_mode == 'lapm':
+                    up_at = (tick - began) / 50
+                    break
+            return caller, answerer, board, up_at
+
+    def exchanges(self, modem):
+        rate = getattr(modem.caller, '_connected_rate', None)
+        return len(getattr(rate, 'completed', []) or [])
+
+    def test_a_rate_exchange_lets_the_board_read_us_before_it_gives_up(self):
+        for one_way, first in ((0.0, 0.0), (0.34, 1.77)):        # the second: End of the Line's own times
+            with self.subTest(one_way=one_way):
+                caller, answerer, board, up_at = self.run_board(lambda c: self.exchanges(c) > 0, one_way=one_way,
+                                                                first=first)
+                self.assertEqual(board.state, 'v42', caller.events[-15:])
+                self.assertEqual(caller.v42_mode, 'lapm', caller.events[-15:])
+                self.assertEqual(caller._retrain_counts['local_started'], 0, caller.events[-15:])
+                self.assertIn('the peer repeats its ADP', ' '.join(str(e) for e in caller.events))
+
+    def test_adp_after_the_exchange_is_a_retrain_at_once(self):
+        caller, answerer, board, up_at = self.run_board(lambda c: c._retrain_counts['completed'] > 0, tries=60)
+        self.assertEqual(caller.v42_mode, 'lapm', caller.events[-15:])
+        self.assertEqual(self.exchanges(caller) >= 0 and caller._retrain_counts['local_started'], 1)
+        self.assertLess(up_at, 25)
+
+    def test_a_board_that_reads_us_is_left_alone(self):
+        for one_way in (0.0, 0.35):
+            with self.subTest(one_way=one_way):
+                hears = {}
+
+                def reads(c):                                # our flags reach it one way after we start them
+                    hears.setdefault('from', c._v42_bits)
+                    return c._v42_bits - hears['from'] > (one_way + 0.1) * c.bit_rate
+                caller, answerer, board, up_at = self.run_board(reads, one_way=one_way)
+                self.assertEqual(caller.v42_mode, 'lapm', caller.events[-15:])
+                self.assertEqual(self.exchanges(caller), 0)
+                self.assertEqual(caller._retrain_counts['local_started'], 0)
+                self.assertNotIn('repeats its ADP', ' '.join(str(e) for e in caller.events))
+
+    def waiting(self, exchanged=False, frame_size=128):
+        """A caller whose flags have had their round trip; ``exchanged``: a rate exchange and all retrains are used."""
+        with patch.dict(os.environ, PRODUCT_V34):
+            m = V34Modem(with_v8=False)
+        m.state, m.bit_rate, m.rx_bit_rate = 'data', 33600, 24000
+        m.start_v42(True, rate=33600, detect=False, frame_size=frame_size)
+        self.flags(m, 76)
+        if exchanged:
+            m.v42_rx_bits(adp_bits(repeats=3)); self.flags(m, 4)
+            self.assertIsNotNone(m.v42_take_peer_left_recovery())
+            self.assertTrue(m.v42_restart_establishment())
+            m._retrain_budget.used = m.RETRAIN_MAX
+            self.flags(m, 230)
+        return m
+
+    def flags(self, m, blocks):
+        for _ in range(blocks):
+            m.v42_tx_bits(672); m.v42_rx_bits(self.FLAG * 60)
+
+    def test_a_valid_frame_after_the_adp_withdraws_the_request(self):
+        """Codex on 37f6a2d4: with the retrains used up, the request ended a call whose board had just answered."""
+        from v42_lapm import XID, _stuffed
+        xid = self.FLAG + _stuffed(bytes((3, XID, 0x82))) + self.FLAG
+        for exchanged in (False, True):
+            for between in (0, 4):                          # mapping frames; blocks of flags, so that the request is out
+                with self.subTest(exchanged=exchanged, between=between):
+                    m = self.waiting(exchanged)
+                    m.v42_rx_bits(adp_bits(repeats=3))
+                    self.flags(m, between)
+                    pending = m._v42_establishment_request if exchanged else m._v42_left_recovery
+                    self.assertEqual(pending is not None, between > 0)
+                    stream = xid + self.FLAG * 8
+                    for i in range(0, len(stream), 56):
+                        m.v42_rx_bits(stream[i:i + 56])
+                    self.assertGreater(m._v42.rx_frames_ok, 0)
+                    self.assertFalse(m.v42_recover_establishment())
+                    self.assertFalse(m.v42_recover_peer_left())
+                    self.assertNotEqual((m.state, m.v42_mode), ('failed', 'lost'))
+
+    def test_an_adp_inside_a_frame_is_data(self):
+        from v42_lapm import XID, _stuffed, build_xid
+        raw = '01010001010110000101' * 2
+        adp = bytes(int(raw[i:i + 8][::-1], 2) for i in range(0, len(raw), 8))
+        frame = self.FLAG + _stuffed(bytes((3, XID)) + build_xid(128, 7, None) + bytes([0xff, 1, 90]) + adp + b'1' * 85) + self.FLAG
+        for offer in (128, 32):                             # the peer's XID may be longer than what we offer
+            for exchanged in (False, True):
+                with self.subTest(offer=offer, exchanged=exchanged):
+                    m = self.waiting(exchanged, frame_size=offer)
+                    for i in range(0, len(frame), 56):
+                        m.v42_rx_bits(frame[i:i + 56])
+                        self.assertFalse(m.v42_recover_establishment())
+                        self.assertFalse(m.v42_recover_peer_left())
+                    self.assertGreater(m._v42.rx_frames_ok, 0)
+                    self.assertNotEqual((m.state, m.v42_mode), ('failed', 'lost'))
+
+    def test_adps_close_together_do_not_put_the_recovery_off(self):
+        """Codex on 3b87559d: every new burst replaced the one that was waiting to be judged."""
+        m = self.waiting()
+        begun = m._v42_rx_total
+        for _ in range(40):
+            m.v42_rx_bits(adp_bits(repeats=10)); m.v42_rx_bits(self.FLAG * 30)
+            if m._v42_left_recovery is not None:
+                break
+        self.assertIsNotNone(m._v42_left_recovery)
+        self.assertLess(m._v42_rx_total - begun, 3000)
+
+    def test_a_flag_between_two_bursts_keeps_them_apart(self):
+        """Codex on eab11362: a burst from before our flags were due, eight flags, and one from after it, which counts."""
+        for exchanged in (False, True):
+            for between in (1, 8, 30):
+                with self.subTest(exchanged=exchanged, between=between):
+                    m = self.waiting(exchanged)
+                    if exchanged:                           # a fresh stream, its own deadline still ahead
+                        m._retrain_budget.used = 0
+                        self.assertTrue(m.v42_restart_establishment())
+                        due = m._v42_reply_due_rx_index(m._v42)
+                    else:
+                        with patch.dict(os.environ, PRODUCT_V34):
+                            m = V34Modem(with_v8=False)
+                        m.state, m.bit_rate, m.rx_bit_rate = 'data', 33600, 24000
+                        m.start_v42(True, rate=33600, detect=False, frame_size=128)
+                        due = int(m._v42._t401_effective_bits() / 1.4)
+                    stream = (self.FLAG * ((due - m._v42_rx_total) // 8 - 10) + adp_bits(repeats=10)
+                              + self.FLAG * between + adp_bits(repeats=10) + self.FLAG * 300)
+                    for i in range(0, len(stream), 70):
+                        m.v42_tx_bits(round(1.4 * len(stream[i:i + 70]))); m.v42_rx_bits(stream[i:i + 70])
+                    pending = m._v42_establishment_request if exchanged else m._v42_left_recovery
+                    self.assertIsNotNone(pending)
+
+    def test_an_adp_that_answered_our_odp_is_not_held_against_the_link_that_follows(self):
+        """Codex on 52cf3c6f and fe33ebbb: the ADP detector may start the link late in the stream, also after a rate
+        exchange and with the ADP lying across the exchange's own deadline. The new flags need their round trip from
+        there; the ADPs before and just after it are the answer to our ODP. Later ones count again."""
+        def feed(m, bits):
+            for i in range(0, len(bits), 70):
+                m.v42_tx_bits(round(1.4 * len(bits[i:i + 70]))); m.v42_rx_bits(bits[i:i + 70])
+
+        for exchanged in (False, True):
+            with self.subTest(exchanged=exchanged):
+                with patch.dict(os.environ, PRODUCT_V34):
+                    m = V34Modem(with_v8=False)
+                m.state, m.bit_rate, m.rx_bit_rate = 'data', 33600, 24000
+                m.caller.rtd_samples = 800 if exchanged else 2400
+                m.start_v42(True, rate=33600, detect=True, frame_size=128)
+                if exchanged:
+                    feed(m, [1] * 3000); feed(m, self.FLAG * 70)
+                    m.set_v42_rate(m.bit_rate)
+                    self.assertTrue(m.v42_restart_establishment())
+                    due = m._v42_reply_due_rx_index(m._v42)
+                    feed(m, self.FLAG * ((due - m._v42_rx_total) // 8 - 5))
+                else:
+                    feed(m, [1] * 37440); feed(m, self.FLAG * 24)
+                self.assertFalse(m._v42_direct)
+                before = m._v42_rx_total
+                feed(m, adp_bits(repeats=10))
+                self.assertTrue(m._v42_direct)
+                begun = m._v42_direct_rx_index
+                self.assertGreater(begun, before)
+                feed(m, self.FLAG * 4600)
+                self.assertIsNone(m._v42_left_recovery)
+                self.assertGreater(m._v42_rx_total - begun, m._v42._t401_effective_bits() / 1.4)
+                feed(m, adp_bits(repeats=10)); feed(m, self.FLAG * 300)
+                self.assertEqual(m._v42_left_recovery['kind'], 'adp-again')
 
 
 class RestartAnchorTests(unittest.TestCase):

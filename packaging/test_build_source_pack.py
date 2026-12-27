@@ -1,16 +1,21 @@
 """The source pack tool refuses gaps and mismatches; no network."""
+import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import build_source_pack as tool
 except ImportError:                                         # tomllib: Python 3.11+
     tool = None
+import verify_binary_sources
 
 
 def inventory(native='a'):
@@ -124,6 +129,95 @@ class SourcePackTests(unittest.TestCase):
             self.assertTrue(tool.NOTICE.match(name), name)
         for name in ('license_check.py', 'README.md'):
             self.assertFalse(tool.NOTICE.match(name) and Path(name).suffix in tool.TEXT, name)
+
+
+@unittest.skipIf(tool is None, 'needs Python 3.11+')
+class DriverBaselineTests(unittest.TestCase):
+    """The Microsoft sample the Windows driver is built from, new or carried over from the previous pack."""
+    REVISION = 'c' * 40
+    FILE = 'upstream/windows-driver-samples/VirtualSerial2-cccccccc.tar.gz'
+    FOLDER = 'Windows-driver-samples-cccccccc/'
+    UPSTREAM = {'serial/VirtualSerial2/driver.c': b'\xef\xbb\xbfint main;\r\n',
+                'serial/VirtualSerial2/driver.inx': '[Version]\r\n'.encode('utf-16'),
+                'LICENSE': b'MS-PL\n'}
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.temp = Path(folder.name)
+        self.upstream = dict(self.UPSTREAM)
+        prefix = f'https://raw.githubusercontent.com/microsoft/Windows-driver-samples/{self.REVISION}/'
+        fetch = patch.object(tool, 'fetch', lambda url: self.upstream[url.removeprefix(prefix)])
+        fetch.start()
+        self.addCleanup(fetch.stop)
+        self.tagged = {'packaging/windows-driver/source-manifest.json': json.dumps(dict(
+            revision=self.REVISION, subdirectory='serial/VirtualSerial2', upstream_files={
+                'driver.c': hashlib.sha256(b'int main;\n').hexdigest(),
+                'driver.inx': hashlib.sha256(b'[Version]\n').hexdigest()})).encode()}
+
+    def previous(self, name, archives=None):
+        """A previous pack that holds these archives, with matching checksums in its status file."""
+        folder = self.temp / name
+        records = []
+        for file, data in (archives or {}).items():
+            (folder / file).parent.mkdir(parents=True)
+            (folder / file).write_bytes(data)
+            records.append(dict(file=file, package='windows-driver-samples', version=self.REVISION, size=len(data),
+                                sha256=hashlib.sha256(data).hexdigest(), targets=['windows-driver'], status='CHECKSUM_VERIFIED'))
+        folder.mkdir(exist_ok=True)
+        (folder / 'source-status.json').write_text(json.dumps(dict(sources=records)))
+        return folder
+
+    def build(self, out, previous):
+        """As main(): carry the previous pack's upstream archives over, then add the baseline."""
+        pack = tool.Pack(self.temp / out, previous)
+        for name, record in pack.old.items():
+            pack.reuse(name, record['targets'])
+        tool.add_driver_baseline(pack, self.tagged)
+        return pack
+
+    def archive(self, members, mtime):
+        """An archive with the same layout as the tool's, but other timestamps, so other bytes."""
+        buffer = io.BytesIO()
+        with gzip.GzipFile(fileobj=buffer, mode='wb', mtime=mtime) as packed, tarfile.open(fileobj=packed, mode='w') as bundle:
+            for name, data in members.items():
+                info = tarfile.TarInfo(self.FOLDER + name)
+                info.size, info.mtime = len(data), mtime
+                bundle.addfile(info, io.BytesIO(data))
+        return buffer.getvalue()
+
+    def test_a_new_archive_is_reproducible(self):
+        empty = self.previous('previous')
+        built = [self.build(name, empty).out / self.FILE for name in ('one', 'two')]
+        data = built[0].read_bytes()
+        self.assertEqual(data, built[1].read_bytes())
+        self.assertEqual(data[4:8], bytes(4))                              # no build time in the gzip header
+        with tarfile.open(built[0]) as bundle:
+            self.assertEqual({m.name: bundle.extractfile(m).read() for m in bundle},
+                             {self.FOLDER + name: text for name, text in self.UPSTREAM.items()})
+
+    def test_a_carried_over_archive_is_kept_as_it_was(self):
+        old = self.archive(self.UPSTREAM, mtime=1700000000)
+        pack = self.build('out', self.previous('previous', {self.FILE: old}))
+        self.assertNotEqual((self.build('fresh', self.previous('empty')).out / self.FILE).read_bytes(), old)
+        self.assertEqual((pack.out / self.FILE).read_bytes(), old)
+        self.assertEqual([r['file'] for r in pack.records], [self.FILE])
+        (pack.out / 'source-status.json').write_text(json.dumps(dict(errors=[], sources=pack.records)))
+        self.assertEqual(verify_binary_sources.verify(pack.out)['archives_verified'], 1)
+
+    def test_a_carried_over_archive_with_other_contents_is_refused(self):
+        changed = {**self.UPSTREAM, 'LICENSE': b'another licence\n'}      # the pack's own checksum still matches it
+        missing = {name: data for name, data in self.UPSTREAM.items() if name != 'LICENSE'}
+        extra = {**self.UPSTREAM, 'serial/VirtualSerial2/other.c': b''}
+        for number, members in enumerate((changed, missing, extra)):
+            previous = self.previous(f'previous{number}', {self.FILE: self.archive(members, mtime=0)})
+            with self.assertRaisesRegex(ValueError, 'driver baseline differs'):
+                self.build(f'out{number}', previous)
+
+    def test_upstream_files_must_match_the_pinned_manifest(self):
+        self.upstream['serial/VirtualSerial2/driver.c'] = b'int changed;\n'
+        with self.assertRaisesRegex(ValueError, 'differs from the pinned manifest: serial/VirtualSerial2/driver.c'):
+            self.build('out', self.previous('previous'))
 
 
 if __name__ == '__main__':

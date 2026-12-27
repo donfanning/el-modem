@@ -964,6 +964,56 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
         finally:
             engine.close()
 
+    def test_the_users_upstream_limit_holds_from_the_first_phase4(self):
+        engine = self.make_engine(configured={**profile(), "phase4_upstream_max_rate": 14400})
+        try:
+            engine._phase3_baud = 2400.0 * 10 / 7
+            engine._phase3_carrier = 1959.1836734694
+            engine._start_phase4(ready_at=0)
+            mask = engine._phase4_controller.cp_profile["analog_rate_mask"]
+            rates = [4800 + 2400 * bit for bit in range(13) if mask & (1 << bit)]
+            self.assertEqual(max(rates), 14400)
+            engine._note_peer_upstream_cap(SimpleNamespace(peer_requested_upstream=26400, rd_seen=True,
+                                                           local_upstream_cap=None,
+                                                           upstream_profile=None))
+            self.assertEqual(engine._upstream_cap, 14400)             # the peer can lower it, never raise it
+        finally:
+            engine.close()
+
+    def test_bad_rate_limits_are_refused(self):
+        for name, bad in (("phase4_upstream_max_rate", 2400), ("phase4_upstream_max_rate", 36000),
+                          ("v34_fallback_max_rate", 10000), ("v34_fallback_min_rate", True)):
+            with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                self.make_engine(configured={**profile(), name: bad})
+
+    def test_the_v34_fallback_keeps_the_users_limits(self):
+        # The peer's INFO1d alone used to set the fallback's rate, so a limited call could still reach 28800 here.
+        blocks = [{"max_rate": 0} for _ in range(5)] + [{"hi_carrier": 0, "preemph": 0, "max_rate": 12}]
+        for limits, highest, lowest in (({}, 28800, 2400),
+                                        ({"v34_fallback_max_rate": 14400, "v34_fallback_min_rate": 9600},
+                                         14400, 9600),
+                                        ({"v34_fallback_max_rate": 33600, "v34_fallback_min_rate": 31200},
+                                         None, None)):
+            with self.subTest(limits=limits):
+                engine = self.make_engine(configured={**profile(), **limits})
+                try:
+                    engine._controller.info0d = {"v90_3429_upstream": 0}
+                    engine._controller.info1d = {"blocks": blocks}
+                    engine._prepare_v90_info1a([
+                        AnaloguePhase2Action(100, "info1a", 6),
+                        AnaloguePhase2Action(None, "handoff-v90-phase3", 6, after="info1a-complete")])
+                    with patch("v34_answer_modem.V34AnswerModem") as fallback:
+                        engine._start_v34_fallback(5)
+                    if highest is None:
+                        fallback.assert_not_called()
+                        self.assertTrue(engine._failed)
+                        self.assertIn("below the configured minimum", engine.events[-1][1]["reason"])
+                    else:
+                        self.assertEqual((fallback.call_args.kwargs["data_rate"],
+                                          fallback.call_args.kwargs["min_data_rate"]), (highest, lowest))
+                finally:
+                    engine.close()
+
     def test_nominal_probe_level_matches_tone_a_power_with_headroom(self):
         from v90_analogue_caller_engine import resolve_probe_rms
         import math

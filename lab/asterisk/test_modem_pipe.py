@@ -194,7 +194,7 @@ class ConstructionTests(unittest.TestCase):
     def test_reports_com_to_the_dce(self):
         ser, _ = make_ser()
         try:
-            self.assertTrue(ser.is_com)
+            self.assertEqual(ser.terminal_kind, "COM")
             self.assertTrue(ser.supports_modem_control)
             self.assertEqual(ser.name, DEFAULT_PIPE_NAME)
             self.assertEqual(ser.baud, 115200)

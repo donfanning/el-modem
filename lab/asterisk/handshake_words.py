@@ -19,6 +19,7 @@ QUIET = re.compile(r"""
   | phase-4\ TRN\ NMSE | TRN\ NMSE | TRN\ clock\ fit | packet\ polling | scheduled\ (second\ )?B\ reversal
   | echo\ of\ our\ probe | no\ echo\ window | connected\ rate\ (S-bar|local\ MP)
   | round\ trip\ .*\ disagrees\ with | receive\ capability\ from\ TRN:\ no\ estimate
+  | first\ qualified\ LAPM\ data | (V32\ )?retrain\ budget\ renewed
   | training\ \d+:\ mse | wait_resume: | phase\ err\ mean | dd:\ \d+\ symbols | V32\ data\ distance\ backend
   | TRN\ ended\ after | training\ error\ jumped | second\ TRN:\ reused\ taps | V\.8\ joint\ menu
 """, re.X)
@@ -142,6 +143,18 @@ RULES = tuple((re.compile(pattern), say) for pattern, say in (
     (r'sending E for (\d+) bps', lambda m, d: f'sending E for {m[1]} bit/s'),
     (r'E received: connected at (\d+) bps', lambda m, d: f'E received: {m[1]} bit/s'),
     (r'retrain offers (\d+) bit/s receive', lambda m, d: f'retrain offers rx {m[1]}'),
+    # Retrains. The call report keeps the reasons and the totals.
+    (r'(?:V32 full )?retrain complete(?::.*)? at (\d+)', lambda m, d: f'retrained: {m[1]} bit/s'),
+    (r'V32 full retrain:', 'retraining'),
+    (r'(?:answerer|caller) initiated a retrain: .*retrain (\d+/\d+)', lambda m, d: f'far end retrains ({m[1]})'),
+    (r'answerer retrained again', 'far end retrains again'),
+    (r'answerer (?:sent tone A .* retrain|returned to tone A)', 'far end asks to retrain'),
+    (r'retrain: 70 ms silence sent', 'retrain: sending tone A'),
+    (r'initiating a retrain', 'retrain: sending tone B'),
+    (r'no INFO1c within', 'no INFO1c; retraining'),
+    (r'.*: no connected rate exchange', 'no rate change; retraining'),
+    (r'carrier stream lost: retrain (\d+/\d+)', lambda m, d: f'carrier lost; retrain {m[1]}'),
+    (r'.*: retrain (\d+/\d+) \(total', lambda m, d: f'retraining ({m[1]})'),
 ))
 
 

@@ -27,6 +27,12 @@ class V34AnswerModem(V42Layer):
         """(seconds, source, resolution) from Phase 2 (11.2.1.2.4), or None: CallMeasurements' engine hook."""
         rtd = getattr(getattr(self, "answerer", None), "rtd_samples", None) or 0
         return (rtd / 8000, "v34 phase 2 rtde", 0.0025) if rtd else None
+
+    @property
+    def v42_top_rate(self):
+        """As V34Modem's: training may have capped the rate in use, an exchange can raise it up to this."""
+        return self._answerer_args["data_rate"]
+
     capture_detect_bits = False
 
     def __init__(self, fs: int = FS, data_rate: int | None = None, min_data_rate: int = 2400,
@@ -85,6 +91,8 @@ class V34AnswerModem(V42Layer):
         if measured is not None:
             answerer._p3_mse_measured = measured
         answerer._trn_measured.update(getattr(previous, "_trn_measured", {}))      # and what its TRNs measured
+        answerer._b1_shortfall = getattr(previous, "_b1_shortfall", 1.0)           # and its rate exchanges taught
+        answerer._retrain_left = lambda: self._ladder.retrain_left
         # Lab-only control for reproducing asymmetric MP negotiation through
         # the real DCE/RTP path. AT+MS has one overall ceiling; this test hook
         # lowers only the answerer's answer-to-call transmit offer while

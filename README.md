@@ -56,7 +56,7 @@ Run the setup wizard. It walks you through telephony, the serial port and a test
 
 At the **Port type** step, choose the port that suits your system:
 
-- **Linux:** `tcp`. The default, `driver`, requires the separately installed [serialsim driver](packaging/serial/README.md).
+- **Linux:** `tcp`, or `driver` if you installed the separate [serialsim driver](packaging/serial/README.md).
 - **macOS:** `pty` (the default) or `tcp`.
 - **Windows:** `pipe` if you installed the driver, otherwise `tcp` (the default).
 
@@ -172,6 +172,7 @@ Your terminal sends Hayes AT commands to a virtual serial port. El-Modem generat
 | [Serial ports](docs/SERIAL.md), [Windows driver](docs/WINDOWS_DRIVER.md)                                 | Virtual serial prerequisites per OS        |
 | [Telephony provisioning](docs/TELEPHONY_PROVISIONING.md), [Asterisk NAT](docs/ASTERISK_NAT.md)           | Connecting to a PBX or SIP trunk           |
 | [Runtime requirements](docs/RUNTIME_REQUIREMENTS.md), [Linux qualification](docs/LINUX_QUALIFICATION.md) | What the builds need and what was measured |
+| [Changelog](CHANGELOG.md)                                                                                | What changed in each version               |
 
 <details>
 <summary><b>Build and test from source</b></summary>

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
+import modem_serial
 from modem_serial import default_backend
 from modem_control import Channel
 from modem_storage import atomic_json
@@ -473,7 +474,7 @@ class Supervisor:
                 probe.close()
         raise OSError('could not find an available unreserved %s port' % kind)
     def add(self, name=None, serial=None, device='', baud=115200):
-        serial=serial or default_backend()
+        serial=serial or modem_serial.new_backend()
         if serial=='com' and not str(device or '').strip():
             raise ValueError('com backend needs an explicit serial device (e.g. COM3); create the instance in the TUI or pass --serial-device')
         if serial=='pipe':
@@ -578,7 +579,7 @@ class Supervisor:
         spec=self._refresh_ports_for_start(ident)
         # A missing driver is checked first: it is the cause a first run needs to see,
         # and a busy SIP or media port must not hide it.
-        if spec.serial=='driver' and not os.access('/dev/ttyPipe',os.R_OK|os.W_OK):
+        if spec.serial=='driver' and not modem_serial.driver_available():
             raise ValueError('the Linux serial driver is not available here (the serialsim prerequisite is missing or not '
                              'accessible). Use TCP or PTY instead: choose Port type tcp or pty in `el-modem setup`, '
                              'or on a new configuration start `el-modem --serial-backend tcp`')

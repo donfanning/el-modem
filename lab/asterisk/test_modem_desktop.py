@@ -474,7 +474,7 @@ class UITests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause();await pilot.pause()
                 self.assertIsInstance(app.screen,WizardScreen)
                 wizard=app.screen
-                self.assertEqual(wizard.state.backends,serial_backend_choices())
+                self.assertCountEqual(wizard.state.backends,serial_backend_choices())    # the first one works here
                 async def answer(row,value):
                     wizard.state.row=row;wizard.redraw()
                     await pilot.press('enter');await pilot.pause()
@@ -620,6 +620,18 @@ class WizardInputTests(unittest.TestCase):
                          ('V34','33600','3'))
         field=next(f for f in w.fields(3) if f.name=='modem.modulation')
         self.assertEqual(field.choices[0],'V34')
+
+    def test_a_lower_rate_picked_for_v92_is_saved(self):
+        # The wizard used to save 56000 whenever V.92 was picked with 33600, even when the user picked 33600.
+        w=self.state()
+        w.answers.update(server='pbx.lab',user='301')
+        def saved():return {key.name:value for key,*_,value in w.changes()[0]}['modem.max_rate']
+        w.answer('modem.modulation','V92')
+        self.assertEqual(saved(),'56000')
+        w.answer('modem.max_rate','33600')
+        self.assertEqual(saved(),'33600')
+        w.answer('modem.modulation','V34')
+        self.assertEqual(saved(),'33600')
 
     def test_default_answers_save_v34_not_v92(self):
         w=self.state()
