@@ -11,8 +11,10 @@ import v92_data_mode as dm
 import v92_digital_session as dsn
 import v92_fast_parameter_exchange as fpe
 import v92_phase3_exchange as p3x
+import v92_phase4_controller as p4c
 import v92_pcm_upstream as pu
 import v92_cp
+import v92_ja
 import v90_digital_phase4 as dp4
 
 BLOCK = 160
@@ -22,6 +24,39 @@ PHASE3_ISI_LINE = [1.0, 0.6, 0.3, 0.2] + [0.0] * 8
 
 
 class FactoryConfigurationTests(unittest.TestCase):
+    def test_our_ja_offers_every_upstream_step_to_40000(self):
+        built = []
+        real = v92_ja.build_ja_descriptor
+        with patch.object(v92_ja, "build_ja_descriptor", lambda **k: built.append(real(**k)) or built[-1]):
+            asn.V92AnalogueSession(law="pcmu")
+        offered = [round(rate) for rate in v92_ja.parse_ja_descriptor(built[0])["upstream_rates"]]
+        self.assertEqual((offered[0], offered[-1], len(offered)), (24000, 40000, 13))
+
+    def test_the_far_end_reads_every_rate_we_offer_and_each_carries_data(self):
+        # Our digital receiver reaches 38667 on this clean line. 40000 has carried data on calls to a real server.
+        up = bytes((i * 37 + 5) & 0xFF for i in range(300))
+        down = bytes((i * 91 + 17) & 0xFF for i in range(300))
+        read, accept, digital_side = [], p3x.DigitalSide._accept_ja, p4c.digital_side
+        session = dsn.V92DigitalSession
+
+        def note(side, parsed, start):
+            read.append(parsed["upstream_rates"])
+            return accept(side, parsed, start)
+        for law, drns in (("pcmu", range(1, 13)), ("pcma", (2, 7, 12))):
+            for drn in drns:
+                with self.subTest(law=law, drn=drn), patch.object(p3x.DigitalSide, "_accept_ja", note), \
+                        patch.object(p4c, "digital_side",
+                                     lambda *a, **k: digital_side(*a, **dict(k, adaptive_max_drn=drn))), \
+                        patch.object(dsn, "V92DigitalSession", lambda **k: session(
+                            b1u_rx_mode="trn2u-fit-viterbi", cpd_constellation_mode="adaptive", **k)):
+                    read.clear()
+                    _, d, got_up, got_down = pair(law, up=up, down=down)
+                    self.assertEqual([[round(rate) for rate in rates] for rates in read],
+                                     [[round(rate) for rate in asn.UPSTREAM_RATES]])
+                    rate = next(value["upstream_rate"] for name, value in d.events if name == "v92-data")
+                    self.assertAlmostEqual(rate, asn.UPSTREAM_RATES[drn - 1])
+                    self.assertEqual((got_up[:len(up)], got_down[:len(down)]), (up, down))
+
     def test_empty_precoder_policy_defaults_to_omit_and_can_be_overridden(self):
         make = dsn.factory(law="pcmu")
         session = make(info1a={}, law="pcmu", handoff_at=0, media_origin=0.0)

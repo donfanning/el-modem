@@ -37,6 +37,49 @@ class Phase3StallTests(unittest.TestCase):
         self.assertFalse(a._p3_stall_due())
 
 
+class OwnEchoTests(unittest.TestCase):
+    """Our S and S-bar come back as an echo one round trip after we sent them. The caller sends its own only once it
+    has heard our J (V.34 11.3.1.1.3), which is about a second later."""
+
+    def hears(self, rtd, caller=True):
+        import numpy as np
+        import v34_tx
+        baud, fc = 24000 / 7, 1959.1836734693877
+        front = np.concatenate([v34_tx.s_signal(128), v34_tx.s_signal(16, True), v34_tx.pp_signal() * 2 ** .5,
+                                v34_tx.trn_symbols(3000, 'answer')[0]])
+        ours = v34_tx.qam_modulate(front, baud, fc, 1.0).real
+        x = np.random.default_rng(1).normal(0, 3, int(4 * FS))
+        x[rtd:rtd + len(ours)] += 40 * ours[:len(x) - rtd]                    # what the canceller left of it
+        s_at = int(3432 / baud * FS) + rtd + int(.03 * FS)                    # 30 ms to find our J
+        if caller:
+            theirs = v34_tx.qam_modulate(front[:432], baud, fc, 1.0).real
+            x[s_at:s_at + len(theirs)] += 2000 * theirs
+        a = stalled(0, rtd=rtd)
+        a.call_fc, a.call_baud, a.ans_baud, a.probe_result, a._flip_checked = fc, baud, baud, None, 0
+        a._play = lambda source: None
+        for a.rx_t in range(160, s_at + int(.4 * FS), 160):
+            a._rx = x[:a.rx_t]
+            a._p3_poll()
+            if a._p3 is not None:
+                return (a._p3['flip'] - s_at) / FS
+        return None
+
+    def test_our_own_s_is_not_taken_for_the_callers(self):
+        for rtd in (1000, 3000, 3600, 5000, 8000):
+            with self.subTest(rtd=rtd):
+                self.assertIsNone(self.hears(rtd, caller=False))
+                self.assertAlmostEqual(self.hears(rtd), 128 * 7 / 24000, delta=.005)
+
+    def test_a_round_trip_that_got_shorter_does_not_hide_the_callers(self):
+        hears = V34Answerer._p3_poll
+        def poll(a):
+            a.rtd_samples = 5000 + int(.2 * FS)                               # as measured, 0.2 s ago
+            hears(a)
+        from unittest.mock import patch
+        with patch.object(V34Answerer, '_p3_poll', poll):
+            self.assertAlmostEqual(self.hears(5000), 128 * 7 / 24000, delta=.005)
+
+
 class _Rcv:
     def __init__(self, n, end, j=None):
         self.idx, self._end_est, self.j = [0] * n, end, j

@@ -196,6 +196,16 @@ def parse(text, table=None):
     return Config(display, defaults, accounts, modems, unknown, revision(text.encode('utf-8'))), doc
 
 
+def power_up_value(path, modem_id, name):
+    """One setting as a modem powers up with it, or None: read without the key table, which loads the DCE."""
+    doc = tomlkit.parse(Path(path).read_text(encoding='utf-8'))
+    for block in doc.get('modem') or []:
+        if block.get('id') == modem_id:
+            profile = block.get('profile_1') or {} if block.get('power_up_profile') == 1 else block
+            return flatten(profile).get(name, flatten(doc.get('defaults') or {}).get(name))
+    return None
+
+
 def load(path, table=None):
     data = Path(path).read_bytes()
     config, _ = parse(data.decode('utf-8'), table)
@@ -241,6 +251,14 @@ def _set(dce, key, value):
         dce.registers[int(name[1:])] = int(value)
 
 
+def _max_rate_after(standard, old_standard, old_max):
+    """The highest rate once the standard changes and none is given with it (modem_dce.ms_max_for)."""
+    from modem_dce import MS_TOP_RATE, ms_max_for
+    if standard not in MS_TOP_RATE:
+        return old_max
+    return ms_max_for(standard, {'mod': old_standard, 'max': old_max})
+
+
 def profile_snapshot(config, modem, number, store, table=None):
     """Profile ``number`` of ``modem`` in the DCE's own snapshot form (what profiles.json holds), with secrets
     resolved through ``store``. Raises SecretError if a referenced secret is missing."""
@@ -251,6 +269,8 @@ def profile_snapshot(config, modem, number, store, table=None):
     dce = _fresh_dce()
     layers = [config.defaults, config.accounts.get(profile.account, {}), profile.values]
     for layer in layers:
+        if 'modem.modulation' in layer and 'modem.max_rate' not in layer:
+            dce.ms['max'] = _max_rate_after(layer['modem.modulation'], dce.ms['mod'], dce.ms['max'])
         for name, value in layer.items():
             key = table[name]
             if key.scope == 'display':

@@ -548,7 +548,7 @@ class PipeSerial:
 
     supports_modem_control = True
     # Terminals genuinely attach over a COM port, so ATI4 should report COM.
-    is_com = True
+    terminal_kind = "COM"
 
     def __init__(self, device=DEFAULT_PIPE_NAME, baud=115200, _kernel=None):
         name = normalize_pipe_name(device)

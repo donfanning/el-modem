@@ -167,6 +167,28 @@ class KnownSignalTrackingTests(unittest.TestCase):
                 self.assertEqual([n0 for n0, _ in seen], [19800 + 2 * 100])
                 self.assertEqual(set(seen[0][1][:256:2]), {6.0})          # only fresh errors, on the fresh taps
 
+    def test_phase_4_reports_from_the_burn_in_to_e(self):
+        from v34_call import P4_MP_BURNIN_SYMBOLS, follow_echo_in_phase4
+        ec, _, _ = self.canceller(5, 0.02)
+        eq = SimpleNamespace(residual_tap=None)
+        rcv = SimpleNamespace(eq=eq, idx=[0] * (P4_MP_BURNIN_SYMBOLS - 1), b1_symbol=None)
+        engine = SimpleNamespace(_ec=ec)
+        follow_echo_in_phase4(engine, rcv, 700)
+        self.assertIsNone(eq.residual_tap)                                  # the equalizer is still converging
+        rcv.idx.append(0)
+        follow_echo_in_phase4(engine, rcv, 700)
+        tap = eq.residual_tap
+        self.assertEqual((tap.ec, tap.eq, tap.source), (ec, eq, 700))
+        follow_echo_in_phase4(engine, rcv, 700)
+        self.assertIs(eq.residual_tap, tap)                                 # and keeps what it has gathered
+        rcv.b1_symbol = 2000
+        follow_echo_in_phase4(engine, rcv, 700)
+        self.assertIsNone(eq.residual_tap)                                  # B1 is captured undecided
+        for canceller in (None, SimpleNamespace(enabled=False)):
+            rcv.b1_symbol, engine._ec = None, canceller
+            follow_echo_in_phase4(engine, rcv, 700)
+            self.assertIsNone(eq.residual_tap)
+
     def test_a_tone_or_silence_is_no_evidence(self):
         for transmit in (np.zeros(48000), 3000 * np.cos(2 * np.pi * 1200 * np.arange(48000) / 8000)):
             ec, _, _ = self.canceller(1, 0.02)

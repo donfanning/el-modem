@@ -106,8 +106,8 @@ def _write_json_durable(path, value) -> None:
 
 
 class TerminationGuard:
-    """SIGTERM (docker stop, service stop) becomes KeyboardInterrupt in the main thread at whatever bytecode it is
-    running. Inside a held section it waits until the section ends: a stop that lands in the middle of a call's
+    """A stop signal becomes KeyboardInterrupt in the main thread at whatever bytecode it is running: SIGTERM (docker
+    stop, service stop), Windows' Ctrl+Break, Ctrl+C, and interrupt_main() when the parent process has gone. Inside a held section it waits until the section ends: a stop that lands in the middle of a call's
     teardown no longer cuts the call report short (2026-11-23: the DTE hangup and the stop arrive together, and the
     interrupt aborted the teardown before the report was written, with the session already dropped)."""
 
@@ -118,7 +118,13 @@ class TerminationGuard:
     _lock = threading.RLock()
 
     @classmethod
-    def handle_sigterm(cls, signum=None, frame=None) -> None:
+    def install(cls) -> None:
+        for name in ("SIGTERM", "SIGBREAK", "SIGINT"):          # SIGBREAK: Windows only
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), cls.handle_stop)
+
+    @classmethod
+    def handle_stop(cls, signum=None, frame=None) -> None:
         with cls._lock:
             if cls._depth:
                 cls._pending = True
@@ -192,8 +198,8 @@ def _metrics_json_default(value):
         return item()
     raise TypeError(f"metrics value {type(value).__name__} is not JSON serializable")
 PRODUCT = "EL-MODEM"
-VERSION = "1.0.1"
-PRODUCT_CODE = "0101"          # four digits: major, minor, patch (V1.0.1)
+VERSION = "1.1.0"
+PRODUCT_CODE = "0110"          # four digits: major, minor, patch (V1.1.0)
 STORED_NUMBER_SLOTS = 4        # phone-number slots 0-3 (AT&Zn=, ATDSn)
 PNP_ID = "ELM0001"            # three-letter vendor tag + number; not registered with any PnP authority
 PROJECT_URL = "https://github.com/donfanning/el-modem"
@@ -224,6 +230,51 @@ def dte_read_fds(ser, *, online, flow_control, backlog_bits):
             and backlog_bits() >= DTE_BACKLOG_BITS):
         return []
     return list(ser.fds())
+
+
+class ReceivePacer:
+    """Spread what error control delivers a frame at a time over the time the line took to carry it.
+
+    All of a frame reaches the terminal at once, when its check sequence has been seen: at 2400 bit/s 32 octets every
+    130 ms, at 9600 a far end's 128 every 110 ms. lrzsz 0.13 allows 0.1 s between two bytes of an XMODEM block (0.12
+    about a second), so with V.42 at 2400 every XMODEM transfer failed at its first block. Holding a frame's tail until
+    the next frame is due makes it a stream again. No octet waits longer than one frame takes, and none waits where
+    frames are too short to notice.
+    """
+
+    PAUSE = 0.05            # half the shortest limit known (lrzsz's): the rest is for the loop and the network's jitter
+    BITS = 10               # of line time for an octet: 8, and the frame's own octets, a fifth of the short ones
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.span, self.speed, self.credit, self.at = 0.0, None, 0.0, 0.0
+
+    def arrived(self, octets: int, line_rate: float, queued: int, now: float, longest: int | None = None) -> None:
+        """``octets`` have come at once; ``queued`` are waiting, these included. Without error control a delivery is
+        a packet's worth, 20 ms, and nothing waits. ``longest``: what a frame can hold, where decompression made more
+        of it than the line carried."""
+        took = self.BITS * min(octets, longest or octets) / line_rate if line_rate > 0 else 0.0
+        self.span = max(took, self.span * 7 / 8)            # frames differ: the longest of the last few
+        earlier = 0.0
+        if self.speed is not None and queued > octets:      # what still waits is not put off by what came after it
+            earlier = self.speed
+            self.credit += earlier * max(0.0, now - self.at)
+        else:
+            self.credit = 1.0                               # the first one at once
+        self.at = now
+        self.speed = max(queued / self.span, 1 / self.PAUSE, earlier) if self.span > self.PAUSE else None
+
+    def due(self, queued: int, now: float) -> int:
+        """How many of the ``queued`` octets the terminal gets now."""
+        if self.speed is None:
+            return queued
+        self.credit += self.speed * max(0.0, now - self.at)
+        self.at = now
+        count = min(queued, int(self.credit))
+        self.credit -= count
+        return count
 
 
 def v42_release_blocks_dte_data(session) -> bool:
@@ -632,6 +683,14 @@ class EscapeSequenceDetector:
             return True
         return False
 
+    def complete(self) -> bool:
+        """The whole sequence is here; only the silence after it is not yet."""
+        return self._candidate and self._pending_plus == self.plus_count
+
+
+# V.250 5.6.1: what the terminal sends this soon after a command line, such as its line feed, does not abort it.
+ABORT_IGNORE_SECONDS = 0.125
+
 
 def dial_abort_applies(active_outbound, online_session, online, connect_pending, iax_dial_pending=False) -> bool:
     """Whether DTE input before connect must break the chain like a Hayes
@@ -639,11 +698,10 @@ def dial_abort_applies(active_outbound, online_session, online, connect_pending,
     in flight, or while a session is up but CONNECT is still held for
     negotiation. Never once connected, and never for answer-pending states
     (those never set active_outbound and have no session)."""
-    if online:
-        return False
-    if (active_outbound is not None or iax_dial_pending) and online_session is None and not connect_pending:
-        return True
-    return online_session is not None and bool(connect_pending)
+    if online_session is not None and connect_pending:
+        return True                                  # an answered call is `online` from the answer, not from CONNECT
+    return (not online and online_session is None and not connect_pending
+            and (active_outbound is not None or bool(iax_dial_pending)))
 
 
 def v8_menu_names(menu: int | None) -> list[str]:
@@ -778,9 +836,10 @@ CONNECT_MNP_SUFFIX = "/MNP"
 V42BIS_PARAMS = (3, 1024, 8)
 # Hayes numeric result codes for CONNECT at each line speed (ATV0).
 NUMERIC_CONNECT_CODES = {300: 1, 1200: 5, 2400: 10, 4800: 11, 9600: 12, 14400: 13}
-# Once a V.22 line has connected, losing its carrier for longer than this drops
+# Once a line has connected, losing its carrier for longer than this drops
 # the call (NO CARRIER), as a real modem does after S10. Generous, because a
 # retrain after a bad patch of packet loss legitimately takes a few seconds.
+# An engine that has given up is not waited for (link_lost).
 CARRIER_LOSS_SECONDS = 10.0
 
 
@@ -1509,7 +1568,14 @@ class OnlineAudioSession:
     @property
     def link_lost(self) -> bool:
         """True if the line is gone for good after CONNECT (drop the call):
-        the V.42 link failed, or carrier has been missing too long."""
+        the V.42 link failed, the modulation gave up, or carrier has been missing too long."""
+        # The peer cleared down, or the retrains are used up: there is no carrier left to wait for.
+        return self.carrier_lost or (self._was_up and self._engine_failed())
+
+    @property
+    def carrier_lost(self) -> bool:
+        """link_lost, except that a modulation which gave up has the time of a missing carrier: the longest that data
+        the terminal has not taken yet may hold up the end of the call."""
         if self._v22 is not None and self._v22.v42_lost:
             return True
         if self.negotiation_complete and time.monotonic() - (self._last_rtp_at or self._created) > self._carrier_loss_seconds:
@@ -1541,6 +1607,13 @@ class OnlineAudioSession:
                 return CONNECT_MNP_SUFFIX
             return CONNECT_LAPM_SUFFIX + (CONNECT_V42BIS_SUFFIX if self._v22.v42_compression else "")
         return ""
+
+    @property
+    def compressed_frame(self) -> int | None:
+        """How many octets a frame of the far end's can hold, when V.42bis makes more of them; None without it."""
+        if self._v22 is None or not getattr(self._v22, "v42_compression", None):
+            return None
+        return getattr(getattr(self._v22, "_v42", None), "rx_n401", None) or 128
 
     def fallback_menu(self, remote_hangup: bool = False) -> int | None:
         """The V.8 modulation menu a fallback call may offer after this attempt, or None for no fallback (TODO 15).
@@ -1587,14 +1660,16 @@ class OnlineAudioSession:
             return f"connect timeout: {getattr(self, '_connect_timeout_why', None) or 'no negotiation'}"
         return "unknown"
 
+    def _engine_failed(self) -> bool:
+        """The modulation engine has given up for good: no engine leaves this state again."""
+        return self._v22 is not None and (
+            getattr(self._v22, "state", "") == "failed"
+            or (getattr(self._v22, "kind", None) == "v90" and bool(getattr(self._v22, "failed_reason", None))))
+
     @property
     def failed(self) -> bool:
         """True if a SpanDSP-backed session has not trained in time."""
-        if self._v22 is not None and getattr(self._v22, "state", "") == "failed":
-            return True
-        if (self._v22 is not None
-                and getattr(self._v22, "kind", None) == "v90"
-                and getattr(self._v22, "failed_reason", None)):
+        if self._engine_failed():
             return True
         if self._strict_xid_failed():
             return True
@@ -2416,7 +2491,8 @@ class OnlineAudioSession:
         bytes that keep a frame short on a lossy path, never above V.42's 128 default."""
         from v42_lapm import DEFAULT_K  # noqa: PLC0415
         try:
-            rate = int(getattr(self._v22, "bit_rate", 0) or self.line_speed)
+            rate = int(max(getattr(self._v22, "bit_rate", 0) or self.line_speed,
+                           getattr(self._v22, "v42_top_rate", None) or 0))
         except Exception:  # noqa: BLE001 - sizing must never stop the link
             rate = 0
         measured = getattr(self, "call_measurements", None)
@@ -2921,9 +2997,22 @@ class OnlineAudioSession:
             if self._tx_watchdog is not None and self._tx_watchdog.is_alive():
                 self._tx_watchdog.join(timeout=1)
 
+        def attempt(name, action):
+            """One step whose failure must not cost the steps after it, the call report above all; re-raised at the end."""
+            nonlocal failure
+            try:
+                timed(name, action)
+                return True
+            except Exception as exc:            # noqa: BLE001
+                print(f"[teardown] {name} failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                failure = failure or exc
+                return False
+
         def close_pcm_capture():
-            capture.close()
-            self._capture_stats = capture.report()
+            try:
+                capture.close()
+            finally:
+                self._capture_stats = capture.report()
 
         diagnostic = getattr(self, '_dsp_capture', None)
         metrics_path = os.environ.get('EL_MODEM_METRICS_FILE')
@@ -2933,33 +3022,30 @@ class OnlineAudioSession:
             with TerminationGuard.held():
                 self._stop.set()
                 try:
-                    timed("threads", join_threads)
+                    attempt("threads", join_threads)
                     capture = self._capture
                     self._capture = None
                     if capture is not None:
-                        timed("pcm_capture", close_pcm_capture)
+                        attempt("pcm_capture", close_pcm_capture)
                     writer = getattr(self, '_write_v34_evidence', None) # absent on test stand-ins for a session
                     if writer is not None:
-                        timed("v34_events", writer)
+                        attempt("v34_events", writer)
                 finally:
                     # The process outlives the call and nothing else holds this session: a failed recording must
                     # not leave the timer and the power setting changed for good.
                     release_windows_requests(self._timer_resolution_request,
                                              getattr(self, '_power_throttling', None))
-                try:
-                    timed("report", lambda: self._write_call_report(metrics_path, final=False, summary=True))
-                except Exception as exc:        # noqa: BLE001 -- the rest of the teardown still runs; re-raised below
-                    failure = exc
+                reported = attempt("report", lambda: self._write_call_report(metrics_path, final=False, summary=True))
             try:
                 if diagnostic is not None:
                     timed("dsp_capture", diagnostic.close)
             finally:
                 collecting = True
                 timed("gc", self._gc_pause_end)  # the DCE outlives the call: never leave collection switched off
-            if metrics_path and failure is None:
+            if metrics_path and reported:
                 timed("report_final", lambda: self._write_call_report(metrics_path, final=True))
             call_stem = getattr(self, '_call_stem', None)
-            if metrics_path and failure is None and call_stem:
+            if metrics_path and reported and call_stem:
                 # The run-level file above is rewritten by every call; keep this call's own copy beside its PCM.
                 try:
                     timed("report_call", lambda: self._write_call_report(call_stem + '.metrics.json', final=True))
@@ -3865,7 +3951,7 @@ class AtDce:
         # This call's V.34 start-up failed to train with a far end that offered other modulations (diagnostics only:
         # nothing carries into the next call, which always negotiates from the full configured menu).
         self.call_fallback: dict | None = None
-        self.terminal_kind = "PTY"                      # shown by ATI4: PTY or TCP
+        self.terminal_kind = "PTY"                      # shown by ATI4: PTY, TCP or COM (any serial port)
         self.net_defaults: dict[int, str] = {}         # seeded from the command line / environment by run_pty
         self.on_network_change: Callable[[], None] | None = None
         self.stored_numbers: dict[int, str] = {}        # AT&Zn=<number>; dial with ATDSn
@@ -3873,6 +3959,7 @@ class AtDce:
         self.calling_tone_once = False                 # `^` dial modifier: V.25 calling tone, this attempt only
         self.caller_id: dict | None = None             # last incoming call's caller ID (ATI15)
         self._call: dict | None = None
+        self.auto_answered = False                      # the call was answered by S0, not by a typed ATA
         self._direction = ""
         self._number = ""
         self.extended_settings = {}
@@ -4116,7 +4203,51 @@ class AtDce:
         with self._lock:
             return self._feed(data)
 
-    def _feed(self, data: bytes) -> bytes:
+    # Questions, and what only changes how results are shown.
+    RELEASE_COMMANDS = re.compile(r"AT(?:\s|[EQVX][0-9]?|I[0-9]*|S[0-9]+\?|&V[0-9]?)*|AT\+[A-Z0-9]+(?:\?|=\?)")
+
+    def feed_during_release(self, data: bytes) -> tuple[bytes, bytes]:
+        """feed() for the seconds after ATH while LAPM's release still uses the call.
+
+        Harmless commands are answered. The first line that could disturb the call (a new ATD, a setting) waits
+        with everything after it: returns (output, the input to feed() once the release has ended)."""
+        with self._lock:
+            output = bytearray()
+            for index, value in enumerate(data):
+                if value in (self.registers[3], 10) and not self._overflow:
+                    line = bytes(self._input).decode("ascii", "ignore").strip().upper()
+                    if line.startswith("AT") and not self.RELEASE_COMMANDS.fullmatch(line):
+                        return bytes(output), bytes(data[index:])     # the line stays typed; its CR runs it later
+                output.extend(self._feed(bytes((value,))))
+            return bytes(output), b""
+
+    # Questions only. A setting could hide the CONNECT (ATQ1), and then what is typed next goes out as data.
+    TRAINING_COMMANDS = re.compile(r"AT(?:\s|I[0-9]*|S[0-9]+\?|&V[0-9]?)*|AT\+[A-Z0-9]+(?:\?|=\?)|AT\s*H0?")
+
+    def feed_while_training(self, data: bytes) -> bytes:
+        """feed() from the moment S0 answers a call until CONNECT. No typed command waits for it, so no key aborts it.
+
+        Questions are answered and ATH hangs up. ATA gets the result that is coming anyway."""
+        def execute(line: str) -> bytes:
+            text = line.upper()
+            if not text.startswith("AT") or self.TRAINING_COMMANDS.fullmatch(text):
+                return self._execute(line)
+            return b"" if re.fullmatch(r"AT\s*A", text) else self._result("ERROR")
+        with self._lock:
+            return self._feed(data, execute)
+
+    def discard_input(self, *, to_line_end: bool = False) -> None:
+        """Forget the command being typed; ``to_line_end``: and what is still to come of it, which gets ERROR."""
+        with self._lock:
+            self._input.clear()
+            self._overflow = to_line_end
+
+    def first_line(self, data: bytes) -> tuple[bytes, bytes]:
+        """(the first command line with its terminator, the rest)."""
+        end = next((index + 1 for index, value in enumerate(data) if value in (self.registers[3], 10)), len(data))
+        return data[:end], data[end:]
+
+    def _feed(self, data: bytes, execute: Callable[[str], bytes] | None = None) -> bytes:
         output = bytearray()
         for value in data:
             if self.echo:
@@ -4127,7 +4258,7 @@ class AtDce:
                 if self._overflow:
                     output.extend(self._result("ERROR"))
                 elif line:
-                    output.extend(self._execute(line))
+                    output.extend((execute or self._execute)(line))
                 self._overflow = False
             elif value == self.registers[5]:
                 if self._input:
@@ -4271,7 +4402,7 @@ class AtDce:
 
     def attach_call_control(
         self,
-        answer: Callable[[], bool],
+        answer: Callable[[], bool | None],
         hangup: Callable[[], None],
     ) -> None:
         with self._lock:
@@ -4361,13 +4492,16 @@ class AtDce:
             else:
                 self.online = False
                 self.incoming_ringing = False
+                self._answering = False
                 self.call_ended(result)
 
-    def _answer_incoming(self) -> bool:
+    def _answer_incoming(self) -> bool | None:
         with self._lock:
-            if not self.incoming_ringing or self._answer is None or self._answering:
+            if self._answering:
+                return None                             # S0 was first: its result is this command's too
+            if not self.incoming_ringing or self._answer is None:
                 return False
-            self._answering = True
+            self._answering, self.auto_answered = True, False
             answer = self._answer
         return self._finish_answer(answer)
 
@@ -4376,24 +4510,36 @@ class AtDce:
             self._auto_answer_pending = False
             if not self.incoming_ringing or self._answer is None or self._answering:
                 return
-            self._answering = True
+            self._answering = self.auto_answered = True
             answer = self._answer
         self._finish_answer(answer)
 
-    def _finish_answer(self, answer: Callable[[], bool]) -> bool:
+    def _finish_answer(self, answer: Callable[[], bool | None]) -> bool | None:
+        """None: answered, and the far end has yet to confirm it. complete_answer() or a call result follows."""
         self._direction, self._number = "answer", ""
         try:
             answered = answer()
         except (OSError, TimeoutError):
             answered = False
+        if answered is None:
+            return None
         with self._lock:
-            self._answering = False
             if answered:
-                self.incoming_ringing = False
-                self.online = True
-                if not self.defer_connect:
-                    self._notifications.put(self._result("CONNECT"))
-            return answered
+                return self.complete_answer()
+            self._answering = False
+            return False
+
+    def complete_answer(self) -> bool:
+        """The incoming call is up; False if it was given up while the far end's confirmation was awaited."""
+        with self._lock:
+            if not self._answering:
+                return False
+            self._answering = False
+            self.incoming_ringing = False
+            self.online = True
+            if not self.defer_connect:
+                self._notifications.put(self._result("CONNECT"))
+            return True
 
     def _result(self, code: str) -> bytes:
         if self.quiet:
@@ -5232,6 +5378,9 @@ class AtDce:
                 self.calling_tone_once = "^" in dial_string
                 if self.calling_tone_once:
                     dial_string = dial_string.replace("^", "")
+                if self._answering:                                   # the line is taken by the call being answered
+                    return self._result("ERROR")
+                self.auto_answered = False
                 self._direction, self._number = "originate", normalize_dial_number(dial_string)
                 self.call_fallback = None                              # a new ATD starts its own record
                 dial_string = dial_string[:-1] if dial_string.endswith(";") else dial_string
@@ -5258,8 +5407,8 @@ class AtDce:
                     result = "NO CARRIER"
                 break
             elif current == "A":
-                if self._answer_incoming():
-                    self.online = True
+                answered = self._answer_incoming()
+                if answered or answered is None:         # CONNECT, or the reason there is none, comes later
                     return bytes(output)
                 else:
                     self.online = False
@@ -5272,6 +5421,8 @@ class AtDce:
                 if self._hangup is not None:
                     self._hangup()
                 self.online = False
+                self._answering = False
+                self.incoming_ringing = False
                 self.call_ended("ATH")
                 # ATH1 takes the idle line off hook: callers get busy until ATH0 (or ATZ) puts it back.
                 self.busy_out = off_hook
@@ -5344,15 +5495,20 @@ class AtDce:
                         try:
                             auto = int(fields[1]) if len(fields) > 1 and fields[1] else self.ms["auto"]
                             lo = int(fields[2]) if len(fields) > 2 and fields[2] else self.ms["min"]
-                            hi = int(fields[3]) if len(fields) > 3 and fields[3] else self.ms["max"]
+                            hi = int(fields[3]) if len(fields) > 3 and fields[3] else ms_max_for(mod, self.ms)
                         except ValueError:
                             return self._result("ERROR")
                         top = 56000 if mod in PCM_MODULATIONS else 33600     # V.90/V.92 downstream reaches 56000
                         if len(fields) > 4 or auto not in (0, 1) or not 300 <= lo <= hi <= top:
                             return self._result("ERROR")
-                        self.ms = {"mod": mod, "auto": auto, "min": lo, "max": hi}
+                        selection = {"mod": mod, "auto": auto, "min": lo, "max": hi}
                         if mod in PCM_MODULATIONS:
+                            try:
+                                line_from_ms(selection)
+                            except ValueError:                           # no rate of any kind in this range
+                                return self._result("ERROR")
                             warm_pcm_caller_in_background()
+                        self.ms = selection
                 # V.250 +ICF controls asynchronous command/result framing.
                 elif name == "ICF":
                     if arg == "?":
@@ -5560,12 +5716,27 @@ _DIAL_MODIFIERS = re.compile(r"[TPRWM@!,;()\-\s^]")
 
 
 def sip_failure_result(reason: str) -> str:
-    """Map why a SIP call attempt failed to the modem result code a user would expect."""
+    """Map why a SIP call attempt failed to the modem result code a user would expect.
+
+    ``reason``: "sip CODE", then " cause N" (the ISDN cause of the response's Reason header, Q.850) and " after ringing"
+    (a 180 came) where they apply. A cause that says who failed decides; the others leave it to the code. 603 (Decline) is
+    also what Asterisk answers, with no cause or 16, when its dial plan rang a number out and then hangs up (a board that
+    never answered was reported BUSY, 2026-12-26): a line that rang is not busy. A 603 with cause 21 was refused.
+    """
     if reason in ("no line", "no response"):
         return "NO DIALTONE"                    # the trunk/proxy is unreachable or silent: there is no line to dial on
     if reason == "timeout":
         return "NO ANSWER"
-    code = reason.removeprefix("sip ")
+    code, *more = reason.removeprefix("sip ").split(" ")
+    cause = more[1] if more[:1] == ["cause"] else None
+    if cause == "17":
+        return "BUSY"                           # user busy
+    if cause in ("18", "19", "20"):
+        return "NO ANSWER"                      # no user responding, no answer from user, subscriber absent
+    if cause in ("34", "38", "41", "42", "47"):
+        return "NO DIALTONE"                    # no circuit, network out of order, failure, congestion, no resource
+    if code == "603" and cause in (None, "16") and more[-2:] == ["after", "ringing"]:
+        return "NO ANSWER"
     if code in ("486", "600", "603"):
         return "BUSY"                           # Busy Here / Busy Everywhere / Decline
     if code in ("503", "502", "504"):
@@ -5627,14 +5798,67 @@ def warm_pcm_caller_in_background() -> None:
     threading.Thread(target=work, name="pcm-warmup", daemon=True).start()
 
 
+# Highest rate of each +MS standard (config_schema.STANDARD_RATES lists them all).
+MS_TOP_RATE = {"V92": 56000, "V90": 56000, "V34": 33600, "V32B": 14400, "V32": 9600, "V22B": 2400, "V22": 1200,
+               "B212": 1200, "V23": 1200, "V21": 300, "B103": 300}
+V92_UPSTREAM_TOP_RATE = 48000
+
+
+def pcm_drns(lowest: int, highest: int) -> list[int]:
+    """The V.90/V.92 downstream steps (DRN) whose rate lies in this range."""
+    from v90_cp import downstream_rate  # noqa: PLC0415
+    return [drn for drn in range(1, 23) if lowest <= downstream_rate(drn) <= highest]
+
+
+def ms_max_for(mod: str, current: dict) -> int:
+    """The highest rate when only the standard is changed (``AT+MS=V92``, or modem.modulation on its own).
+
+    A limit below the old standard's top is the user's and stays. Otherwise the new standard starts at its own top:
+    carrying V.34's 33600 into V.92 would switch 56k off now that the limit holds for it."""
+    highest = int(current["max"])
+    if highest >= MS_TOP_RATE.get(current["mod"], 0):
+        highest = max(highest, MS_TOP_RATE[mod])
+    return min(highest, 56000 if mod in PCM_MODULATIONS else 33600)
+
+
+def limited_pcm_caller_profile(mod: str, highest: int, chain: dict) -> dict:
+    """The built-in caller profile held to the +MS maximum, in both directions and after a fallback to V.34.
+
+    We choose the downstream rate (our CP or CPu), and V.90's upstream follows the rate mask in our CP. V.92's PCM
+    upstream is the digital modem's choice: the reference server sent 40000 to a caller whose Ja offered at most
+    36000. So below 48000 a V.92 call uses V.90, where the limit can be kept."""
+    v92 = mod == "V92" and highest >= V92_UPSTREAM_TOP_RATE
+    profile = builtin_pcm_caller_profile("V92" if v92 else "V90")
+    drn = pcm_drns(0, highest)[-1]
+    profile["phase4_downstream_drn_cap"] = drn
+    if v92:
+        profile["v92_downstream_drn"] = min(int(profile["v92_downstream_drn"]), drn)
+    profile["phase4_upstream_max_rate"] = min(highest, 33600) // 2400 * 2400
+    profile["v34_fallback_max_rate"] = int(chain["v34_rate"])
+    profile["v34_fallback_min_rate"] = int(chain["v34_min_rate"])
+    return profile
+
+
 def attach_ms_pcm_caller(session_args: dict, tx_role: str, explicit_profile) -> dict:
     """AT+MS=V90/V92: an outgoing call offers V.90/V.92 with the built-in caller profile (an explicit
     --v90-analogue-caller-profile wins); an incoming call answers as V.34. The marker never reaches the session."""
     configured = dict(session_args)
-    mod = configured.pop("ms_pcm", None)
-    if mod is None or explicit_profile is not None or tx_role != "originate":
+    pcm = configured.pop("ms_pcm", None)
+    top = configured["chain"]["v34_rate"] if pcm is not None else 0
+    if pcm is not None and tx_role != "originate" and pcm["min"] > top:
+        raise ValueError(f"the +MS minimum of {pcm['min']} is above {top}, the most an incoming call can reach")
+    if pcm is None or explicit_profile is not None or tx_role != "originate":
         return configured
-    return attach_v90_analogue_caller_profile(configured, builtin_pcm_caller_profile(mod), tx_role)
+    profile = limited_pcm_caller_profile(pcm["mod"], pcm["max"], configured["chain"])
+    return attach_v90_analogue_caller_profile(configured, profile, tx_role)
+
+
+def outside_ms_range(ms: dict, receive_rate: int) -> bool:
+    """AT+MS=V90/V92: whether a call that trained at this receive rate, on V.90, V.92 or a fallback, breaks the range.
+
+    Training may step the downstream down past the minimum, and nothing there knows of it. V.8 also offers V.34 when
+    the range holds no V.34 rate. The other modulations never offer a rate outside the range."""
+    return ms["mod"] in PCM_MODULATIONS and not int(ms["min"]) <= receive_rate <= int(ms["max"])
 
 
 def line_from_ms(ms: dict) -> dict:
@@ -5642,9 +5866,17 @@ def line_from_ms(ms: dict) -> dict:
     mod, hi = ms["mod"], ms["max"]
     if mod in PCM_MODULATIONS:
         # V.90/V.92: V.8 automode up to V.34 (what an analogue caller falls back to), and the marker that makes an
-        # outgoing call offer PCM with the built-in caller profile (attach_ms_pcm_caller).
-        line = line_from_ms(dict(ms, mod="V34", auto=1, max=min(int(hi), 33600)))
-        line["ms_pcm"] = mod
+        # outgoing call offer PCM with the built-in caller profile (attach_ms_pcm_caller). A range without a PCM
+        # rate leaves V.34.
+        lo, hi = int(ms["min"]), int(hi)
+        pcm = bool(pcm_drns(lo, hi))
+        # V.90 and V.92 are offered inside V.34's V.8 menu, and V.90 sends upstream at V.34 rates. So V.34 stays in
+        # when only a PCM rate is in range (28000 to 28000), at its highest rate below the maximum; the CONNECT
+        # check (outside_ms_range) refuses a call that comes out there.
+        line = line_from_ms(dict(ms, mod="V34", auto=1, max=min(hi, 33600),
+                                 min=min(lo, min(hi, 33600) // 2400 * 2400) if pcm else lo))
+        if pcm:
+            line["ms_pcm"] = {"mod": mod, "min": lo, "max": hi}
         return line
     if ms.get("auto") and mod in ("V21", "V22", "V22B", "V32", "V32B", "V34"):
         # Automode: V.8 picks the best modulation both ends offer, no higher than the one selected here.
@@ -5952,9 +6184,68 @@ def run_pty(
         ser = PtySerial(link)
     slave_name = ser.name
     terminal_dropped = lambda: None          # replaced once the SIP side exists
-    def term_write(data):
+    waiting_output = bytearray()            # what the serial port's own queue had no room for, in order
+    ifc_output_hold = bytearray()
+    ifc_output_hold_limit = 1 << 20
+    pacer = ReceivePacer()
+
+    def serial_write(data):
+        """Hand the serial port what its queue has room for, behind what already waits. Returns the octets it took."""
+        del waiting_output[:port_takes(waiting_output)]
+        if waiting_output:
+            return 0
         if control is not None and data: control.rd_until = time.monotonic()+.15
-        ser.write(data)
+        return port_takes(data)
+
+    def port_takes(data):
+        """A port says only that a write does not fit, not what would: smaller ones find the room there is."""
+        taken, size = 0, len(data)
+        while taken < len(data) and size:
+            chunk = bytes(data[taken:taken + size])
+            try:
+                ser.write(chunk)
+                taken += len(chunk)
+            except BufferError:
+                size //= 2
+        return taken
+
+    def release_paced():
+        """Everything that only waits for its turn goes out now; what the terminal itself has paused stays."""
+        pacer.reset()
+        queued = None
+        while ifc_output_hold and len(ifc_output_hold) != queued:
+            queued = len(ifc_output_hold)
+            flush_ifc_output_hold()
+
+    def terminal_is_owed():
+        """The far end's last words are still here because the terminal does not take them: paused, or in command mode."""
+        release_paced()
+        return bool(ifc_output_hold or remote_break_post_data or escaped or break_is_owed()
+                    or data_mode and escape_detector.complete())        # its OK
+
+    def break_is_owed():
+        """The far end's BREAK is on the terminal's line now, or waits for the data before it. One this terminal can
+        never be given is not waited for, nor what is queued behind it."""
+        if remote_break_deadline > time.monotonic():
+            return True
+        event = remote_break_waiting[0] if remote_break_waiting else {}
+        if (not event or event.get("dte_action_applied") or event.get("dte_action_failed")
+                or getattr(ser, "send_break", None) is None):
+            return False
+        return bool(event.get("destructive") or event.get("expedited") or getattr(ser, "output_pending", None))
+
+    def let_terminal_send():
+        """What a call had stopped the terminal for goes with the call: no later one would send this XON."""
+        if getattr(online_session, "xoff_asserted", False):         # whatever +IFC and &K say by now
+            online_session.xoff_asserted = False
+            term_write(bytes((XON,)))
+
+    def term_write(data):
+        if pacer.speed is not None:
+            release_paced()                                 # what the line has brought comes before our own words
+        rest = data[serial_write(data):]                    # the terminal does not read: it gets this when it does
+        if len(waiting_output) + len(rest) <= ifc_output_hold_limit:
+            waiting_output.extend(rest)
 
     def new_dce():
         supported_rates = getattr(ser, "supported_dte_baud_rates", None)
@@ -5992,6 +6283,10 @@ def run_pty(
     # to go on hook; it used to be answered with a bare ERROR and discarded
     # (demo finding 8: AT&F right after ATH0).
     held_during_release = bytearray()
+    typed_ahead = b""                       # what came in one read after a command line: each line sees the state
+                                            # the one before it made (ATH0's release, ATO's data mode, a dial)
+    terminal_read_at = -math.inf            # when we last looked at the terminal's port
+    command_ended_at = -math.inf            # when the last command line came
     dce: AtDce
     if tcp_listen and not serial_tcp:
         # Serial port over TCP for terminal programs outside the container (see serial_bridge.py).
@@ -6062,7 +6357,7 @@ def run_pty(
             if not dce._set_dte_character_format(*dce.icf):
                 print(f"[dce] failed to apply saved DTE framing {dce.icf}",
                       file=sys.stderr, flush=True)
-        dce.terminal_kind = "TCP" if serial_tcp else ("COM" if getattr(ser, "is_com", False) else "PTY")
+        dce.terminal_kind = getattr(ser, "terminal_kind", "PTY")
         dce.config_lines = [
             f"SERIAL: {ser.name}",
             f"LINE MODE: {line_mode.upper()}" + (f" V.22 {v22_rate}" if line_mode == "v22bis" else ""),
@@ -6094,6 +6389,7 @@ def run_pty(
         call_streams: set[tuple] = set()     # every (source, SSRC) heard since the current call was dialled
         stale_streams: set[tuple] = set()    # the previous call's streams: dropped, never the next call's
         preanswer = PreAnswerCapture()      # with --capture: each outgoing call's audio before answer
+        sip_answer: object | None = None    # the SIP answer whose ACK is awaited
         iax_dial_pending = False
         iax_media_active = False
         iax_registered = False      # drives the MR lamp on the IAX path
@@ -6103,6 +6399,7 @@ def run_pty(
         arq_session: ArqSession | None = None
         data_mode = False
         connect_pending = False
+        call_ms = dce.ms                        # the +MS selection this call started with
         bell_dte_framing_active = False
         escape_detector = EscapeSequenceDetector()
 
@@ -6134,10 +6431,13 @@ def run_pty(
             nonlocal online_session, arq_session, data_mode, connect_pending
             nonlocal remote_break_deadline
             nonlocal remote_break_waiting, remote_break_post_data
-            nonlocal break_transport_warning
+            nonlocal break_transport_warning, call_ms
+            call_ms = dict(dce.ms)
             if tx_role == "originate":
                 preanswer.stop()                  # answered: the call-progress audio of this dial ends here
             if online_session is not None:
+                release_paced()
+                let_terminal_send()
                 dce.count_dte_rx_dropped(len(escaped) + len(ifc_output_hold)
                                          + len(remote_break_post_data))
                 if not set_bell_dte_framing(False):
@@ -6217,6 +6517,7 @@ def run_pty(
             nonlocal remote_break_waiting, remote_break_post_data
             nonlocal break_transport_warning
             session=online_session
+            let_terminal_send()
             if not set_bell_dte_framing(False):
                 print("[dce] failed to restore command-mode DTE framing", file=sys.stderr, flush=True)
             online_session = None
@@ -6225,6 +6526,7 @@ def run_pty(
             connect_pending = False
             orderly_release.clear()
             iax_media_active = False
+            release_paced()                         # the far end's last words, before NO CARRIER
             dce.count_dte_rx_dropped(len(escaped) + len(ifc_output_hold)
                                      + len(remote_break_post_data) + len(pre_connect_rx))
             pre_connect_rx.clear()
@@ -6331,7 +6633,7 @@ def run_pty(
             """The terminal program closed the port: what a DTR drop does on a real modem, per &D."""
             nonlocal data_mode
             mode = dce.dtr_behavior
-            busy = (online_session is not None or dce.online or dce.outgoing_pending
+            busy = (online_session is not None or dce.online or dce.outgoing_pending or dce._answering
                     or local_digital_loop or software_loop is not None)
             if mode == 0 or not busy and mode < 3:
                 return
@@ -6345,6 +6647,7 @@ def run_pty(
                 return
             request_local_hangup()              # &D2/&D3: orderly LAPM release, then hang up
             dce.online = False
+            dce._answering = False
             dce.outgoing_pending = False
             set_bell_dte_framing(False)
             data_mode = False
@@ -6371,7 +6674,8 @@ def run_pty(
 
         def unified_hangup() -> None:
             nonlocal active_outbound
-            nonlocal software_loop, data_mode, local_digital_loop
+            nonlocal software_loop, data_mode, local_digital_loop, sip_answer
+            sip_answer = None                       # an ACK still on its way must not start a session now
             orderly_release.clear()
             try:
                 end_online_session()
@@ -6409,8 +6713,8 @@ def run_pty(
                 return
             unified_hangup()
 
-        def answer_incoming() -> bool:
-            nonlocal iax_media_active
+        def answer_incoming() -> bool | None:
+            nonlocal iax_media_active, sip_answer
             if iax_transport is not None and iax_transport.incoming_call_id is not None:
                 answered = iax_transport.answer()
                 if answered:
@@ -6420,21 +6724,40 @@ def run_pty(
                 # AT+MS can be changed after startup but before ATA; advertise
                 # the selected mode's packet interval in the 200 OK SDP.
                 sip_server.packetization_ms = sip_packetization_ms()
-            answered = sip_server.answer() if sip_server is not None else False
-            if answered:
-                remote_rtp = sip_server.remote_rtp()
-                if remote_rtp:
-                    start_online_session(
-                        "answer", "originate", remote_rtp,
-                        g711_codec=sip_server.negotiated_codec or "pcmu",
-                    )
-            return answered
+            attempt = sip_answer = object()
+            if sip_server is None or not sip_server.answer(run_on_main_loop(lambda: sip_answered(attempt))):
+                sip_answer = None
+                return False
+            return None                             # the terminal stays usable while the ACK is awaited
+
+        def sip_answered(attempt: object) -> None:
+            """The caller's ACK arrived: the call is up. Runs on the main loop, so the call may be over by now."""
+            nonlocal sip_answer
+            if attempt is not sip_answer:
+                return
+            sip_answer = None
+            remote_rtp = sip_server.remote_rtp()
+            if remote_rtp is None:
+                return                              # the caller hung up right after its ACK: NO CARRIER follows
+            start_online_session(
+                "answer", "originate", remote_rtp,
+                g711_codec=sip_server.negotiated_codec or "pcmu",
+            )
+            if online_session is None:
+                unified_hangup()                    # it could not start, and has said NO CARRIER
+            elif not dce.complete_answer():         # AT&F or ATZ typed meanwhile
+                unified_hangup()
+                dce.notify_call_progress("NO CARRIER")
+
+        def forget_sip_answer() -> None:
+            nonlocal sip_answer
+            sip_answer = None
 
         dce.attach_call_control(answer_incoming, request_local_hangup)
         final_hangup = unified_hangup
         if sip_server is not None:
             sip_server.on_hangup = run_on_main_loop(
-                lambda: (_note_call_end(online_session, "remote-hangup"), end_online_session(),
+                lambda: (_note_call_end(online_session, "remote-hangup"), forget_sip_answer(), end_online_session(),
                          dce.notify_call_progress("NO CARRIER")))
             sip_server.start()
         def apply_network() -> None:
@@ -6509,6 +6832,7 @@ def run_pty(
                 stale_streams.update(call_streams)
                 call_streams.clear()                     # this call's own streams start here
                 preanswer.start("dial")
+                dialed_at = time.monotonic()
 
                 def _clear() -> None:
                     nonlocal active_outbound
@@ -6526,7 +6850,10 @@ def run_pty(
                     _clear()
                     preanswer.stop()
                     end_online_session()
-                    dce.notify_call_progress(sip_failure_result(reason))
+                    result = sip_failure_result(reason)
+                    print(f"[sip] call failed {time.monotonic() - dialed_at:.1f} s after dialing: {reason} -> {result}",
+                          file=sys.stderr, flush=True)
+                    dce.notify_call_progress(result)
 
                 def _on_hangup() -> None:
                     _clear()
@@ -6633,8 +6960,6 @@ def run_pty(
         dce.control_settings = True
     print(slave_name, flush=True)
     escaped = EscapeHold()
-    ifc_output_hold = bytearray()
-    ifc_output_hold_limit = 1 << 20
     # LAPM payload decoded while CONNECT is still held, delivered right after it (see deliver_received).
     pre_connect_rx = bytearray()
     local_break_requests = V42BreakRequestQueue()
@@ -6678,12 +7003,10 @@ def run_pty(
                 return
         # Serial backends have bounded write queues. Move a small amount per
         # loop so the backend can service its fd between chunks.
-        chunk = bytes(ifc_output_hold[:4096])
-        try:
-            term_write(chunk)
-        except BufferError:
+        chunk = bytes(ifc_output_hold[:min(4096, pacer.due(len(ifc_output_hold), time.monotonic()))])
+        if not chunk:
             return
-        del ifc_output_hold[:len(chunk)]
+        del ifc_output_hold[:serial_write(chunk)]
 
     def update_ifc_dte_backpressure():
         if not data_mode or online_session is None:
@@ -6704,7 +7027,7 @@ def run_pty(
         online_session._dte_receive_busy = busy
         online_session.set_dte_receive_busy(busy)
 
-    def deliver_received(decoded):
+    def deliver_received(decoded, from_line=True):
         # Timer and packet drains use the same DTE/ARQ delivery and prompt ACK.
         if not decoded:
             return
@@ -6758,7 +7081,10 @@ def run_pty(
                 rts_paused = ser.signals().get("RTS") is False
             except (AttributeError, OSError):
                 pass
-        if data_mode and (dce.ifc_dte_paused or rts_paused or ifc_output_hold):
+        if data_mode and from_line and online_session is not None:
+            pacer.arrived(len(delivered), online_session.line_speed, len(ifc_output_hold) + len(delivered),
+                          time.monotonic(), online_session.compressed_frame)
+        if data_mode and (dce.ifc_dte_paused or rts_paused or ifc_output_hold or pacer.speed is not None):
             if len(ifc_output_hold) + len(delivered) > ifc_output_hold_limit:
                 print("[modem] DTE receive-flow buffer exhausted; dropping call", file=sys.stderr, flush=True)
                 _note_call_end(online_session, "dte-buffer-exhausted", where="flow-control")
@@ -6769,11 +7095,12 @@ def run_pty(
                 return
             ifc_output_hold.extend(delivered)
             dce.count_chars(received=len(delivered))
+            flush_ifc_output_hold()
             update_ifc_dte_backpressure()
             return
         flush_ifc_output_hold()
         update_ifc_dte_backpressure()
-        term_write(delivered)
+        ifc_output_hold.extend(delivered[serial_write(delivered):])      # the rest: as if the terminal had paused
         if os.environ.get("MODEM_DEBUG") == "1" and online_session is not None and data_mode:
             print(f"[dce] terminal receive bytes={len(delivered)}", file=sys.stderr, flush=True)
         dce.count_chars(received=len(delivered))
@@ -6917,7 +7244,7 @@ def run_pty(
             if remote_break_post_data:
                 queued = bytes(remote_break_post_data)
                 remote_break_post_data.clear()
-                deliver_received(queued)
+                deliver_received(queued, from_line=False)
 
     try:
         while True:
@@ -6962,11 +7289,15 @@ def run_pty(
                 audio_due = iax_transport.audio_delay()
                 if audio_due is not None:
                     timeout = min(timeout, audio_due)
+            if typed_ahead:
+                timeout = 0
             loop_trace = online_session.timing_trace if online_session is not None else None
             select_started = time.monotonic() if loop_trace is not None else None
             readable, writable, _ = select.select(readers, ser.write_fds(), [], timeout)
             control_started = time.monotonic() if loop_trace is not None else None
+            looked_before, terminal_read_at = terminal_read_at, time.monotonic()
             data, dropped = ser.service(readable, writable)
+            serial_write(b"")                                 # what waited for room
             service_v42_breaks()
             if software_loop is not None:
                 deliver_received(software_loop.step())
@@ -7058,6 +7389,16 @@ def run_pty(
                               file=sys.stderr, flush=True)
                 if connect_pending and online_session.negotiation_complete:
                     connect_pending = False
+                    if line_mode == "ms" and outside_ms_range(call_ms, online_session.line_speed):
+                        _note_call_end(online_session, "outside-rate-range", rate=online_session.line_speed,
+                                       minimum=int(call_ms["min"]), maximum=int(call_ms["max"]))
+                        print(f"[dce] trained at {online_session.line_speed} bit/s, outside the +MS range of "
+                              f"{call_ms['min']} to {call_ms['max']}", file=sys.stderr, flush=True)
+                        unified_hangup()
+                        dce.notify_call_progress("NO CARRIER")
+                        continue
+                    if dce.auto_answered:
+                        dce.discard_input()                      # half a command: from here on it is data
                     dce.connect_speed = online_session.line_speed
                     dce.connect_suffix = online_session.connect_suffix
                     if not set_bell_dte_framing(True):
@@ -7076,7 +7417,9 @@ def run_pty(
                     dce.connect_modulation = online_session.modulation_name
                     dce.link_stats = online_session.link_stats
                     dce.notify_call_progress("CONNECT")
-                elif not connect_pending and online_session.link_lost:
+                elif (not connect_pending and online_session.link_lost
+                      and (getattr(online_session, "carrier_lost", True)
+                           or not terminal_is_owed())):
                     # The error-controlled link died: drop the call like a
                     # real modem instead of passing on a damaged stream.
                     if os.environ.get("MODEM_DEBUG") == "1":
@@ -7118,9 +7461,11 @@ def run_pty(
             if pre_connect_rx and not connect_pending and online_session is not None:
                 held = bytes(pre_connect_rx)                  # after the CONNECT result code, in order
                 pre_connect_rx.clear()
-                deliver_received(held)
+                deliver_received(held, from_line=False)
             escape_detector.guard_time = max(0.02, dce.registers[12] / 50.0)      # S12 in 1/50 s
             escape_detector.plus_char = dce.registers[2]                          # S2
+            if typed_ahead:
+                data, typed_ahead = typed_ahead + (data or b""), b""
             if held_during_release and not orderly_release.pending:
                 data = bytes(held_during_release) + (data or b"")
                 held_during_release.clear()
@@ -7128,13 +7473,30 @@ def run_pty(
                 if orderly_release.pending:
                     # Do not allow a new ATD/ATA to replace the still-active
                     # media session while its orderly LAPM release is draining:
-                    # hold the input and run it when the release ends.
+                    # hold it and run it when the release ends. A far end that
+                    # never answers DISC can take 17 s, so the rest is answered.
+                    if not held_during_release:
+                        response, data = dce.feed_during_release(data)
+                        if response:
+                            term_write(response)
                     if len(held_during_release) + len(data) <= MAX_COMMAND_BYTES * 4:
                         held_during_release.extend(data)
                     else:
+                        # The command that waited for the first held byte, its CR, goes too, and so does the rest
+                        # of a line cut off here: a later CR must not run either.
                         held_during_release.clear()
-                        term_write(dce._result("ERROR"))
+                        partial = data[-1] not in (dce.registers[3], 10)
+                        dce.discard_input(to_line_end=partial)
+                        if not partial:
+                            term_write(dce._result("ERROR"))
+                elif dce.auto_answered and (connect_pending or dce._answering):
+                    line, typed_ahead = dce.first_line(data)
+                    response = dce.feed_while_training(line)
+                    if response:
+                        term_write(response)
                 elif dial_abort_applies(active_outbound, online_session, dce.online, connect_pending, iax_dial_pending):
+                    if looked_before - command_ended_at < ABORT_IGNORE_SECONDS:
+                        continue                    # it may have come that soon: we had not looked since
                     # Break before connect: hang up everything in flight and
                     # report NO CARRIER, ready for the next command. Both legs
                     # are torn down unconditionally once committed: the SIP
@@ -7198,7 +7560,10 @@ def run_pty(
                         if signal:
                             term_write(signal)
                 else:
-                    response = dce.feed(data)
+                    line, typed_ahead = dce.first_line(data)
+                    response = dce.feed(line)
+                    if line[-1] in (dce.registers[3], 10):
+                        command_ended_at = terminal_read_at
                     if response:
                         term_write(response)
                     pending_baud = dce.take_pending_dte_baud()
@@ -7592,8 +7957,7 @@ def main(serial_backend=None, control=None, nvram=None) -> None:
         from v34_data_trace import install as install_data_trace
         install_data_trace()
     _warm_before_media(args)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, TerminationGuard.handle_sigterm)   # docker stop, kill: clean up (see the class)
+    TerminationGuard.install()
     try:
         run_pty(
             args.link,

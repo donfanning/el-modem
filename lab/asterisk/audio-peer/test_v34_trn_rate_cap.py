@@ -124,6 +124,42 @@ class FittedTrnTests(unittest.TestCase):
         r = self.receiver(800, taps=160)
         self.assertIsNone(r.trn_fitted_nmse(*r.trn_rate_window()))
 
+    def misread(self, r, taps):
+        """How far ``taps`` read fresh rows of the receiver's line from the truth, over the power of the truth."""
+        k, windows, refs = zip(*r.trn_rows[-200:])
+        refs = np.array(refs)
+        return float(np.mean(abs(np.array(windows) @ taps - refs) ** 2) / np.mean(abs(refs) ** 2))
+
+    def test_the_fitted_taps_read_the_line(self):
+        r = self.receiver(1400)
+        r._end_est = r.trn_end = 1200                                 # what is read below was not fitted to
+        line = 2 * 0.01 ** 2 * 48 / (4 * 48)
+        self.assertLess(self.misread(r, r.trn_fitted_taps()), 1.3 * line)
+
+    def test_what_follows_the_trn_does_not_count(self):
+        # rows are kept until the end is found, some 70 symbols late: MP, written down as if it were TRN
+        r = self.receiver(1400)
+        fitted = []
+        for spoiled in (False, True):
+            if spoiled:
+                r.trn_rows[1200:1273] = [(k, w, -1j * ref) for k, w, ref in r.trn_rows[1200:1273]]
+            r._end_est = r.trn_end = 1200
+            fitted.append(r.trn_fitted_taps())
+        np.testing.assert_array_equal(*fitted)
+
+    def test_too_short_a_trn_gives_no_taps(self):
+        self.assertIsNone(self.receiver(700).trn_fitted_taps())
+        self.assertIsNone(self.receiver(800, taps=160).trn_fitted_taps())
+        r = self.receiver(3000)
+        del r.trn_rows[600:]                                          # room for no more of a long TRN
+        self.assertIsNone(r.trn_fitted_taps())
+
+    def test_silence_gives_no_taps(self):
+        for value in (0.0, math.nan):
+            r = self.receiver(1300)
+            r.trn_rows = [(k, w * value, ref) for k, w, ref in r.trn_rows]
+            self.assertIsNone(r.trn_fitted_taps())
+
     def test_the_estimate_prefers_the_fitted_measure(self):
         r = self.receiver(800)
         nmse, floor, gap, kind = rs.trn_estimate(r, "call")

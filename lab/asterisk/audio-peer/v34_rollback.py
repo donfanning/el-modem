@@ -32,9 +32,10 @@ def enabled():
 class StateHistory:
     """Equalizer states at the end of good quality windows, for one data epoch (one DataQuality)."""
 
-    def __init__(self, canceller, rates=None, min_rows=MIN_ROWS):
+    def __init__(self, canceller, rates=None, min_rows=MIN_ROWS, patience=MAX_ROWS):
         self.ec = canceller
         self.min_rows = min_rows
+        self.patience = patience
         self.moves = getattr(canceller, 'moves', 0)
         self.rows = deque(maxlen=MAX_ROWS)      # (nmse, symbols, state)
         # (symbol, carrier rate, clock rate) at the same moments. A rate change starts a new epoch, with its own
@@ -61,13 +62,20 @@ class StateHistory:
             return
         if len(self.rows) >= self.min_rows and nmse > self.limit(row['symbols']):
             self.bad += 1
-            if self.bad >= MAX_ROWS:            # not a disturbance: this is what the line is like now
+            if self.bad >= self.patience:       # not a disturbance: this is what the line is like now
                 self.rows.clear()
                 self.bad = 0
             return
         self.bad = 0
         self.rows.append((nmse, row['symbols'], eq.tracking_state()))
         self.rates.append((eq.k, eq.freq, eq.vel))
+
+    def displaced(self, shift, turn):
+        """The receiver now reads ``shift`` samples further on, its carrier turned back by ``turn`` (pcm_slip). Every
+        state kept goes along: put back as it was, it would read where the stream no longer is."""
+        for _, _, state in self.rows:
+            state['dt'] += shift
+            state['phase'] -= turn
 
     def degraded(self, stats):
         if len(self.rows) < self.min_rows:
@@ -121,10 +129,16 @@ def observe(engine, state, eq, row):
         guard = getattr(eq, '_input_guard', None)
         exchange = getattr(getattr(engine, '_connected_rate', None), 'exchange', None)
         if (history.degraded(stats) and not getattr(guard, 'holding', False) and exchange is None
-                and not getattr(eq, 'last_transport_tainted', False) and history.restore(eq)):
-            history.restores += 1
+                and not getattr(eq, 'last_transport_tainted', False)):
+            if history.restore(eq):
+                history.restores += 1
+                engine._ev('receiver state from before the echo moved restored')
+            else:
+                # Found later than the rates reach (early in a call): pcm_slip puts the receiver back within a few
+                # windows if its decisions bear that out. What came before the move says nothing about the line now;
+                # the rate policy asked for a retrain on it in the very tick the echo was found.
+                history.skipped += 1
             monitor.receiver_restored(stats)
-            engine._ev('receiver state from before the echo moved restored')
             history.discarded, history.edge = monitor.discarded_symbols, None
         else:
             history.skipped += 1

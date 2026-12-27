@@ -18,6 +18,7 @@ from __future__ import annotations
 import cmath
 import math
 import os
+from functools import lru_cache
 
 from v32_caller import (GPA, NR_DIFF, POINTS, Scrambler, TCM_BITS, TFSM, TE_DIFF, V32_TCM, V32_TCM_9600,
                         ZTAB4)
@@ -28,6 +29,13 @@ TRN_AC = 256
 
 
 def expected_trn(n: int, tap: int = GPA) -> list[complex]:
+    """The first ``n`` symbols of TRN from the end that scrambles with ``tap``. The receiver asks for the same ones
+    with every packet it trains on; the list is the caller's own."""
+    return list(_expected_trn(n, tap))
+
+
+@lru_cache(maxsize=16)
+def _expected_trn(n: int, tap: int) -> tuple[complex, ...]:
     scr = Scrambler(tap)
     out = []
     for m in range(n):
@@ -35,7 +43,7 @@ def expected_trn(n: int, tap: int = GPA) -> list[complex]:
         if m < TRN_AC:
             b2 = b1
         out.append(POINTS[(b1 << 1) | b2])
-    return out
+    return tuple(out)
 
 
 def lowpass_taps(fs: float, cutoff: float = 1500.0, n: int = 41) -> list[float]:

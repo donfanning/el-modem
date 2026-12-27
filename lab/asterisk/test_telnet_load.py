@@ -23,6 +23,9 @@ def listener():
     return sock
 
 
+sessions = []                                            # the server's threads, for tearDown
+
+
 def start_server(log, max_seconds=30):
     sock = listener()
 
@@ -32,8 +35,9 @@ def start_server(log, max_seconds=30):
                 conn, peer = sock.accept()
             except OSError:
                 return
-            threading.Thread(target=server.serve_session,
-                             args=(conn, peer, TOKEN, max_seconds, log), daemon=True).start()
+            sessions.append(threading.Thread(target=server.serve_session,
+                                             args=(conn, peer, TOKEN, max_seconds, log), daemon=True))
+            sessions[-1].start()
     threading.Thread(target=loop, daemon=True).start()
     return sock
 
@@ -150,6 +154,8 @@ class SessionTests(unittest.TestCase):
 
     def tearDown(self):
         self.server.close()
+        while sessions:                                  # each writes its log line at its very end
+            sessions.pop().join(10)
         self.tmp.cleanup()
 
     def run_mode(self, mode, seconds=1.5, down_window_bytes=None, **relay_args):

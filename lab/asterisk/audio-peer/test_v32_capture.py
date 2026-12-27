@@ -90,18 +90,18 @@ class SecondTrainingTests(unittest.TestCase):
         self.assertGreater(at, 15.5, anchor)
         self.assertLess(at, 16.5, anchor)
 
-    def test_that_leg_gives_up_quickly_instead_of_hanging(self):
+    def test_that_leg_begins_again_quickly_instead_of_hanging(self):
         # there is no second TRN to retrain on, so the stale equaliser cannot resolve a 16-bit
         # word (checked against this capture's successful sibling too: forcing that one down the
-        # same path also fails to recover its R3). The leg must therefore end promptly and say
-        # why, rather than sitting in decision-directed mode until the DCE's carrier timer.
+        # same path also fails to recover its R3). The leg must therefore end promptly and begin
+        # again, rather than sitting in decision-directed mode until the DCE's carrier timer.
         m, _ = replay(NO_TRN, secs=20, caller=True)
         events = " | ".join(e for _, e in m.events)
-        self.assertIn("no second training sequence", events)
-        failed = [t for t, e in m.events if e.startswith("FAILED")]
-        self.assertTrue(failed, events)
+        again = [t for t, e in m.events if "full retrain: answerer sent no second training sequence" in e]
+        self.assertTrue(again, events)
         # the fallback engages at ~16.3s and gets 2.5s of rate word before giving up
-        self.assertLess(failed[0], 20.0, events)
+        self.assertLess(again[0], 20.0, events)
+        self.assertEqual(m.state, "aa", events)
 
 
 

@@ -73,6 +73,10 @@ class Line:
     def restores(self):
         return self.state['quality'].restores
 
+    @property
+    def put_back(self):
+        return self.state['rollback'].restores
+
 
 class Rollback(unittest.TestCase):
     def setUp(self):
@@ -164,13 +168,16 @@ class Rollback(unittest.TestCase):
                 line.engine._connected_rate = SimpleNamespace(exchange=object())
             line.ec.moves += 1
             line.see()
-            self.assertEqual(line.restores, 0, name)
+            self.assertEqual((line.put_back, line.restores), (0, 1 if name == 'slip' else 0), name)
         line = Line()
         line.windows(12)
         self.step(line, bad=20)                              # further than the rates were measured over
         line.ec.moves += 1
         line.see()
-        self.assertEqual(line.restores, 0, 'stale')
+        self.assertEqual(line.put_back, 0, 'stale')
+        # ... but the echo is right again: the rate policy starts afresh, it had asked for a retrain in this very tick
+        self.assertEqual(line.restores, 1, 'stale')
+        self.assertEqual(line.state['rollback'].skipped, 1)
 
     def test_rates_measured_before_a_rate_change_still_count(self):
         line = Line()

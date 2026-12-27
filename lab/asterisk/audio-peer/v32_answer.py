@@ -21,9 +21,11 @@ from __future__ import annotations
 import cmath
 import math
 import os
+from collections import deque
 
 from v32_caller import GPC, RATE_BITS, RATE_WORD_BASE, V32CallerTx, is_e_word, A
-from v32_stream import BAUD, CARRIER, IMPLEMENTED_RATES, TONE_FLOOR_1, V32Modem
+from v32_stream import (BAUD, CARRIER, ECHO_TRAINING_MAX_S, IMPLEMENTED_RATES, LOCATE1_STEP_S, LONGEST_S,
+                        R3_WORD_BUDGET, TONE_FLOOR_1, V32Modem)
 
 ANS_LEGACY_SECONDS = 3.3
 ANS_LEAD_SILENCE = 2.0                 # V.25: the answerer is silent for ~2 s before ANS
@@ -32,6 +34,8 @@ SILENCE_AFTER_ANS = 0.075
 ANSWER_TIMEOUT_SECONDS = 90.0
 # Past two measured round trips after our CA->AC reversal, the caller has missed it: this much on top before AC again.
 AC2_MARGIN_S = 0.5
+# The same for its S, R2 and E: how much longer than it can take we wait for them, before we begin again.
+LOST_CALLER_MARGIN_S = 0.5
 
 
 class V32Answerer(V32Modem):
@@ -45,7 +49,6 @@ class V32Answerer(V32Modem):
         self._rx_tap = GPC
         from v32_retrain import RequestTone
         self._request_tone = RequestTone("answer", fs)
-        self._c1800 = [cmath.exp(-2j * math.pi * 1800 * i / fs) for i in range(self.blk)]
         self.state = "ans"
         self._v8a = None
         if use_v8 is None:
@@ -62,14 +65,19 @@ class V32Answerer(V32Modem):
         self._answered_at = 0
         self._gap_left = int(SILENCE_AFTER_ANS * fs)
         self._ca_rx_at = None
-        self._mt = 0.0                                # symbols
+        self._mt = self._mt_least = 0.0               # symbols; the second as short as lost audio leaves open
+        self._stop_trip = None                        # the round trip once more, see _begin_training1
+        self._far_s_more = 0.0                        # seconds: how much longer its S was than the shortest it can be
         self._revert_in = None                        # samples until we revert CA -> AC
         self._aa_blocks = 0
         self._gone_blocks = 0
+        self._reversed_again = False                  # our AC->CA went unanswered, see _unanswered
         self._s_seen_at = None
-        self._quiet_for_s = 0
+        self._alone, self._heard = [], deque(maxlen=100)        # _wait_caller
         self._e_expected = None
         self._started_at = 0
+        self._wait_ends, self._waits_for = None, ""   # receive sample by which the caller's next signal must have come
+        self._aa_again = 0                            # blocks of AA in a row while we wait for its E
 
     # -- transmit ---------------------------------------------------------------------
     def _tx_samples(self, count: int) -> list[int]:
@@ -124,7 +132,30 @@ class V32Answerer(V32Modem):
             self._answer_tones(x)
         for pos, v in self.bb.feed(x):
             self._on_baseband(pos, v)
+        if self._wait_ends is not None:
+            self._watch_caller()
         self._step()
+
+    def _wait_for(self, what: str, seconds: float) -> None:
+        self._waits_for, self._wait_ends = what, self._t + int((seconds + LOST_CALLER_MARGIN_S) * self.fs)
+        self._aa_again = 0
+
+    def _watch_caller(self) -> None:
+        """Its training, R2 or E lost with the audio leaves both ends waiting: the caller repeats R2 until it hears our
+        second training, we R3 until we hear its E. Begin again with AC, which it answers with AA at any time; or when
+        it has begun again itself, with AA (128T of it at least)."""
+        self._aa_again = self._aa_again + 1 if self.state == "tx2" and self._clean_tone(0) else 0
+        if self._aa_again * self.blk >= 128 / BAUD * self.fs + self.blk:
+            self._begin_again("caller sends AA again")
+        elif self._t > self._wait_ends:
+            self._begin_again(f"caller's {self._waits_for} did not come")
+
+    def _begin_again(self, why: str) -> None:
+        from call_ladder import ladder_of
+        if ladder_of(self).admit_retrain(why, t=self._t / self.fs) is None:
+            return self._fail(why)
+        self.tx.stop()
+        self._restart_with_ac(why)
 
     def _ans_progress(self, x) -> None:
         if self._v8a is not None:
@@ -147,11 +178,24 @@ class V32Answerer(V32Modem):
         elif self._lead_left <= 0 and self._ans_samples / self.fs > ANS_LEGACY_SECONDS:
             self.state = "gap"
 
+    def _longest_far_s(self) -> float:
+        """A caller's S also covers the round trip it measured. Until we have measured ours it can be any."""
+        state = getattr(self, "call_measurements", None)
+        rtt = state.rtt_upper() if state is not None else None
+        return LONGEST_S / BAUD if rtt is None else rtt + 272 / BAUD
+
+    def _tone_goes_on(self, gap: int, lost: int) -> bool:
+        """A caller holds AA until it hears our reversal and then CC until the next: whatever was lost in between, it is
+        the same tone."""
+        return True
+
     def _answer_tones(self, x) -> None:
         a18 = sum(v * c for v, c in zip(x, self._c1800)) / len(x)
         # AA is recognised by being a pure 1800 Hz tone, not by arriving above a fixed level (V.32 bis 3.1)
-        power = sum(v * v for v in x) / len(x)
-        present = abs(a18) * 2 > TONE_FLOOR_1 and power > 0 and 2 * abs(a18) ** 2 / power >= .85
+        # with our own AC, which we are sending all the while, left out: its echo 6 dB below AA hid the caller
+        heard = abs(a18) * 2 > TONE_FLOOR_1
+        tone = 2 * abs(a18) ** 2 if heard else 0
+        present = self._is_far_tone(x, tone, self._c600, self._c3000, turned=self.state == "ca")
         ph = cmath.phase(a18)
         if self.state == "ac":
             self._aa_blocks = self._aa_blocks + 1 if present else 0
@@ -164,31 +208,53 @@ class V32Answerer(V32Modem):
                 self._aa_amp = abs(a18) * 2
                 if self._ref_from_train:
                     self._ref_power = max(self._rx_power, 1.0)
-                self._ph_hist, self._prev_age = [ph], 0
+                self._ph_hist, self._turn = [(self._t, ph, math.inf, self._lost_rx)], 0.0
+                self._gone_blocks, self._reversed_again = 0, False
                 self._ev("caller's AA heard: AC->CA")
             return
         if self.state == "ca":
             if present:
-                hist = self._ph_hist if self._prev_age <= 3 else []
-                flip = any(abs((ph - h + math.pi) % (2 * math.pi) - math.pi) > 2.2 for h in hist)
-                self._ph_hist = ([] if flip else self._ph_hist)[-2:] + [ph]
-                self._prev_age = 0
-                if flip:
-                    rev = self._t - self.blk // 2
+                at = self._reversed_at(ph, tone)
+                if at is not None:
+                    rev = at - self.blk // 2
                     start = self._ca_rx_at if self._ca_rx_at is not None else rev
                     self._mt = max(0.0, (rev - start) / self.fs * BAUD)
+                    self._mt_least = max(0.0, (self._held_to - start) / self.fs * BAUD)
                     self._revert_in = int(64 * self.fs / BAUD)
                     self._ev(f"caller's AA->CC reversal: MT = {self._mt:.0f} symbols")
-            else:
-                self._prev_age += 1
+            elif self._maybe_s_blocks:      # S, or a tone: its phases count once that is known
+                self._ph_hist.append((self._t, ph, tone, self._lost_rx))
+            self._gone_blocks = 0 if present or self._maybe_s_blocks else self._gone_blocks + 1
+            if self._revert_in is None and self._ca_rx_at is not None:
+                self._unanswered()
             return
         if self.state == "ac2":
             aa_amp = getattr(self, "_aa_amp", None) or 2 * TONE_FLOOR_1
             self._gone_blocks = self._gone_blocks + 1 if abs(a18) * 2 < 0.1 * aa_amp else 0   # down 20 dB
-            if self._gone_blocks >= 2:                 # amplitude drop: the caller has stopped
+            # The caller stops when it hears our CA->AC, a round trip from then at the earliest: a gap before that is
+            # lost audio, and our training would run while the caller still waits for that reversal. But the round
+            # trip may have been counted too long (across a gap only the least it can be counts here), so a silence
+            # longer than any gap the path has shown is a stop.
+            due = self._t - getattr(self, "_ac2_at", self._t) >= (self._mt_least - 64) / BAUD * self.fs
+            if self._gone_blocks >= 2 and (due or self._gone_blocks * self.blk > self._ac_gone_samples(self.blk)):
                 self._begin_training1()
             elif self._t - getattr(self, "_ac2_at", self._t) > (2 * self._mt / BAUD + AC2_MARGIN_S) * self.fs:
                 self._restart_with_ac()
+
+    def _unanswered(self) -> None:
+        """In CA, waiting for the caller's AA->CC longer than any round trip: one of the two reversals was lost with the
+        audio around it, and the caller waits as well (V.32 names no way out). Reverse once more. A caller in AA takes
+        that for the first reversal and answers it, so MT is right. One in CC takes it for the second and stops:
+        then we begin again with AC, or it would count all this time as its round trip."""
+        waited = (self._t - self._ca_rx_at) / self.fs
+        overdue = waited > self._longest_far_s() + AC2_MARGIN_S
+        if (self._reversed_again or overdue) and self._gone_blocks * self.blk > self._ac_gone_samples(self.blk):
+            self._restart_with_ac("caller stopped at our repeated reversal" if self._reversed_again
+                                  else f"caller gone {waited:.1f} s after our AC->CA reversal")
+        elif overdue and not self._gone_blocks:
+            self.tx.reverse_ac()
+            self._ca_rx_at, self._reversed_again = None, True
+            self._ev(f"our AC->CA reversal not answered for {waited:.1f} s: reversing again")
 
     def _restart_with_ac(self, why: str | None = None) -> None:
         """V.32 Figure 5b: the caller did not go quiet after our CA->AC reversal (it missed it: a lost frame during a
@@ -199,11 +265,16 @@ class V32Answerer(V32Modem):
             why = f"caller still sending CC {(self._t - self._ac2_at) / self.fs:.1f} s after our CA->AC reversal"
         self._ev(f"{why}: restarting with AC (V.32 Figure 5b), {self._ac_restarts}")
         self.state = "gap"
+        self._rx_mode = "idle"          # a search for its TRN still running used up all restarts within three blocks
         # long enough that the caller counts our AC/CA as gone: longer than any gap the path has shown, as it judges
         self._gap_left = int(max(SILENCE_AFTER_ANS * self.fs, self._ac_gone_samples(self.blk) + 2 * self.blk))
         self._aa_blocks = self._gone_blocks = 0
         self._ca_rx_at = self._revert_in = None
+        self._reversed_again = False
         self._mt = 0.0
+        self._wait_ends = None
+        self._rate, self._r2 = 0, None
+        self.tx.rate_word = self.my_rate_word         # R1 offers everything again, not the rate of an R3 before it
 
     def _round_trip_samples(self):
         """MT (V.32 5.4.1), from our AC->CA to the caller's AA->CC reversal, in received samples, or None. The
@@ -212,14 +283,27 @@ class V32Answerer(V32Modem):
         450 ms echo path at -12 dB, 2026-12-14: our own R1 then hid the caller's S and training never ended)."""
         return int(self._mt * self.fs / BAUD) if self._mt > 0 else None
 
+    def _shortest_trip(self) -> float:
+        """The round trip in symbols, MT unless the second measurement says less."""
+        return self._mt if self._stop_trip is None else min(self._mt, self._stop_trip)
+
     def _begin_training1(self) -> None:
+        # The caller stops when it hears our CA->AC: a round trip again, without the 64T it waited before its reversal.
+        # MT holds as well whatever audio was lost on the way of our first reversal, and with a MT 0.7 s too long we
+        # listened for the caller's S when it was long there. Lost audio can also look like the caller's stop: this one
+        # is then too short.
+        stopped = self._t - self._gone_blocks * self.blk - getattr(self, "_ac2_at", self._t)
+        self._stop_trip = max(0.0, stopped / self.fs * BAUD) + 64
+        self._far_s_more = 0.0
         self.tx.s_length = 256
         self.tx.start_training_now(gap_symbols=16)
         self._tx_started = True
         self._tx_tm0 = self._txn
         self.state = "tx1"
         self._rx_mode = "wait_caller"
-        self._quiet_for_s = 0
+        self._alone, self._heard = [], deque(maxlen=100)
+        self._echo_state = "idle"                     # look for our echo again: the first time audio may have been lost
+        self._wait_for("S", self._tx_train_symbols / BAUD + self._mt / BAUD + ECHO_TRAINING_MAX_S)
         self._ev("caller quiet: sending S, S-bar, TRN, R1")
 
     # -- state machine --------------------------------------------------------------------
@@ -250,43 +334,76 @@ class V32Answerer(V32Modem):
         self._trim()
 
     def _wait_caller(self) -> None:
-        """The caller keeps silent until it has seen our R1, then starts S: energy rising from quiet."""
-        if self._rx_power < self.SILENT_FRAC * self._ref_power:
-            self._quiet_for_s += 1
+        """The caller keeps silent until it has seen our R1, then starts S: energy rising above what we hear without it.
+
+        What that is, is measured. From one round trip after our training began to one after our R1 did, nothing but
+        our own echo and the line's noise can arrive. "Quiet" was a fixed 4 % of the caller's level instead: an echo
+        12 dB down on a path 800 ms long was above it until the canceller had found it, the S came meanwhile, and both
+        ends waited for the other until the handshake timed out."""
+        at, trip = (self._txn - self._tx_tm0) / self.fs, self._shortest_trip() / BAUD
+        r1 = self._tx_train_symbols / BAUD
+        self._heard.append((at, self._rx_power))
+        if at < r1 + trip:
+            if at >= trip:
+                # its average takes 80 ms to recover from a gap
+                self._alone.append((self._rx_power, self.ubase + len(self.u) - self._silent_at < .08 * 2 * BAUD))
             return
-        if self._rx_power > 0.1 * self._ref_power and self._quiet_for_s >= 25 \
-                and (self._txn - self._tx_tm0) / self.fs > (256 + 16 + 1280) / BAUD:
-            self._s_seen_at = self._t / self.fs - 0.03
+        # The canceller may have taken the echo off since: the last half second says so, less the time a level takes
+        # to rise. MT may have been read too long, and S be in either already: so the lower of the two middles, and
+        # how much the level varies from the part below the middle.
+        recent = sorted(p for _, p in list(self._heard)[-28:-3])
+        if not recent:
+            return
+        # Lost audio is no level of ours: our echo that came back after it was the caller's S. Unless all of it is
+        # silent: then the line is.
+        alone = sorted(p for p, gap in self._alone if not gap)
+        alone = alone if len(alone) >= 4 else sorted(p for p, _ in self._alone) or recent
+        middle = alone[len(alone) // 2]
+        varies = (middle - alone[len(alone) // 4]) / max(middle, 1e-9)
+        middle = min(middle, recent[len(recent) // 2])
+        limit = middle + max(0.1 * self._ref_power, 6 * varies * middle)       # a tenth of the caller's own level
+        if self._rx_power > limit:
+            began = at
+            for t, p in reversed(self._heard):
+                if p <= limit:
+                    break
+                began = t
+            self._s_seen_at = self._t / self.fs - (at - began) - 0.03
             self.tx.stop()                              # cease transmitting on detecting S
+            self._wait_ends = None                      # its training is found and learned from, or we begin again
             self.state = "rx_wait"
             self._rx_mode = "locate_c"
             self._ev("caller's S detected: we stop and wait for its TRN")
-        elif self._rx_power > 0.1 * self._ref_power:
-            self._quiet_for_s = 0
 
     def _locate_caller(self) -> None:
-        predicted = self._s_seen_at + (self._mt + 256 + 16 + 40) / BAUD
-        loc = self._locate(predicted, 0.5, self._rx_tap)
+        # Its S lasts as long as the round trip it measured, and 256T: somewhere from our shortest to our longest one.
+        shortest = self._shortest_trip()
+        predicted = self._s_seen_at + (shortest + 256 + 16 + 40) / BAUD
+        loc = self._locate(predicted + self._far_s_more, 0.5, self._rx_tap)
         if loc == "wait":
+            return
+        if (loc is None or loc[0] < 0.5) and self._far_s_more < (self._mt - shortest) / BAUD:
+            self._far_s_more += LOCATE1_STEP_S
             return
         if loc is None or loc[0] < 0.5:
             # A burst can take the caller's training (9 % loss in 200 ms bursts, seed 3, 2026-11-28: the caller's
             # TRN after its own restart was lost and we cleared down). Start again with AC (V.32 Figure 5b), admitted
             # through the call ladder like any retrain; an exhausted budget ends the call.
-            from call_ladder import ladder_of
-            if ladder_of(self).admit_retrain("caller's TRN not found", t=self._t / self.fs) is None:
-                return self._fail("caller's TRN not found")
-            self.tx.stop()
-            return self._restart_with_ac("caller's TRN not found")
+            return self._begin_again("caller's TRN not found")
         score, self._s0, self._ph, f_hz = loc
         self._k = self._s0
         self._trained = 0
         self._centroid0 = None
-        self._tmse, self._tmse_min = 10.0, 1e9
+        self._reset_training_error()
         self._retune(f_hz)
         self._ev(f"caller's TRN located (corr {score:.2f})")
         self._rx_mode = "train_c"
         self.state = "train_c"
+
+    def _train_known(self, *args, **kw) -> None:
+        super()._train_known(*args, **kw)
+        if self._rx_mode == "dd":
+            self._wait_for("R2", R3_WORD_BUDGET)
 
     # -- rate signals ------------------------------------------------------------------------
     def _scan_words(self) -> None:
@@ -312,6 +429,7 @@ class V32Answerer(V32Modem):
             self.tx.start_training_now(gap_symbols=0)                         # second S, S-bar, TRN, then R3
             self.state = "tx2"
             self._phase = "e"
+            self._wait_for("E", self._tx_train_symbols / BAUD + self._mt / BAUD + R3_WORD_BUDGET)
             self._ev(f"sending second training and R3 for {rate} bps")
             return
         # The caller finishes its current R2 word and then sends its single E (V.32bis 5.4), so a real E follows a
@@ -325,6 +443,7 @@ class V32Answerer(V32Modem):
             self.tx.request_e(self._rate)
             self.bit_rate = self._rate
             self.connected = True
+            self._wait_ends = None
             self._ev(f"E received: connected at {self._rate} bps")
             if self._rate == 7200 or self._rate in self._trellis_rates():
                 from v32_rx import ViterbiStream

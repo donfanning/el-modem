@@ -20,6 +20,7 @@ import math
 
 import numpy as np
 
+from v34_data import TABLE13
 from v34_rollback import StateHistory
 from v34_rx import interp
 
@@ -37,6 +38,92 @@ def delay_steps(session) -> list:
     return [step for holder in holders for step in (getattr(holder, "delay_steps", None) or ())]
 
 
+class FrameSync:
+    """Finds V.34's data framing again where a displacement leaves every decision as good as before.
+
+    At 2400 and 3000 baud one network block is a whole number of symbols and of quarter carrier turns (at the other
+    rates 3, 5 or 7 blocks are): the receiver goes on deciding perfectly, but it counts the symbols wrong, and every
+    frame it hands up is garbage until a retrain. The framing is on the line, though. The trellis code ties each 4D
+    symbol to the ones before it, and the bit inversions of 9.6.3 break that tie at places that repeat only every
+    superframe (280 ms, 28 blocks). With the encoder of Figure 10 written as a parity check over the labels of the
+    received points, a clean line gives 1 where an inversion is 0, 3 or 4 intervals back and 0 elsewhere -- wherever
+    our count stands, whatever quarter turn the carrier took, and after a wrong decision again within five intervals.
+    So the pattern itself says how far the count is off, among the displacements the decisions cannot tell apart.
+    """
+
+    SUPERFRAMES = 8                         # kept (2.2 s): what a line near its limit needs, see ODDS
+    ODDS = math.log(1e6)                    # the evidence for a new place over any other, per look (one in 20-50 ms).
+    #                                         After a wrong move the next looks would say so and move back
+    TOUCHED = 6                             # parity checks one wrongly decided pair can disturb
+    _NIBBLE = np.array([TABLE13[a] for a in range(8)])
+
+    def __init__(self, detector, alias, reach):
+        self.detector = detector
+        self.half = 2 * detector.P          # 4D intervals per half data frame: where inversions may be
+        inversions = np.asarray(detector._inv)
+        self.period = self.half * len(inversions)
+        v = np.zeros(self.period, dtype=np.int64)
+        v[::self.half] = np.roll(inversions, -detector.inv_offset)
+        self.pattern = v ^ np.roll(v, 3) ^ np.roll(v, 4)       # on a clean line, displaced by nothing
+        # The displacements to tell apart, one for each place in the superframe, the shortest first.
+        each = self.period / 28             # 4D intervals per block of 10 ms
+        places = {}
+        for blocks in sorted(range(-(reach // alias) * alias, reach + 1, alias), key=lambda b: (abs(b), -b)):
+            places.setdefault(round(blocks * each) % self.period, blocks)
+        self.blocks = np.array(list(places.values()))
+        # what the checks give at each place of our own count, for a stream displaced by each of them
+        self.expected = np.array([np.roll(self.pattern, at) for at in places], dtype=np.int8)
+        self.keep = self.SUPERFRAMES * self.period
+        detector.heard = deque(maxlen=self.keep)
+        self.checks = np.zeros(0, dtype=np.int8)        # the parity checks of consecutive intervals ...
+        self.next = None                                # ... up to this one
+        self._last = []                                 # the pairs the next check looks back on
+
+    def restart(self):
+        self.detector.heard.clear()
+        self.checks, self.next, self._last = self.checks[:0], None, []
+
+    def _parity(self, rows):
+        """The checks of ``rows`` (consecutive intervals); the first four only look back."""
+        y = np.array([row[1:] for row in rows])
+        a, b = np.floor(y.real / 2).astype(np.int64), np.floor(y.imag / 2).astype(np.int64)     # point 2a+1, 2b+1
+        f = lambda t: ((t + 1) >> 1) & 1
+        label = ((f(a) ^ f(b)) << 2) | ((a & 1) << 1) | ((a + b) & 1)                           # Figure 9
+        odd = (a + b) & 1                                                                       # odd quarter turns
+        nibble = self._NIBBLE[label[:, 0], label[:, 1]]
+        y1, y2, u0 = nibble & 1, (nibble >> 1) & 1, odd[:, 0] ^ odd[:, 1]
+        return (u0[4:] ^ u0[1:-3] ^ u0[:-4] ^ y1[3:-1] ^ y2[2:-2] ^ y2[1:-3]).astype(np.int8)
+
+    def look(self) -> tuple | None:
+        """(blocks the stream is displaced by, symbols that say so), or None: in place, or not known."""
+        heard = self.detector.heard
+        if len(heard) < self.half:
+            return None
+        rows = [*self._last, *heard]
+        heard.clear()
+        if rows[-1][0] - rows[0][0] != len(rows) - 1:       # an interval is missing: begin again after the last gap
+            rows = rows[max(i for i in range(1, len(rows)) if rows[i][0] != rows[i - 1][0] + 1):]
+            self.checks = self.checks[:0]
+        if len(rows) > 4:
+            self.checks = np.r_[self.checks, self._parity(rows)][-self.keep:]
+        self._last, self.next = rows[-4:], rows[-1][0] + 1
+        n = len(self.checks)
+        if n < self.half:
+            return None
+        spans = self.half * np.arange(1, n // self.half + 1)    # over so many of the newest checks
+        back = np.arange(spans[-1])
+        wrong = self.expected[:, (self.next - 1 - back) % self.period] ^ self.checks[::-1][back]
+        counts = np.cumsum(wrong.reshape(len(wrong), len(spans), self.half).sum(axis=2), axis=1)
+        first, second = np.partition(counts, 1, axis=0)[:2]
+        noise = (first + 1) / (spans + 2)
+        odds = (second - first) * np.log(np.maximum(1 / noise - 1, 1.0)) / self.TOUCHED
+        clear = np.flatnonzero(odds >= self.ODDS)
+        if not len(clear):
+            return None
+        blocks = int(self.blocks[np.argmin(counts[:, clear[0]])])
+        return (blocks, 2 * int(spans[clear[0]])) if blocks else None
+
+
 class UpstreamSlip:
     """Watches the decided symbols of a qualified V.34-modulated data stream (``v34_rx.SymbolEq``)."""
 
@@ -47,29 +134,40 @@ class UpstreamSlip:
     ALIAS = 0.05                # of a symbol, and of a quarter turn: two displacements closer than this look the same
 
     MIN_GOOD = 3                # windows (0.1 s) that say what this line is like; B1 has already qualified the state
+    PATIENCE = 256              # bad windows (10 to 14 s) before they are what the line is like: the echo canceller can
+    #                             take 4 s to find where our echo went, and only then can the good state be confirmed
     GARBAGE = 1 / 3             # mean squared distance to the odd-integer grid. A symbol that has nothing to do with
     #                             the grid gives 2/3; at half of that no code in V.34 decodes
 
-    def __init__(self, eq):
+    def __init__(self, eq, detector=None):
+        """``detector``: the trellis detector ``eq``'s data symbols go to, where it can find the framing (FrameSync)."""
         self.eq = eq
-        self.history = StateHistory(None, min_rows=self.MIN_GOOD)
+        self.history = StateHistory(None, min_rows=self.MIN_GOOD, patience=self.PATIENCE)
         self.garbage_since: int | None = None
         self.edge = tuple(eq.decision_stats)
         self.bad_since: int | None = None       # first symbol of the current run of bad windows
         self.slips: list[dict] = []
         self.searches = 0
         # Two displacements d apart give the same decisions when d is a whole number of symbols and turns the carrier
-        # by whole quarter turns (the grid is symmetric under them). Within the reach that holds only at 3429 baud;
-        # at the other rates (2400 and 3000 every block, 3200 every 5 or 7) no displacement can be told from its
-        # aliases, so none is searched for and the caller retrains as before.
+        # by whole quarter turns (the grid is symmetric under them). Within the reach that never happens at 3429 baud
+        # only (2400 and 3000: every block, 3200 every 5 or 7). At the others the decisions name one displacement of
+        # each such class, the shortest, and the framing says which of them it was; without a framing to ask, none
+        # is searched for and the caller retrains.
         self.alias_blocks = self.alias_period(eq.R.spl, eq.R.fc)
-        self.searchable = self.alias_blocks > 2 * self.REACH
+        unique = self.alias_blocks > 2 * self.REACH
+        self.reach = min(self.REACH, (self.alias_blocks - 1) // 2)
+        # what is left once the decisions have named the shortest of the class, for any step within the reach
+        self.framing = (None if unique or detector is None
+                        else FrameSync(detector, self.alias_blocks, self.REACH + self.reach))
+        self.searchable = unique or self.framing is not None
         # A step on the way to us moves our echo with the far signal, and until the canceller finds it (seconds
         # under a far signal 25 dB stronger) the misplaced echo hides the displacement. ``echo(shift, lo, hi)``: what
         # moving the canceller's estimate by ``shift`` samples adds to the baseband at indices lo..hi, or None;
         # ``echo_moved(shift)`` moves it. Set by watch_v34_data where a canceller runs.
         self.echo = self.echo_moved = None
+        self.displaced = None                   # ``displaced(shift, turn, since)``: told of every step, see _displace
         self.echo_reach = 0                     # blocks
+        self._put_back = None                   # the good state last returned to in place, by its symbol
         self._ring, self._ring_for = 0, None    # which ring of the joint search comes next, in which bad episode
 
     @classmethod
@@ -90,6 +188,9 @@ class UpstreamSlip:
     def after_feed(self) -> dict | None:
         """Call between symbols. Returns the displacement that was corrected, or None."""
         eq, stats = self.eq, self.eq.decision_stats
+        found = None if self.framing is None else self.framing.look()
+        if found is not None:
+            return self._reframe(*found)
         count = stats[2] - self.edge[2]
         if count < self.WINDOW:
             return None
@@ -108,6 +209,28 @@ class UpstreamSlip:
             self.bad_since = eq.k - count
         return self._search(nmse)
 
+    def _displace(self, blocks, since=None):
+        """Read on where the stream has gone. The symbol count stays the far end's; the good states kept go along.
+        ``since``: the symbol of the state the receiver went back to first, if it did."""
+        shift, turn = blocks * BLOCK, self._turn(blocks)
+        self.eq.dt += shift
+        self.eq.phase -= turn
+        self.history.displaced(shift, turn)
+        if blocks and self.displaced is not None:
+            self.displaced(shift, turn, since)
+        if self.framing is not None:
+            self.framing.restart()
+        return shift
+
+    def _reframe(self, blocks, symbols):
+        eq = self.eq
+        eq.restore_tracking(eq.tracking_state(), eq.freq, eq.vel)       # as it is, but no interpolation kept
+        nmse = self.history.rows[-1][0] if self.history.rows else math.nan
+        result = dict(samples=self._displace(blocks), symbol=int(eq.k), late_symbols=int(symbols), nmse=float(nmse),
+                      nmse_before=float(nmse), echo=False, framing=True)
+        self.slips.append(result)
+        return result
+
     def _projected(self):
         """The last good state (not the very last: it may hold the start of the change) with its measured rates."""
         rows = list(self.history.rows)[:-1]
@@ -122,9 +245,9 @@ class UpstreamSlip:
     def _turn(self, blocks):
         return 2 * math.pi * self.eq.R.fc * blocks * BLOCK / FS
 
-    def _nmse(self, state, freq, vel, blocks, symbols, echo=False):
+    def _nmse(self, state, freq, vel, blocks, symbols, echo=None):
         """Decision error of the newest audio if the stream is displaced by each of ``blocks`` (and with ``echo``, our
-        echo by as much: both came over the same path)."""
+        echo by the blocks given there for each)."""
         eq, R = self.eq, self.eq.R
         base = R.lag + (R.LEAD + R.delay) * R.spl - getattr(R, '_bb_origin', 0)
         newest = len(R._z) - 1 - getattr(eq, '_filter_future', 0) - 8 - eq.span * R.spl / 2
@@ -135,12 +258,12 @@ class UpstreamSlip:
         centre = base + k * R.spl + state['dt'] + vel * (k - k0) + shift[:, None]
         offsets = (np.arange(eq.L) - eq.span) * R.spl / 2
         where = centre[:, :, None] + offsets
-        if echo:
+        if echo is not None:
             # Each candidate reads its own corrected copy of the newest baseband; all go to the receiver's own
             # interpolator in one call, laid end to end.
             parts, at, missing = [], [], []
             start = 0
-            for i, b in enumerate(blocks):
+            for i, b in enumerate(echo):
                 lo, hi = int(np.floor(where[i].min())) - 8, int(np.ceil(where[i].max())) + 8
                 fix = self._echo_fix(int(b), lo, hi)
                 if fix is None:                             # no history to judge this one by
@@ -184,57 +307,67 @@ class UpstreamSlip:
             return None
         state, freq, vel = found
         self.searches += 1
-        blocks = np.arange(-self.REACH, self.REACH + 1)
-        screen = self._nmse(state, freq, vel, blocks, self.SCREEN)
-        best = blocks[np.argsort(screen)[:4]]
-        nmse = self._nmse(state, freq, vel, best, self.WINDOW)
-        order = np.argsort(nmse)
         limit = self.history.limit(self.WINDOW)
-        echo = False
-        if nmse[order[0]] > limit and self.echo is not None and self.echo_reach:
-            # None fits as the echo now is: try each displacement with the echo moved by as much. Each try needs the
-            # echo estimate moved and filtered, so one ring of ECHO_RING blocks either way is screened per search,
-            # nearest first; the search repeats every few tens of ms while the stream stays bad. The Diamond Mine
-            # call (2026-12-16) had 190 ms of zeros inserted towards us, 19 blocks.
+        level = float(np.median([row[0] for row in self.history.rows]))
+        echo = None
+        blocks, _, nmse = self._shortlist(state, freq, vel, np.arange(-self.reach, self.reach + 1))
+        if not blocks[0]:
+            if self.garbage_since is not None and self._put_back != state['k']:         # once from each good state
+                # In its place, but the receiver has lost it. The good state may lie seconds back by now (our echo
+                # moved, and the canceller has just found it), and projected that far it is a little off, which the
+                # loops soon take out: it need only be nearer, in dB, to what the line was than to what the receiver
+                # makes of it.
+                limit = max(limit, math.sqrt(level * live))
+            elif nmse[0] <= limit:
+                return None                     # not displaced: only noisier for a moment, or it did not last there
+        if nmse[0] > limit and self.echo is not None and self.echo_reach:
+            # None fits as the echo now is: try the echo moved, by itself (audio inserted or lost on the way to the
+            # far end, or behind it) and with the stream (on the way to us). Each place needs the echo estimate moved
+            # and filtered, so one ring of ECHO_RING blocks either way is screened per search, nearest first; the
+            # search repeats every few tens of ms while the stream stays bad. The Diamond Mine call (2026-12-16) had
+            # 190 ms of zeros inserted towards us, 19 blocks.
+            limit = self.history.limit(self.WINDOW)
             if self._ring_for != self.bad_since:
                 self._ring, self._ring_for = 0, self.bad_since
             rings = max(1, -(-self.echo_reach // ECHO_RING))
             lo, hi = self._ring * ECHO_RING, min(self.echo_reach, (self._ring + 1) * ECHO_RING)
             self._ring = (self._ring + 1) % rings
-            blocks = np.array([b for b in range(-hi, hi + 1) if lo < abs(b) <= hi])
-            screen = self._nmse(state, freq, vel, blocks, self.SCREEN, echo=True)
-            best = blocks[np.argsort(screen)[:4]]
-            nmse = self._nmse(state, freq, vel, best, self.WINDOW, echo=True)
-            order = np.argsort(nmse)
-            echo = True
+            places = [b for b in range(-hi, hi + 1) if lo < abs(b) <= hi]
+            # Where the stream's own displacement would not show, the framing finds it afterwards.
+            pairs = [(0, b) for b in places] + [(b, b) for b in places if b % self.alias_blocks]
+            blocks, echo, nmse = self._shortlist(state, freq, vel, *np.array(pairs).T)
         # One must fit, the next must not, and the two must stand apart by more than the line's own tolerance (the
         # limit's margin over the level): two within it cannot be told apart. With our echo misplaced and the far
         # signal where it was, every displacement decodes alike and one dips under the limit by chance (a forward
         # 20 ms step in the step matrix took a -23 block "repair" at 0.00066 against 0.00073; true ones stand 2-3x
         # apart). The separation is judged within the shortlist this search screened.
-        level = float(np.median([row[0] for row in self.history.rows]))
-        if nmse[order[0]] > limit or nmse[order[1]] <= max(limit, nmse[order[0]] + (limit - level)):
+        if nmse[0] > limit or (len(nmse) > 1 and nmse[1] <= max(limit, nmse[0] + (limit - level))):
             return None                                     # none fits, or more than one does
-        move = int(best[order[0]])
-        if move == 0 and self.garbage_since is None:
-            return None                                     # not displaced, only noisier for a moment
-        shift, turn = move * BLOCK, self._turn(move)
+        move, echo_move = int(blocks[0]), 0 if echo is None else int(echo[0])
         eq = self.eq
         eq.restore_tracking(state, freq, vel)
         eq.slips = state['slips']
-        eq.dt += shift
-        eq.phase -= turn
-        if echo:
-            self.echo_moved(shift)                          # after the shift: it re-cancels from where reading resumes
-        for _, _, row in self.history.rows:                 # the good states belong to the displaced stream now
-            row['dt'] += shift
-            row['phase'] -= turn
+        shift = self._displace(move, state['k'])
+        if not move and not echo_move:
+            self._put_back = state['k']
+        if echo_move:                                       # after the shift: it re-cancels from where reading resumes
+            self.echo_moved(echo_move * BLOCK, bool(move))
         self.history.bad = 0
         result = dict(samples=shift, symbol=int(eq.k), late_symbols=int(eq.k - self.bad_since),
-                      nmse=float(nmse[order[0]]), nmse_before=float(live), echo=echo)
+                      nmse=float(nmse[0]), nmse_before=float(live), echo=bool(echo_move))
+        if echo_move:
+            result['echo_samples'] = echo_move * BLOCK
         self.bad_since = self.garbage_since = None
         self.slips.append(result)
         return result
+
+    def _shortlist(self, state, freq, vel, blocks, echo=None):
+        """The four likeliest of these displacements, best first, with their decision error over a full window."""
+        best = np.argsort(self._nmse(state, freq, vel, blocks, self.SCREEN, echo))[:4]
+        blocks, echo = blocks[best], None if echo is None else echo[best]
+        nmse = self._nmse(state, freq, vel, blocks, self.WINDOW, echo)
+        order = np.argsort(nmse)
+        return blocks[order], None if echo is None else echo[order], nmse[order]
 
 
 def _interpolate_on(eq, z, positions):
@@ -258,20 +391,63 @@ def watch_v34_data(engine, state: dict, eq) -> dict | None:
     slip = state.get('slip', False)
     if slip is False:
         precoded = any(getattr(state.get('drx'), 'h', ()) or ())
-        slip = state['slip'] = None if precoded or eq.decision_stats is None else UpstreamSlip(eq)
+        slip = state['slip'] = (None if precoded or eq.decision_stats is None
+                                else UpstreamSlip(eq, state.get('vit')))
         canceller = getattr(engine, '_ec', None)
+        if slip is not None:
+            slip.displaced = lambda *step: _displace_kept(state, *step)
         if slip is not None and canceller is not None:
             slip.echo = lambda shift, lo, hi: _echo_change(engine, canceller, eq.R, shift, lo, hi)
-            slip.echo_moved = lambda shift: _follow(engine, canceller, state, eq, shift)
+            slip.echo_moved = lambda shift, stream: _follow(engine, canceller, state, eq, shift, stream)
             slip.echo_reach = UpstreamSlip.REACH
     if slip is None:
         return None
+    restores = getattr(state.get('quality'), 'restores', 0)
+    if restores != state.get('slip_restores', 0):       # put back by the canceller's find (v34_rollback): what was
+        state['slip_restores'] = restores               # decided before does not count against what it decides now
+        slip.edge = tuple(eq.decision_stats)
     moved = slip.after_feed()
-    if moved is not None:
-        engine._ev(f"data rx: network delay step of {moved['samples']} samples repaired after "
-                   f"{moved['late_symbols']} symbols (decision NMSE {moved['nmse_before']:.3g} -> {moved['nmse']:.3g})"
+    if moved is None:
+        return None
+    late, change = moved['late_symbols'], f"(decision NMSE {moved['nmse_before']:.3g} -> {moved['nmse']:.3g})"
+    if moved.get('framing'):
+        engine._ev(f"data rx: network delay step of {moved['samples']} samples found in the framing over {late} "
+                   f"symbols (decision NMSE {moved['nmse']:.3g} throughout); reading on in step")
+        _judge_afresh(state, eq)
+    elif moved['samples']:
+        engine._ev(f"data rx: network delay step of {moved['samples']} samples repaired after {late} symbols {change}"
                    + (", our echo moved with it" if moved.get('echo') else ""))
+    elif moved.get('echo'):
+        engine._ev(f"data rx: our echo moved by {moved['echo_samples']} samples, found in the decisions after {late} "
+                   f"symbols {change}")
+        _judge_afresh(state, eq)
+    else:
+        # Nothing moved now, so there is nothing to ask the far end: the question holds our own data back for a second
+        # (a 60 ms hole in the audio cost busy traffic that). Where the canceller found a moved echo first, v34_rollback
+        # has asked.
+        engine._ev(f"data rx: receiver put back where it was {late} symbols ago; the stream is not displaced {change}")
     return moved
+
+
+def _displace_kept(state, shift, turn, since):
+    """The states v34_rollback keeps are its own, and go along with a step as ours do. The canceller often finds our
+    echo soon after one, and a rollback to where the stream had been would undo the repair."""
+    kept = state.get('rollback')
+    if kept is None:
+        return
+    while since is not None and kept.rows and kept.rows[-1][2]['k'] > since:
+        kept.rows.pop()                         # later than the state gone back to: it may hold the start of the step
+    kept.displaced(shift, turn)
+    kept.edge, kept.bad = None, 0               # what was decided out of place says nothing about the line now
+
+
+def _judge_afresh(state, eq):
+    """As after the canceller's own find (v34_rollback): the rate policy judges the line from here on, and asks
+    whether the far end still hears us -- what moved our echo may have displaced what it receives, and an answer to a
+    question asked before could not be read."""
+    monitor = state.get('quality')
+    if monitor is not None:
+        monitor.receiver_restored(eq.decision_stats)
 
 
 ECHO_RING = 8               # blocks of the joint search screened per search (the cost stage two measured for one)
@@ -320,9 +496,11 @@ def _echo_change(engine, canceller, R, shift, lo, hi):
     return _baseband(R, moved - held, first)[half:half + hi - lo]
 
 
-def _follow(engine, canceller, state, eq, shift):
-    """Move the canceller with the far signal, and cancel again what the receiver has not read yet."""
-    canceller.follow(shift, "with the far signal (a network delay step towards us)")
+def _follow(engine, canceller, state, eq, shift, stream=True):
+    """Move the canceller, with the far signal (``stream``) or alone, and cancel again what the receiver has not read
+    yet."""
+    canceller.follow(shift, "with the far signal (a network delay step towards us)" if stream else
+                     "found in the receiver's decisions")
     rollback = state.get('rollback')
     if rollback is not None:
         rollback.moves = canceller.moves        # already handled: not a move to roll the receiver back for

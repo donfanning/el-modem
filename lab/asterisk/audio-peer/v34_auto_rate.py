@@ -9,6 +9,9 @@ constellation's decisions can measure (v34_quality.unfolded_nmse) goes straight 
 the line on known TRN. Unlike the path cost this needs no per-constellation threshold, so it covers
 nonlinear and precoded profiles too. Monitors without the decision measure fall back to the survivor path cost
 (unprecoded, linear only). HDLC loss backstops both. Timers, RTP damage and power holds are not noise.
+
+A line can also read well enough for a rate and still be noisy enough to damage a frame now and then. There the losses
+are judged by what they cost (v34_net_rate): the next rate down is asked for once they cost more than it would.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -16,11 +19,12 @@ import math
 import time
 
 from v34_negotiation import supported
-from v34_rate_select import units_supported_by_b1
+from v34_net_rate import NetRate, link_round_trip
+from v34_rate_select import noise_damages_frames, units_supported_by_b1
 from v34_quality import unfolded_nmse
 
 UP_EVIDENCE_WINDOWS = 8            # clean windows (each >= 512 symbols) before a measured step up
-
+NOISE_WINDOWS = 4, 60              # at least and at most this many tell how noisy the line is (0.6 to 9 s)
 
 
 @dataclass(frozen=True)
@@ -71,13 +75,23 @@ class AutomaticRate:
         self.epoch_at = None                # when the current data epoch (rate) began
         self.clean_at = None                # when the current clean run began
         self.clean_windows = 0
-        self.up_supports = None             # what the clean run measured the line supports
+        self.up_supports = None             # the rate the next B1 can be expected to carry, by the clean run
+        self._recent = deque(maxlen=UP_EVIDENCE_WINDOWS)    # (line NMSE, damaged frames) of the last windows
+        self._read_after = None             # the last window from before the latest break: _forget_measure
+        self._discarded = 0                 # symbols the monitor has thrown away (a hold, lost audio) in this epoch
+        self._broken = None                 # the monitor whose line was interrupted before we first read it
         self.mode = 0
         self._restores = 0                  # receiver restores seen in this epoch (v34_rollback)
         self._fresh_look = True             # one per disturbance: see _receiver_restored
         self._steady = 0.                   # seconds without a poor window
         self._verify = None                 # the question to the far end after a restore: _far_end_lost
         self._wait_until = None             # when this disturbance's wait for the echo search ends: _echo_wait
+        self.net = NetRate()
+        self._readings = deque(maxlen=NOISE_WINDOWS[1])     # line NMSE of the last windows at this rate
+        self._noise = False                 # the line is noisy enough for the losses at this rate: _losses_cost
+        self._requested_at = None
+        self._now = 0.
+        self._held = lambda: self._now < self.next_up       # asked by v34_rate_live, for an exchange the far end starts
 
     def _receiver_restored(self, now, quality, counters, link):
         """The receiver was put back to its state from before an echo step: judge the line by what it does from here,
@@ -90,12 +104,14 @@ class AutomaticRate:
         self._drop_verify()
         self._ask_far_end(link)
         self._discarded = quality.discarded_symbols     # the restore's own cut, not a loss of audio
+        self._forget_measure(self.control.core(self.control.engine()), interrupted=True)    # every time, unlike below
+        self.trial_clean = 0.
         if not self._fresh_look:
             return False
         self._fresh_look = False
         self._reset_window(quality, counters)
-        self.supports = self.up_supports = self.clean_at = None
-        self.clean_windows = 0
+        self.net.forgive()
+        self.supports = self.clean_at = None
         self._record(now, 'receiver restored; judging the line afresh')
         return True
 
@@ -176,6 +192,52 @@ class AutomaticRate:
     def _rates(engine):
         return (engine.bit_rate, engine.rx_bit_rate)
 
+    def _measure(self, core, line, bad):
+        """One more window: tell the engine what the last few say, for an exchange either side starts (v34_rate_live).
+        The worst of them counts. A single good one asked for 33600 on a line whose other windows measured 31200, and
+        whose B1 had failed there twice (Level 29, 2026-12-24)."""
+        from v34_rate_live import DataMeasure
+        self._recent.append((math.inf if line is None else line, bad))
+        self._readings.append(self._recent[-1][0])
+        if len(self._recent) == UP_EVIDENCE_WINDOWS:
+            core._data_measure = DataMeasure(max(n for n, _ in self._recent), any(b for _, b in self._recent))
+
+    def _forget_measure(self, core, *, interrupted=False, new=False):
+        """Nothing read so far may count towards a step up, ours or the far end's: windows from before a break do not
+        tell what the line does after it, and one good window more must not complete them. ``interrupted``: the line
+        itself was, so the latest B1 is out of date as well; ``new``: a B1 was just read. Otherwise we only looked
+        away for a while: B1 still counts if it is all there was. How long the line was bad before it was clean
+        (``clean_at``) stays: a break does not make that longer. Windows the monitor already holds and we have not
+        looked at are from before the break too; the poor ones among them still count as such."""
+        from v34_rate_live import NOT_MEASURED
+        windows = getattr((getattr(core, '_rx_state', None) or {}).get('quality'), 'windows', None)
+        self._read_after = windows[-1]['end_interval'] if windows else None
+        read = bool(self._recent) or getattr(core, '_data_measure', None) is not None
+        self._recent.clear()
+        if interrupted or new: self._readings.clear()       # nor do they explain what is damaged after it: _losses_cost
+        self.clean_windows, self.up_supports = 0, None
+        if core is not None:
+            core._data_measure = NOT_MEASURED if interrupted or read and not new else None
+
+    @staticmethod
+    def _expected_rate(core, baud, supports):
+        """The rate the B1 of an exchange now would carry; until there are windows enough to say, what this one supports."""
+        data = getattr(core, '_data_measure', None)
+        return supports if data is None else units_supported_by_b1(data.expected_b1(core), baud) * 2400
+
+    @staticmethod
+    def _retrain_left(engine):
+        """Whether an exchange may fail: that costs a retrain. Without one it would end a call that works (Level 29,
+        2026-12-24: a step up 1.2 s after the second retrain); the budget is renewed once the line has held."""
+        ladder = getattr(engine, '_ladder', None)
+        return ladder is None or ladder.retrain_left
+
+    def _may_step_up(self, engine):
+        """Whether a step up may be tried: only if B1 can be expected to carry one, and it may fail."""
+        if self.up_supports is not None and self.up_supports < engine.rx_bit_rate + 2400:
+            return False
+        return self._retrain_left(engine)
+
     def _up_dwell(self):
         """How long a clean line must stay clean before we ask for more. With the decision measure: as long as
         the line was bad before it (from this rate's start to the first clean window) -- a line that was bad
@@ -191,11 +253,10 @@ class AutomaticRate:
     def _rx_limit(core):
         """The highest receive rate the ladder may ask for: what the modem was configured to offer. A probe or
         TRN cap lowered our MP for that training only; after it the line is measured again in data mode, and
-        the exchange restates the offer from that (v34_rate_live._raise_to_measured)."""
+        the exchange restates the offer from that (v34_rate_live._offer_measured)."""
+        from v34_rate_live import receive_ceiling
         role = 'call' if hasattr(core, 'mp_ans') else 'answer'
-        current = core._local_mp['max_a2c' if role == 'call' else 'max_c2a'] * 2400
-        configured = (getattr(core, 'data_rate', 0) or 0) // 2400 * 2400
-        return max(current, configured)
+        return receive_ceiling(core, core._local_mp['max_a2c' if role == 'call' else 'max_c2a']) * 2400
 
     @staticmethod
     def _valid_rx(core, rate):
@@ -209,8 +270,7 @@ class AutomaticRate:
 
     def _next_rx(self, core, direction, limit=None):
         """The next valid receive rate up (+1) or down (-1) from where we receive now. With ``limit``: going
-        down, the first valid rate at or below it; going up, the highest valid rate up to it (or the next, when
-        none is that close)."""
+        down, the first valid rate at or below it; going up, the highest valid rate up to it."""
         here, top = core.negotiated.rx.rate, self._rx_limit(core)
         if direction > 0:
             # Avoid initiating a trial the latest peer MP cannot grant.
@@ -225,11 +285,10 @@ class AutomaticRate:
             mask = peer.get('mask', 0x3fff)
             found = None
             rate = here + 2400
-            while rate <= top:
+            while rate <= (top if limit is None else min(top, limit)):
                 if mask & (1 << (rate // 2400 - 1)) and self._valid_rx(core, rate):
-                    if found is None or limit is None or rate <= limit:
-                        found = rate
-                    if limit is None or rate > limit:
+                    found = rate
+                    if limit is None:
                         break
                 rate += 2400
             return found
@@ -254,6 +313,39 @@ class AutomaticRate:
         if not rate or lower is None:
             return 1.0
         return 1.0 - lower / rate
+
+    def _losses_cost(self, now, eng, core, link, damaged):
+        """Step down when the losses at this rate cost more than the next one down would. Only where the line reads
+        noisy enough to explain them: clicks and lost audio damage as many frames at a lower rate, and an exchange
+        they hit costs a retrain, so there it stays with the slower rule for lines that damage nearly every frame
+        (_loss_worth_a_step). So it does without a retrain left: a few per cent are not worth the call.
+        The middle one of the readings, as a click spoils a few and noise all of them. True: asked for a change."""
+        trip = link_round_trip(core, link)
+        lower = self._next_rx(core, -1) if trip and self.mode == 2 and self._retrain_left(eng) else None
+        self._noise = False
+        if lower is None:
+            self.net.pause()
+            return False
+        if self._wait_until is not None and now < self._wait_until:
+            self.net.excuse(now + trip)                     # a moved echo is being looked for: not the rate's doing
+        costly = self.net.look(now, damaged, trip, lower)
+        if len(self._readings) < NOISE_WINDOWS[0]:
+            return False                                    # not known (again) yet: what is lost counts if it is noisy
+        self._noise = noise_damages_frames(sorted(self._readings)[len(self._readings) // 2], eng.rx_bit_rate,
+                                           core.negotiated.rx.baud)
+        if not self._noise:
+            self.net.forgive()
+            return False
+        if not costly or now < self.next_action:
+            return False
+        reason = 'losses cost more than the next rate down'
+        self._record(now, 'losses outweigh the rate', rate=self.net.rate, seconds=round(self.net.seconds, 2),
+                     lost=round(self.net.lost, 2), round_trip=round(trip, 3))
+        if not self._request(now, 4, reason, self._pair(core, eng, lower)):
+            return False
+        self.trial_from = None
+        self._backoff(now, reason)      # the line reads well enough for this rate, so it would soon be asked for again
+        return True
 
     @staticmethod
     def _pair(core, engine, rx):
@@ -289,6 +381,7 @@ class AutomaticRate:
         self.good_seconds=self.bad_seconds=0.
         self._crc_pending=[0,0]
         self.next_action=now+(self.config.cooldown_seconds if accepted else 30.)
+        self._requested_at=now if accepted else None
         return accepted
 
     def _backoff(self, now, reason):
@@ -304,7 +397,9 @@ class AutomaticRate:
         Return automatic completion only; leave host transactions to the DCE.
         """
         now=time.monotonic() if now is None else now
-        self.mode=mode
+        self.mode=mode;self._now=now
+        core=self.control.core(self.control.engine())
+        if core is not None:core._rate_held=self._held
         if mode!=2:self.trial_from=None
         pending=self.control.pending
         if pending is not None:
@@ -314,6 +409,7 @@ class AutomaticRate:
                     self._record(now,'upward trial cancelled by host control')
                     self.trial_from=None
                 self.good_seconds=self.bad_seconds=0.
+                self._forget_measure(self.control.core(self.control.engine()))
                 return None
             result=self.control.poll()
             if result is None:
@@ -321,6 +417,8 @@ class AutomaticRate:
                 return None
             self._record(now,'completed',status=result['status'],
                          tx_rate=result['tx_rate'],rx_rate=result['rx_rate'])
+            if result['status']=='rate-exchanged' and self._requested_at is not None:
+                self.net.exchange_seconds=now-self._requested_at
             if self.trial_from is not None:
                 if (result['status']!='rate-exchanged'
                         or result['rx_rate']<=self.trial_from[1]):
@@ -330,6 +428,8 @@ class AutomaticRate:
                     self.trial_clean=0.
                     self.trial_deadline=now+self.config.trial_timeout_seconds
             self.next_action=max(self.next_action,now+self.config.cooldown_seconds)
+            if (result.get('qualification') or {}).get('started_with_errors'):
+                self.next_action=now                    # B1 had errors: if the rate is too much, do not wait to say so
             return result
         eng=self.control.engine()
         core=self.control.core(eng)
@@ -346,8 +446,13 @@ class AutomaticRate:
                 or not transport_ok or quality.invalid_batches):
             if mode==0:self.trial_from=None
             self._drop_verify()
+            self.net.pause()
             self.reason='suspended'
             self._reset_window(quality,counters)
+            interrupted=(mode in (1,2) and quality is not None
+                         and bool(getattr(guard,'holding',False) or not transport_ok or quality.invalid_batches))
+            self._forget_measure(core,interrupted=interrupted)
+            if interrupted:self._broken=quality
             return None
         token=(id(core),id(quality))
         if token!=self.epoch:
@@ -356,9 +461,14 @@ class AutomaticRate:
                 self._backoff(now,'peer changed rate during upward trial')
                 self.trial_from=None
             self._reset_window(quality,counters)
+            broken=self._broken is quality or bool(quality.discarded_symbols)
+            self._forget_measure(core,new=True,interrupted=broken)
+            self._broken=None;self._discarded=quality.discarded_symbols
             self.epoch_at=now;self.clean_at=None;self.clean_windows=0
             self._restores=getattr(quality,'restores',0);self._fresh_look=True;self._steady=0.
             self._wait_until=None;self._drop_verify()
+            self.net.moved(eng.rx_bit_rate)
+            self.net.excuse(now+(link_round_trip(core,link) or 0.))     # frames the exchange itself damaged
             self.reason='new data epoch'
             return None
         if (mode==2 and self.trial_from is not None and self.trial_deadline is not None
@@ -370,11 +480,22 @@ class AutomaticRate:
         if self._receiver_restored(now,quality,counters,link):
             self.reason='receiver restored'
             return None
+        # A hold/discard can occur and end between polls. Do not interpret the
+        # windows on opposite sides as one persistent clean or bad interval.
+        if self._discarded!=quality.discarded_symbols:
+            self._discarded=quality.discarded_symbols
+            self.good_seconds=self.bad_seconds=0.
+            if quality.windows:self.cursor=quality.windows[-1]['end_interval']      # those are of the other side
+            self._forget_measure(core,interrupted=True)
+            self._drop_verify()
+            self.net.excuse(now+(link_round_trip(core,link) or 0.))     # frames lost with the audio
         # Preserve bad-frame evidence between the much shorter DCE polls and
         # physical windows; counters can reset on a new retained-link instance.
         for i,value in enumerate(counters):
             self._crc_pending[i]+=max(0,value-self._crc[i])
+        damaged=max(0,counters[1]-self._crc[1])
         self._crc=counters
+        if self._losses_cost(now,eng,core,link,damaged):return None
         fresh=[r for r in quality.windows if self.cursor is None or r['end_interval']>self.cursor]
         self._follow_verify(now,link)
         if not fresh:return None
@@ -382,17 +503,15 @@ class AutomaticRate:
         if now<self.next_action:
             self._drop_verify()
             self._reset_window(quality,counters)
+            self._forget_measure(core)
             self.reason='cooldown'
             return None
         good,bad=self._crc_pending;self._crc_pending=[0,0]
         crc_bad=(bad>0 and good+bad>=self.config.crc_min_frames
                  and bad/(good+bad)>=self._loss_worth_a_step(core,eng))
-        # A hold/discard can occur and end between polls. Do not interpret the
-        # windows on opposite sides as one persistent clean or bad interval.
-        if getattr(self,'_discarded',None)!=quality.discarded_symbols:
-            self._discarded=quality.discarded_symbols
-            self.good_seconds=self.bad_seconds=0.
-            self._drop_verify()
+        # One judge at a time: what noise damages is weighed in _losses_cost. In a trial it counts here too, as there is
+        # a rate to return to at once.
+        lossy=crc_bad and (self.trial_from is not None or not self._noise)
         physical=not (quality.profile['nonlinear'] or quality.profile['precoded'])
         baud=quality.profile['baud']
         waiting=False
@@ -403,11 +522,13 @@ class AutomaticRate:
             measurable=line is not None
             supports=units_supported_by_b1(line if measurable else nmse,baud)*2400 if nmse is not None else None
             measurable=measurable and bool(supports)
+            before=self._read_after is not None and row['end_interval']<=self._read_after
+            if nmse is not None and not before:self._measure(core,line if measurable else None,bad>0)
             if nmse is not None:
-                poor=supports<eng.rx_bit_rate or crc_bad
+                poor=supports<eng.rx_bit_rate or lossy
                 clean=measurable and supports>=eng.rx_bit_rate+2400 and bad==0
             else:
-                poor=(physical and row['path_cost_per_symbol']>=self.config.bad_cost) or crc_bad
+                poor=(physical and row['path_cost_per_symbol']>=self.config.bad_cost) or lossy
                 clean=(physical and row['path_cost_per_symbol']<=self.config.clean_cost and bad==0)
             if poor and nmse is not None:
                 # the latest: a drop's first window is still partly clean; 0 = beyond what we can measure
@@ -415,23 +536,25 @@ class AutomaticRate:
             elif not poor:
                 self.supports=None
             self.bad_seconds=self.bad_seconds+seconds if poor else 0.
-            self._steady=0. if poor else self._steady+seconds
+            self._steady=0. if poor or crc_bad else self._steady+seconds
             if self._steady>=self.config.bad_seconds:self._fresh_look=True;self._wait_until=None
             # The decision NMSE is measured on every data symbol, idle or not; only the path cost needed
             # traffic to mean anything.
             evident=clean and (loaded or measurable)
-            self.good_seconds=self.good_seconds+seconds if evident else 0.
-            if evident:
+            self.good_seconds=self.good_seconds+seconds if evident and not before else 0.
+            if evident and before:pass                          # says nothing of the line since
+            elif evident:
                 if self.clean_at is None:self.clean_at=now
                 self.clean_windows+=1
-                self.up_supports=supports if measurable else None
+                self.up_supports=self._expected_rate(core,baud,supports) if measurable else None
             else:
                 self.clean_at=None;self.clean_windows=0;self.up_supports=None
             if self.trial_from is not None:
                 # A trial qualifies while the new rate holds -- the line carries it -- not only while it would
                 # carry a step more (at the top rate there is none). Without the measure, clean as before.
                 holding=(measurable and not poor and bad==0) if nmse is not None else (clean and loaded)
-                self.trial_clean=self.trial_clean+seconds if holding else 0.
+                if not holding:self.trial_clean=0.
+                elif not before:self.trial_clean+=seconds
             # Evidence for every window the policy reads (Party Bowl Telnyx 2026-12-12: a retrain on "line worse
             # than this constellation measures" 4 s after LAPM, with clean frames and no retained epoch-0 windows).
             # An unmeasurable window has no supported rate: the raw-NMSE estimate is kept apart from it.
@@ -444,6 +567,7 @@ class AutomaticRate:
                 path_cost_per_symbol=row.get('path_cost_per_symbol'),hdlc_good=good,hdlc_bad=bad,
                 crc_bad=bool(crc_bad),poor=bool(poor),clean=bool(clean),
                 bad_seconds=round(self.bad_seconds,4),good_seconds=round(self.good_seconds,4),
+                expected_rate=self.up_supports,b1_shortfall=round(getattr(core,'_b1_shortfall',1.0),3),
                 policy_supports=self.supports,trial=self.trial_from is not None)
             if self.bad_seconds>=self.config.bad_seconds:
                 if self.trial_from is None and self._echo_wait(now,core,nmse):
@@ -470,10 +594,10 @@ class AutomaticRate:
             self._record(now,'upward trial qualified',rates=list(self.last_good))
         if self.trial_from is None and self.good_seconds>=self._up_dwell():
             self.last_good=self._rates(eng)
-            rx=self._next_rx(core,1,self.up_supports) if mode==2 and now>=self.next_up else None
+            rx=(self._next_rx(core,1,self.up_supports) if mode==2 and now>=self.next_up
+                and self._may_step_up(eng) else None)
             if rx is not None:
                 prior=self.last_good
-                core._measured_rx_units=(self.up_supports//2400) if self.up_supports else None
                 if self._request(now,5,'sustained clean interval',self._pair(core,eng,rx)):
                     self.trial_from=prior;self.trial_clean=0.
         if not waiting:self.reason='monitoring'
@@ -484,5 +608,7 @@ class AutomaticRate:
                     bad_seconds=self.bad_seconds,last_good=self.last_good,
                     trial_from=self.trial_from,next_up_monotonic=self.next_up,
                     trial_deadline_monotonic=self.trial_deadline,
+                    net=dict(rate=self.net.rate,seconds=self.net.seconds,seconds_lost=self.net.lost,
+                             excess_seconds=self.net.excess,losses_from_noise=self._noise),
                     nonlinear_or_precoded_physical_policy_qualified=False,
                     history=list(self.history),config=dict(self.config.__dict__))

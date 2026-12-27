@@ -50,6 +50,18 @@ def worker_profile_settings(directory):
     return json.loads(profile.read_text()).get('profiles',{}).get('0',{}).get('extended_settings',{})
 
 
+def saved_blas_threads(document):
+    """runtime.blas_threads as this worker powers up with it, or None. A bad file is reported when it is read in full."""
+    name='runtime.blas_threads'
+    try:
+        if document.get('config'):
+            from config_file import power_up_value
+            value=power_up_value(document['config'],document['spec']['id'],name)
+        else:value=worker_profile_settings(Path(document['directory'])).get(name)
+        return str(int(value)) if value is not None and 1<=int(value)<=128 else None
+    except Exception:       # noqa: BLE001
+        return None
+
 def worker(path,fd=None):
     import signal
     signal.signal(signal.SIGTERM,lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
@@ -58,7 +70,7 @@ def worker(path,fd=None):
 
     # Reading el-modem.toml below imports the DCE, and numpy with it, before the full worker environment is applied.
     from native_runtime import NATIVE_ENV
-    os.environ['OPENBLAS_NUM_THREADS']=NATIVE_ENV['OPENBLAS_NUM_THREADS']
+    os.environ['OPENBLAS_NUM_THREADS']=saved_blas_threads(document) or NATIVE_ENV['OPENBLAS_NUM_THREADS']
 
     profile=directory/'profiles.json'
     nvram=None
@@ -183,9 +195,9 @@ def main():
         epilog='PBX provisioning: el-modem provision {plan,apply,check,rollback} --help')
     ui=p.add_mutually_exclusive_group();ui.add_argument('--tui',action='store_true');ui.add_argument('--headless',action='store_true')
     p.add_argument('--config',default=str(Path(os.environ.get('XDG_CONFIG_HOME',Path.home()/'.config'))/'el-modem'/'config.json'))
-    from modem_serial import default_backend
+    from modem_serial import new_backend
     serial_choices=('tcp','pipe','com') if sys.platform=='win32' else ('driver','pty','tcp','device') if sys.platform.startswith('linux') else ('pty','tcp','device')
-    p.add_argument('--modems',type=int);p.add_argument('--serial-backend',choices=serial_choices,default=default_backend())
+    p.add_argument('--modems',type=int);p.add_argument('--serial-backend',choices=serial_choices,default=new_backend())
     p.add_argument('--serial-device',default='',help='COM port, Windows pipe name, or POSIX tty path (e.g. /dev/ttyUSB0 or /dev/cu.usbserial-*)')
     p.add_argument('--serial-baud',type=int,default=115200,help='DTE serial baud rate for COM, pipe, or device backends')
     a=p.parse_args()

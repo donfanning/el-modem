@@ -101,20 +101,25 @@ class Cell:
     kind: str = 'forward'             # forward, reverse, echo, hole, none
     steps: tuple = ((0.0, 160),)      # (seconds after the moment, samples)
     when: str = 'data'                # data, exchange, after-exchange, before-e, training
-    profile: str = 'dense'            # dense 21600@2400, fast 33600@3429, sparse 14400@3429
+    profile: str = 'dense'            # dense 21600@2400, fast 33600@3429, sparse 14400@3429, or one of RATES or STARTS
     startup_retrains: int = 0         # retrains the start-up had already cost
     traffic: str = 'idle'             # idle: a banner, then nothing; busy: bursts both ways; full: both ways without a pause
     echo_db: float = -25.0
     noise: float = 3.0                # rms at the far hybrid, linear 16-bit units
     seed: int = 1
+    delay: int = 900                  # samples each way
 
     @property
     def name(self):
         steps = ','.join('%+d@%g' % (n, t) for t, n in self.steps)
-        return f'{self.role}/{self.profile}/{self.kind}/{steps}/{self.when}/st{self.startup_retrains}/{self.traffic}/n{self.noise:g}/s{self.seed}'
+        far = f'/d{self.delay}/e{self.echo_db:g}' if self.delay != 900 else ''
+        return f'{self.role}/{self.profile}/{self.kind}/{steps}/{self.when}/st{self.startup_retrains}/{self.traffic}/n{self.noise:g}/s{self.seed}{far}'
 
 
 PROFILES = dict(dense=(21600, '2400'), fast=(33600, '3429'), sparse=(14400, '3429'))
+# The symbol rates between those. Which steps are a whole number of symbols and of quarter carrier turns differs:
+# every one of 10 ms at 3000 baud, only those of 30 to 70 ms, by carrier, at the others.
+RATES = {'2743': (24000, '2743'), '2800': (24000, '2800'), '3000': (26400, '3000'), '3200': (28800, '3200')}
 
 
 def cells():
@@ -178,8 +183,40 @@ def training():
             for role in ('call', 'answer') for profile in ('dense', 'fast') for steps in patterns]
 
 
-SETS = dict(matrix=cells, sustained=sustained, holes=holes, training=training)
+def rates():
+    """Steps in data at the symbol rates between the matrix's: each length that is a whole number of symbols at one of
+    them, others that are not, and the clean control."""
+    out = []
+    for role in ('call', 'answer'):
+        for profile in RATES:
+            out.append(Cell(role, 'none', (), 'data', profile))
+            for kind in ('forward', 'reverse', 'echo'):
+                for step in (80, 160, -160, 240, 400, 560, -560):
+                    if kind != 'echo' or step > -560:                # the reflection holds no more than 160 samples
+                        out.append(Cell(role, kind, ((0.0, step),), 'data', profile))
+            out.append(Cell(role, 'reverse', ((0.0, 160), (12.0, 160), (24.0, 160)), 'data', profile))
+            out.append(Cell(role, 'reverse', ((0.0, 160),), 'data', profile, traffic='busy'))
+    return out
+
+
+def starts():
+    """The start of a call at every rate a good line may be held to at 3429 baud, with nothing happening to it. The
+    other sets know that symbol rate at 14400 and 33600 only: the caller's B1 failing at 31200 went unseen
+    (2026-12-24). A cell that needed a retrain is still ok; ``retrains`` tells.
+
+    And at 33600 over the round trips of real calls and beyond (0.45 to 1 s), with the echo they have: answering, we
+    took the echo of our own S for the caller's there and never connected (2026-12-25)."""
+    return ([Cell(role, 'none', (), 'data', profile, seed=seed)
+             for role in ('call', 'answer') for profile in STARTS for seed in (1, 2, 3, 4)]
+            + [Cell(role, 'none', (), 'data', '33600@3429', seed=seed, delay=delay, echo_db=echo)
+               for role in ('call', 'answer') for delay in (1800, 2500, 4000) for echo in (-20., -25., -35., -45.)
+               for seed in (1, 2)])
+
+
+SETS = dict(matrix=cells, sustained=sustained, holes=holes, training=training, rates=rates, starts=starts)
 SETTINGS = {}                                                  # --env: product settings changed for this run
+
+STARTS = {f'{rate}@3429': (rate, '3429') for rate in range(19200, 33601, 2400)}
 
 
 def run(cell, after=30.0):
@@ -188,7 +225,7 @@ def run(cell, after=30.0):
         if path not in sys.path:
             sys.path.insert(0, path)
     from modem_selftest import product_environment
-    rate, symbols = PROFILES[cell.profile]
+    rate, symbols = {**PROFILES, **RATES, **STARTS}[cell.profile]
     with product_environment():
         os.environ.update(V34_NATIVE_TRELLIS='1', V34_SYMS=symbols, **SETTINGS)
         try:
@@ -254,7 +291,7 @@ def _simulate(cell, rate, after, clock):
         s._ladder.admit_retrain('start-up retrain (matrix)', t=0.0)
     control = OnlineControl(lambda: s)
     policy = AutomaticRate(control)
-    line = Line(echo_db=cell.echo_db, noise=cell.noise, seed=cell.seed)
+    line = Line(cell.delay, cell.delay, echo_db=cell.echo_db, noise=cell.noise, seed=cell.seed)
     placed_at_start = None
     sent = {'s': bytearray(), 'far': bytearray()}
     got = {'s': bytearray(), 'far': bytearray()}

@@ -8,7 +8,7 @@ characters are escaped. ATI9 is a machine-readable packet and is not reformatted
 ## Information screens (ATI)
 | Command | Shows |
 |---|---|
-| `ATI0` | four-digit product code (`0101` = V1.0.1) |
+| `ATI0` | four-digit product code (`0110` = V1.1.0) |
 | `ATI1` | CRC-16 of the program image (the executable, or the source file) |
 | `ATI2` | self test (CRC known answer, RAM pattern, FFT): `OK`/`ERROR`, then the command's own `OK` |
 | `ATI3` | banner, embedded UTC compilation timestamp, revision, project URL |
@@ -101,6 +101,19 @@ support this V.8 chain; `B103` and `B212` remain explicit selections. The
 separate caller-side `auto` listener detects an incoming V.22, V.21 or Bell
 103 signal; it is not a two-way Bell-versus-ITU negotiation and does not
 select Bell 212A.
+
+With `V90` or `V92`, `max` limits an outgoing call in both directions:
+
+- The downstream rate is the highest V.90 step (28000 to 56000) that is not above `max`.
+- A fallback to V.34, and the upstream of a V.90 call, use the highest V.34 step (2400 to 33600) that is not above `max`.
+- The upstream of a V.92 call has PCM steps of its own, 24000 to 48000, and the far end picks one. With `V92` and `max` below 48000 the call therefore uses V.90, where the limit can be kept.
+- When no V.90 step lies between `min` and `max`, the call does not offer 56k, and connects at V.34 or below.
+
+`AT+MS=V92` with no `max` starts at 56000, unless you had set a limit below the previous standard's highest rate. That limit stays.
+
+With V90 or V92, `min` is the lowest receive rate to accept: a call that trains below it ends in `NO CARRIER`, also after a fallback to V.34. An incoming call connects at V.34 or below, so it is refused when no V.34 step lies between `min` and `max`. `AT+MS` answers `ERROR` when the range holds no rate at all, such as 28001 to 28799.
+
+V.90 rates are whole numbers rounded from steps of 8000/6: 28000, 29333, 30667 and so on. A `max` of 30666 gives 29333.
 
 `AT+MS` is the supported modulation and connection-rate control. `S37` is
 currently retained in profiles but has no effect. Its rate table and interaction

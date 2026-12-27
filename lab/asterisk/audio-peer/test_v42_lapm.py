@@ -3090,10 +3090,19 @@ class LongDelayWindowTests(unittest.TestCase):
     RATE, RTT = 28800, 1.2
 
     def test_the_window_covers_a_round_trip_and_never_drops_below_the_default(self):
-        self.assertEqual(v42_lapm.window_for(56000, 0.6), 35)
+        self.assertEqual(v42_lapm.window_for(56000, 0.6), 52)
         self.assertEqual(v42_lapm.window_for(2400, 0.6), 15)
         self.assertEqual(v42_lapm.window_for(56000, None), 15)
         self.assertEqual(v42_lapm.window_for(56000, 30.0), 127)
+
+    def test_the_window_is_offered_for_the_rate_the_line_can_rise_to(self):
+        for options, windows in ((dict(top_rate=33600), (25, 25)), (dict(top_rate=24000), (18, 18)), ({}, (18, 18)),
+                                 (dict(receive_bit_rate=33600), (18, 25)),
+                                 (dict(top_rate=33600, window=7), (7, 7)),
+                                 (dict(top_rate=33600, default_parameters=True), (15, 15))):
+            with self.subTest(options=options):
+                link = v42_lapm.V42Link(True, bit_rate=24000, rtt_hint=.45, **options)
+                self.assertEqual((link.tx_k, link.rx_k), windows)
 
     def test_a_responder_selects_between_the_request_and_the_default(self):
         for own, request, chosen in ((15, 36, 36), (60, 36, 36), (15, 4, 15), (36, 4, 15), (60, 127, 127)):
@@ -3121,7 +3130,7 @@ class LongDelayWindowTests(unittest.TestCase):
 
     def test_a_long_round_trip_negotiates_a_window_that_fills_it(self):
         k = v42_lapm.window_for(self.RATE, self.RTT)
-        self.assertEqual(k, 36)
+        self.assertEqual(k, 53)
         windows, down, up = self.run_pair(self.RTT)
         self.assertEqual(windows, (k, k, k, k))
         default_windows, default_down, default_up = self.run_pair(None)

@@ -53,6 +53,11 @@ Source: "{#SourceDir}\qualification\*"; DestDir: "{app}\qualification"; Flags: i
 ; (El-Modem Virtual COM Driver); PrepareToInstall removes rc1's driver before these files go.
 Type: filesandordirs; Name: "{app}\driver"
 
+[UninstallDelete]
+; Setup removes only a folder it created itself. One that was there before (from an older version, say) stayed behind
+; empty. Anything a user put in it stays, and the folder with it.
+Type: dirifempty; Name: "{app}"
+
 [Icons]
 ; El-Modem is a terminal application: the shortcut opens it in a console window.
 Name: "{group}\El-Modem"; Filename: "{app}\el-modem.exe"

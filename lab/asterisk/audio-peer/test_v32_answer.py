@@ -50,7 +50,7 @@ class LoopTests(unittest.TestCase):
         r = run(rate=9600, seconds=60, use_v8=False, drops_to_caller=((located[0] + 0.2, 20),))
         self.assertTrue(ok(r), f"{r[0].state}/{r[1].state}")
         events = [e for _, e in r[0].events]
-        self.assertTrue(any("recovered after" in e for e in events), events[:40])
+        self.assertTrue(any("symbols of it did not arrive" in e for e in events), events[:40])
         ends = [int(e.split("after ")[1].split(" ")[0]) for e in events if "TRN ended after" in e]
         self.assertTrue(not ends or ends[0] > 1280, ends)
 
@@ -63,6 +63,49 @@ class LoopTests(unittest.TestCase):
         # round trip after the back-reversal, and our S must last that long too.
         for delay in (350, 650):
             self.assertTrue(ok(run(rate=9600, delay_ms=delay, seconds=80, use_v8=False)), delay)
+
+    def test_the_answerers_return_is_not_our_echo(self):
+        # A short training of ours and a long way: the first thing the caller hears in its search is the answerer's
+        # second transmission. Taken for an echo at 876 ms it cost two retrains and half the rate (46.6 s, 7200).
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, V32_TRNLEN="1280"):
+            r = run(rate=None, delay_ms=600, seconds=40, use_v8=False, ans_trn=1280)
+        self.assertTrue(ok(r))
+        events = " | ".join(e for _, e in r[0].events)
+        self.assertIn("echo: none detected", events)
+        self.assertNotIn("retrain", events)
+        self.assertEqual(r[0].bit_rate, 14400)
+
+    def test_the_ac_held_for_a_long_round_trip_is_no_restart(self):
+        # The answerer holds its AC for 1.2 s after we go quiet; the echo of our own last tone over the beginning of it
+        # is no break, and a second of AC after that no new start-up. Two blocks make a break where packets come steadily.
+        from unittest import mock
+        from v32_stream import V32Modem
+        for echo_ms, blocks in ((20, 2), (60, 3)):
+            with self.subTest(echo_ms=echo_ms), mock.patch.object(V32Modem, "_restart_break_blocks", return_value=blocks):
+                r = run(rate=None, delay_ms=600, seconds=40, use_v8=False, ans_trn=1280, echo_db=-3,
+                        caller_echo_ms=echo_ms)
+                self.assertTrue(ok(r))
+                self.assertFalse([e for m in r[:2] for _, e in m.events if "restart" in e])
+
+    def test_an_answerer_that_notices_our_silence_late_does_not_restart(self):
+        # Codex 2026-12-26: its AC went on for 100 ms longer than we expect, and the echo of our own last tone over the
+        # beginning of that AC had passed for a break.
+        from unittest import mock
+        from v32_answer import V32Answerer
+        begin, quiet = V32Answerer._begin_training1, []
+
+        def late(a):
+            if quiet and quiet[-1] != a._t - a.blk:
+                quiet.clear()
+            quiet.append(a._t)
+            if len(quiet) > 5:
+                begin(a)
+        with mock.patch.object(V32Answerer, "_begin_training1", late):
+            r = run(rate=None, delay_ms=200, seconds=30, use_v8=False, ans_trn=1280, echo_db=-3, caller_echo_ms=60)
+        self.assertTrue(ok(r))
+        self.assertFalse([e for m in r[:2] for _, e in m.events if "restart" in e])
 
     def test_answerer_training_delayed_by_an_echo_canceller_sequence(self):
         # V.32 5.4 Note 3: the answerer may precede S/S-bar/TRN with up to 8192T of its own echo-canceller
@@ -83,6 +126,7 @@ class LoopTests(unittest.TestCase):
             original(self)
             self.tx.s_length = 2400
             self.tx.start_training_now(gap_symbols=16 + 8192)
+            self._wait_ends += (8192 + 2400 - 256) * self.fs // 2400          # the caller answers that much later
 
         with mock.patch.object(v32_answer.V32Answerer, "_begin_training1", longest):
             self.assertTrue(ok(run(rate=9600, delay_ms=150, seconds=90, use_v8=False)))

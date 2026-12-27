@@ -1,9 +1,9 @@
 # Connecting a terminal program to el-modem
 
-`el-modem` presents a Hayes-style AT modem. The Linux desktop defaults to native
-virtual serial with the separately installed [driver prerequisite](../packaging/serial/README.md).
-See [desktop configuration](DESKTOP.md). PTY and TCP are explicit alternatives;
-their signal behavior differs from native virtual serial.
+`el-modem` presents a Hayes-style AT modem. On Linux a new modem uses native
+virtual serial if the separately installed [driver prerequisite](../packaging/serial/README.md)
+is there, and TCP otherwise. See [desktop configuration](DESKTOP.md). The signal
+behavior of PTY and TCP differs from native virtual serial.
 
 ## Linux and macOS: explicit legacy pseudo-terminal interface
     el-modem --link ~/.el-modem0 --line-mode ms ...

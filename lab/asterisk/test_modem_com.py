@@ -217,7 +217,7 @@ class SignalMappingTests(unittest.TestCase):
             self.assertEqual(kernel.rts_calls, [True])
             self.assertEqual(ser.baud, 115200)
             self.assertEqual(ser.name, "COM42")
-            self.assertTrue(ser.is_com)
+            self.assertEqual(ser.terminal_kind, "COM")
         finally:
             ser.close()
 

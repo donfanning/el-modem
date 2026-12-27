@@ -135,5 +135,128 @@ class PairedB1RetrainTests(unittest.TestCase):
         self.assertEqual(bytes(got_down), down)
 
 
+class GarbledB1OnACallTests(unittest.TestCase):
+    """A far end that garbles the start of its B1, on whole calls. The receiver's way to start without the standard block
+    takes several times as long as the comparison, so either side does it a stage per media tick, and then catches up with
+    what arrived meanwhile a bounded number of symbols at a time (the answerer did both at once at first, 2026-12-26)."""
+
+    def call(self, sender):
+        import v34_receive
+        from unittest.mock import patch
+        from v34_answer_modem import V34AnswerModem
+        from v34_call import V34_DATA_RX_SYMBOL_BUDGET
+        from v34_modem import V34Modem
+        caller, answerer = V34Modem(data_rate=28800), V34AnswerModem(data_rate=28800)
+        far, near = (caller.caller, answerer) if sender == "call" else (answerer.answerer, caller)
+        prepare = far._prepare_data_mode
+
+        def garbled():
+            prepare()
+            far._b1_sy = np.concatenate([-far._b1_sy[:6], far._b1_sy[6:]])       # its first symbols: other points
+        far._prepare_data_mode = garbled
+        stages, original = [], v34_receive.initialize
+
+        def initialize(engine, *a, **k):
+            pending = getattr(engine, "_b1_qualification_task", None) is not None
+            done = original(engine, *a, **k)
+            if engine is not far:
+                stages.append((pending, done))
+            return done
+        up, down = (bytes((i * k + 5) & 0xFF for i in range(512)) for k in (73, 151))
+        got_up, got_down, moved, fed = bytearray(), bytearray(), [], False
+        receiver = lambda: near.answerer if sender == "call" else near.caller
+        with patch.object(v34_receive, "initialize", initialize):
+            for _ in range(20 * 50):
+                ctx, atx = (struct.pack("<160h", *m.tx_samples(160)) for m in (caller, answerer))
+                state = getattr(receiver(), "_rx_state", None)
+                k = receiver()._p4rcv.eq.k if state is not None else None
+                got_up.extend(answerer.feed_pcm(ctx))
+                got_down.extend(caller.feed_pcm(atx))
+                if k is not None:
+                    moved.append(receiver()._p4rcv.eq.k - k)
+                if caller.connected and answerer.connected and not fed:
+                    fed = True
+                    caller.feed_bytes(up)
+                    answerer.feed_bytes(down)
+                if bytes(got_up) == up and bytes(got_down) == down:
+                    break
+        self.assertEqual((bytes(got_up), bytes(got_down)), (up, down))
+        self.assertEqual(receiver().rx_qualification["started_from"], "decisions")
+        self.assertGreater(len(stages), 5)                              # one stage per tick
+        self.assertEqual([done for _, done in stages].count(True), 1)
+        self.assertLessEqual(max(moved), V34_DATA_RX_SYMBOL_BUDGET)     # and no tick decodes all that waited
+        self.assertGreater(max(moved), 80)                              # though something did wait
+
+    def test_the_answerer_starts_in_stages_and_catches_up(self):
+        self.call("call")
+
+    def test_the_caller_starts_in_stages_and_catches_up(self):
+        self.call("answer")
+
+
+class PacketLengthTests(unittest.TestCase):
+    """The limit on the symbols decoded per receive call was for 20 ms packets: fed 30, 40 or 60 ms at a time, the caller
+    fell further behind with every packet, for as long as the call lasted (found in review, 2026-12-26)."""
+
+    def test_the_limits_follow_a_steady_packet_length(self):
+        from v34_call import RxPace
+        for lengths in ((80,), (160,), (240,), (320,), (480,), (800,), (160, 320), (160, 160, 160, 480)):
+            with self.subTest(lengths=lengths):
+                pace, waiting, most = RxPace(), 1000.0, 0.0                 # what arrived while B1 was checked
+                for i in range(1500):
+                    n = lengths[i % len(lengths)]
+                    pace.arrived(n)
+                    waiting += n * 24000 / 7 / 8000
+                    waiting -= min(waiting, pace.symbols(96))
+                    if i > 1400:
+                        most = max(most, waiting)
+                self.assertLess(most, 1)
+        self.assertEqual(pace.symbols(0), 0)                               # no limit stays no limit
+
+    def test_one_long_block_is_not_decoded_at_once(self):
+        from v34_call import RxPace
+        pace = RxPace()
+        pace.arrived(8000)                                                 # a second of filling
+        self.assertLessEqual(pace.symbols(96), 108)
+        for _ in range(20):
+            pace.arrived(160)
+        self.assertEqual(pace.symbols(96), 96)
+
+    def call(self, side, packet):
+        from v34_answer_modem import V34AnswerModem
+        from v34_modem import V34Modem
+        caller, answerer = V34Modem(data_rate=28800), V34AnswerModem(data_rate=28800)
+        near = caller if side == "caller" else answerer
+        up, down = (bytes((i * k + 5) & 0xFF for i in range(6000)) for k in (73, 151))
+        got = {caller: bytearray(), answerer: bytearray()}
+        held, fed, behind = b"", False, []
+        for _ in range(20 * 50):
+            for m, pcm in ((answerer, struct.pack("<160h", *caller.tx_samples(160))),
+                           (caller, struct.pack("<160h", *answerer.tx_samples(160)))):
+                if m is near:
+                    held += pcm
+                    if len(held) < 2 * packet:
+                        continue
+                    pcm, held = held, b""
+                got[m].extend(m.feed_pcm(pcm))
+                core = getattr(m, "caller", None) or getattr(m, "answerer", None)
+                if m is near and getattr(core, "_rx_state", None) is not None:
+                    behind.append(core._p4rcv.eq.available() - core._p4rcv.eq.k)
+            if caller.connected and answerer.connected and not fed:
+                fed = True
+                caller.feed_bytes(up)
+                answerer.feed_bytes(down)
+            if len(got[caller]) >= len(down) and len(got[answerer]) >= len(up):
+                break
+        self.assertEqual((bytes(got[answerer]), bytes(got[caller])), (up, down))
+        self.assertLess(behind[-1], 10)
+
+    def test_the_caller_keeps_up_with_60_ms_packets(self):
+        self.call("caller", 480)
+
+    def test_the_answerer_keeps_up_with_60_ms_packets(self):
+        self.call("answerer", 480)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,7 @@ DEFAULT_LATE_L2_ECHO_POLICY = "advance-after-window"
 import v90_info_reference as v90
 import v34_tx
 import v34_info
+from v90_cp import downstream_rate
 from v90_dil import dil_codewords_match, dil_g711_codewords
 from v90_mp_policy import select_downstream_drn_from_jd
 
@@ -410,6 +411,14 @@ class V90AnalogueCallerPhase2Engine:
             raise ValueError("phase4_downstream_drn_pin must be an integer in 1..22")
         if downstream_pin is not None and downstream_pin > downstream_cap:
             raise ValueError("phase4_downstream_drn_pin cannot exceed its DRN cap")
+        # The user's AT+MS limits (modem_dce.limited_pcm_caller_profile): V.90 upstream, and the V.34 this engine may
+        # fall back to, whose rate otherwise comes from the peer's INFO1d alone.
+        for name, lowest in (("phase4_upstream_max_rate", 4800), ("v34_fallback_max_rate", 2400),
+                             ("v34_fallback_min_rate", 2400)):
+            value = profile.get(name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                      or value % 2400 or not lowest <= value <= 33600):
+                raise ValueError(f"{name} must be {lowest}..33600 in steps of 2400")
         phase3_rms = float(profile.get("phase3_rms", 2000.0))
         if not np.isfinite(phase3_rms) or phase3_rms <= 0:
             raise ValueError("phase3_rms must be finite and positive")
@@ -591,8 +600,8 @@ class V90AnalogueCallerPhase2Engine:
         # V.90 9.5.2.2: Tone B for > 50 ms during Phase 4 or data is the digital modem's retrain. A Patton 3120 sent it
         # after its rate renegotiation went unanswered and hung up when we didn't answer either (2026-11-22, #1005).
         self._v90_data_retrains = 0
-        # Upstream ceiling learned from the peer this call (see _note_peer_upstream_cap); None until it asks.
-        self._upstream_cap: int | None = None
+        # Upstream ceiling: the user's, then any lower one the peer asks for in this call (_note_peer_upstream_cap).
+        self._upstream_cap: int | None = profile.get("phase4_upstream_max_rate")
         self._v90_carried_lapm = None
         self._v92_carried_lapm = None
         self._tone_b = _ToneBDetector()
@@ -731,7 +740,7 @@ class V90AnalogueCallerPhase2Engine:
             if self._v92_session.lapm is None:
                 return 0
             drn = getattr(self._v92_session, "_drn_down", None)
-            return 0 if drn is None else int(round((int(drn) + 20) * 8000 / 6))
+            return 0 if drn is None else downstream_rate(drn)
         phase4 = self._phase4_controller
         if (phase4 is None
                 or (phase4.state != phase4.DATA and not getattr(phase4, "renegotiating", False))
@@ -1232,7 +1241,7 @@ class V90AnalogueCallerPhase2Engine:
                     "md_len": int(self._profile_info1a_fields.get("md_len", 0)),
                     "hi_carrier": int(block.get("hi_carrier", 0)),
                     "preemph": int(block.get("preemph", 0)),
-                    "max_rate": int(block["max_rate"]),
+                    "max_rate": min(int(block["max_rate"]), self._v34_fallback_max_rate() // 2400),
                     "freq_offset": int(self._profile_info1a_fields.get(
                         "freq_offset", 0)),
                 }
@@ -1635,6 +1644,9 @@ class V90AnalogueCallerPhase2Engine:
             "tone_b_watchdog_ms": 5000,
         }))
 
+    def _v34_fallback_max_rate(self) -> int:
+        return int(self._profile.get("v34_fallback_max_rate") or 33600)
+
     def _start_v34_fallback(self, rate_index: int | None) -> None:
         if self._v34_fallback_profile is None:
             self._failed = True
@@ -1644,12 +1656,20 @@ class V90AnalogueCallerPhase2Engine:
         info1d, selected_index = self._v34_fallback_profile
         if rate_index is not None and int(rate_index) != selected_index:
             raise ValueError("V.34 fallback handoff rate differs from selected profile")
-        rate = max(2400, int(info1d["blocks"][selected_index]["max_rate"]) * 2400)
+        rate = min(self._v34_fallback_max_rate(),
+                   max(2400, int(info1d["blocks"][selected_index]["max_rate"]) * 2400))
+        lowest = int(self._profile.get("v34_fallback_min_rate") or 2400)
         from v34_answer_modem import V34AnswerModem
         if self._v34_fallback_engine is not None:
             return
+        if rate < lowest:
+            self._failed = True
+            self.events.append(("phase2-failed", {
+                "reason": "the V.34 rate this line offers is below the configured minimum",
+                "data_rate_ceiling": rate, "minimum": lowest}))
+            return
         fallback = V34AnswerModem(
-            fs=FS, data_rate=rate, min_data_rate=2400,
+            fs=FS, data_rate=rate, min_data_rate=lowest,
             rms=self._phase3_rms, with_v8=False)
         fallback.begin_v90_v34_fallback(info1d, selected_index,
                                         round_trip_samples=self._measured_round_trip_samples() or None)
@@ -2285,7 +2305,7 @@ class V90AnalogueCallerPhase2Engine:
             if drn != int(cp_fields["drn"]):
                 selection["power_limited_from_drn"] = int(cp_fields["drn"])
                 selection["drn"] = drn
-                selection["rate_bps"] = (drn + 20) * 8000 // 6
+                selection["rate_bps"] = downstream_rate(drn)
             cp_fields["drn"] = drn
             cp_fields["selectors"], cp_fields["tx_masks"] = fitted
         k_cp = int(cp_fields["drn"]) + 20 - (6 - sr)

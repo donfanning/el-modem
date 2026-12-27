@@ -519,9 +519,27 @@ class WorkerStatusTests(unittest.TestCase):
                 ('tone A phase reversal #1 at sample 4893', 'tone A reversal 1'),
                 ('R1 = 0x0FF9', 'R1: up to 14400 bit/s'), ('R3 = 0x0999', 'R3: 14400 bit/s'),
                 ('round-trip estimate NT = 360 symbols (150 ms) -> S of 616 symbols', 'round trip 150 ms'),
+                ('B1 not received in time: retrain 2/6 (total 3) (the V.42 link stays up)', 'retraining (2/6)'),
+                ('answerer initiated a retrain: answering it, retrain 1/6 (total 1) (the V.42 link stays up)',
+                 'far end retrains (1/6)'),
+                ('carrier stream lost: retrain 1/6 (total 1) (the V.42 link stays up)', 'carrier lost; retrain 1/6'),
+                ('retrain offers 28800 bit/s receive (was 31200; B1 NMSE 0.01, 3 errors)', 'retrain offers rx 28800'),
+                ('retrain complete: data mode again at 28800 bit/s', 'retrained: 28800 bit/s'),
+                ('V32 full retrain: receive quality (carrier and application link retained)', 'retraining'),
+                ('V32 full retrain complete at 9600', 'retrained: 9600 bit/s'),
+                ('receive quality: no connected rate exchange (one is running); retraining', 'no rate change; retraining'),
+                ('answerer sent tone A for 60 ms in data mode: it initiated a retrain (11.5.2.1)', 'far end asks to retrain'),
+                ('answerer returned to tone A during phase4 (retrain): answering it (11.5.1.2), retrain 1', 'far end asks to retrain'),
+                ('initiating a retrain (11.5.1.1): silence 70 ms, then tone B', 'retrain: sending tone B'),
+                ('no INFO1c within 2000 ms + 2 RTD of tone B (11.2.2.2.4): initiating retrain ', 'no INFO1c; retraining'),
                 ('FAILED: reserved or zero MP directional rate', 'FAILED: reserved or zero MP directional rate')):
             with self.subTest(line=line[:50]):
                 self.assertEqual(WorkerControl._display_engine_event((1.0, line)), (1.0, shown))
+                if 'retrain' in line:
+                    self.assertLessEqual(len(shown), 27)               # the pane's width
+        for line in ('retrain budget renewed after sustained clean LAPM reception',
+                     'first qualified LAPM data: start-up used 1/6 retrains, 5 left'):
+            self.assertIsNone(WorkerControl._display_engine_event((1.0, line)))
 
     def test_v32_rate_bits_match_the_engine(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent / 'audio-peer'))
@@ -553,7 +571,7 @@ class WorkerStatusTests(unittest.TestCase):
         self.assertEqual(shown('mse 0.02994804001918504 reached'), 'mse 0.0299 reached')
         self.assertEqual(shown("V.8 complete: {'status': broken"), 'V.8 complete')
         self.assertIsNone(shown('result None'))
-        self.assertEqual(shown('carrier stream lost: retrain 1/2'), 'carrier stream lost: retrain 1/2')
+        self.assertEqual(shown('carrier lost; retrain 1/2'), 'carrier lost; retrain 1/2')
 
     def test_v92_data_event_is_summarized_with_directional_rates(self):
         event = WorkerControl._display_engine_event((

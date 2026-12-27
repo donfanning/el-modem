@@ -225,6 +225,10 @@ def main():
     parser.add_argument("--ms-caller", action="store_true",
                         help="the caller has no profile option: AT+MS=V92 (V90 with --plain-v90) selects the "
                         "built-in analogue-caller profile, in --line-mode ms as the supervisor runs workers")
+    parser.add_argument("--ms-max", type=int, default=56000,
+                        help="the maximum rate --ms-caller gives AT+MS (default 56000)")
+    parser.add_argument("--ms-min", type=int, default=300,
+                        help="the minimum rate --ms-caller gives AT+MS (default 300)")
     parser.add_argument("--plain-v90", action="store_true",
                         help="offer V.90 only, without V.92 or PCM upstream")
     parser.add_argument("--executable", type=pathlib.Path,
@@ -362,7 +366,8 @@ def main():
         print("caller AT\\N3:", command(caller, "AT\\N3")[-100:], flush=True)
         if args.ms_caller:
             standard = "V90" if args.plain_v90 else "V92"
-            print(f"caller AT+MS={standard}:", command(caller, f"AT+MS={standard},1,300,56000")[-100:], flush=True)
+            selection = f"AT+MS={standard},1,{args.ms_min},{args.ms_max}"
+            print(f"caller {selection}:", command(caller, selection)[-100:], flush=True)
             print("caller AT+MS?:", command(caller, "AT+MS?")[-100:], flush=True)
         if args.relay:
             time.sleep(3)          # let the answerer's REGISTER land first

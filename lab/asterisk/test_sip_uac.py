@@ -50,12 +50,14 @@ class FakeUas:
         start, headers, _ = parse_message(data)
         return start, headers, source
 
-    def send_bye(self, headers: dict[str, str], client_addr: tuple[str, int]) -> None:
+    def send_bye(self, headers: dict[str, str], client_addr: tuple[str, int], *, our_tag: str = "uas",
+                 their_tag: str | None = None) -> None:
+        to = headers.get("from", "")
         lines = [
             "BYE sip:modem@test SIP/2.0",
             f"Via: SIP/2.0/UDP {self.host}:{self.port};branch=z9hG4bKuasbye",
-            f"From: {headers.get('to', '')}",
-            f"To: {headers.get('from', '')}",
+            f"From: {headers.get('to', '')};tag={our_tag}",
+            f"To: {to if their_tag is None else to.split(';tag=')[0] + ';tag=' + their_tag}",
             f"Call-ID: {headers.get('call-id', '')}",
             "CSeq: 2 BYE",
             "Content-Length: 0",
@@ -94,6 +96,29 @@ class SipOriginateCallTests(unittest.TestCase):
         self.assertIn("a=ptime:20\r\n", call._invite_sdp())
         call.packetization_ms = 10
         self.assertIn("a=ptime:10\r\n", call._invite_sdp())
+
+    def test_requests_inside_the_dialog_follow_the_answers_contact_and_proxies(self) -> None:
+        # The answer lists the proxies nearest the far end first, so the caller uses them in reverse (12.1.2).
+        connected = threading.Event()
+        call = self._make_call(on_connected=lambda addr: connected.set())
+        thread = threading.Thread(target=call.dial, args=("105",))
+        thread.start()
+        _, headers, source = self.uas.recv_invite()
+        self.uas.send("200 OK", headers, source, extra=(
+            "Record-Route: <sip:far.example;lr>", "Record-Route: <sip:near.example;lr>",
+            "Contact: <sip:board@192.0.2.9:5070>"), body=(
+            "v=0\r\no=uas 1 1 IN IP4 127.0.0.1\r\ns=uas\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+            "m=audio 17777 RTP/AVP 0\r\n"))
+        route = "<sip:near.example;lr>,<sip:far.example;lr>"
+        ack, ack_headers, _ = self.uas.recv_any()
+        self.assertEqual((ack, ack_headers.get("route")), ("ACK sip:board@192.0.2.9:5070 SIP/2.0", route))
+        self.assertTrue(connected.wait(2))
+        call.hangup()
+        bye, bye_headers, _ = self.uas.recv_any()
+        self.assertEqual((bye, bye_headers.get("route")), ("BYE sip:board@192.0.2.9:5070 SIP/2.0", route))
+        self.uas.send("200 OK", bye_headers, source)
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
 
     def test_invite_sdp_can_offer_pcma(self) -> None:
         call = SipOriginateCall(
@@ -206,6 +231,54 @@ class SipOriginateCallTests(unittest.TestCase):
         thread.join(timeout=3)
         self.assertFalse(thread.is_alive())
         self.assertEqual(failures, ["sip 486"])
+
+    def test_a_call_that_rang_out_is_no_answer_not_busy(self) -> None:
+        """C64 Pub, 2026-12-26: it rang for a minute, then the PBX hung up without a cause, which Asterisk sends as 603.
+        Five Alarm and 4d2 were busy, the second only after it had rung for 26 s."""
+        from modem_dce import sip_failure_result
+        for rings, final, extra, reason, result in (
+                ((), "603 Decline", (), "sip 603", "BUSY"),
+                (("180 Ringing",), "603 Decline", (), "sip 603 after ringing", "NO ANSWER"),
+                (("180 Ringing",), "603 Decline", ("Reason: Q.850;cause=16",), "sip 603 cause 16 after ringing", "NO ANSWER"),
+                (("180 Ringing",), "603 Decline", ("Reason: Q.850;cause=21",), "sip 603 cause 21 after ringing", "BUSY"),
+                (("183 Session Progress",), "603 Decline", (), "sip 603", "BUSY"),        # an announcement is no ringing
+                (("183 Session Progress", "180 Ringing"), "603 Decline", (), "sip 603 after ringing", "NO ANSWER"),
+                (("180 Ringing", "183 Session Progress"), "486 User Busy", (), "sip 486 after ringing", "BUSY"),
+                (("180 Ringing",), "603 Decline", ('Reason: Q.850;cause=17;text="User busy"',),
+                 "sip 603 cause 17 after ringing", "BUSY"),
+                ((), "603 Decline", ('Reason: SIP;cause=603, q.850; cause=19',), "sip 603 cause 19", "NO ANSWER"),
+                ((), "480 Temporarily Unavailable", ("Reason: SIP;cause=480",), "sip 480", "NO ANSWER")):
+            with self.subTest(rings=rings, final=final, extra=extra):
+                failures: list[str] = []
+                call = self._make_call(on_failed=failures.append)
+                thread = threading.Thread(target=call.dial, args=("105",))
+                thread.start()
+                _, headers, source = self.uas.recv_invite()
+                for status in ("100 Trying", *rings):
+                    self.uas.send(status, headers, source)
+                self.uas.send(final, headers, source, extra=extra)
+                self.assertTrue(self.uas.recv_any()[0].startswith("ACK"))
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures, [reason])
+                self.assertEqual(sip_failure_result(failures[0]), result)
+
+    def test_the_cause_in_a_reason_header(self) -> None:
+        from modem_dce import sip_failure_result
+        from sip_uac import q850_cause
+        for header, cause in (
+                ("", None), ("SIP;cause=603", None), ("Q.850;cause=16", 16), ("Q.850;cause=017", 17),
+                ("q.850 ; Cause = 19 ; text=x", 19), ('Q.850;text="Network, busy";cause=17', 17),
+                ('Q.850;text="a \\" ;cause=18, b";cause=17', 17), ("Q.850;cause=", None), ("Q.850;cause=x", None),
+                ('SIP;cause=603;text="Q.850;cause=17", Q.850;cause=19', 19), ("SIP;cause=603, Q.850;cause=34", 34),
+                ("X-Q.850;cause=17", None), ("Q.850;mycause=17", None), ('Q.850;text="cut off;cause=17', 17)):
+            with self.subTest(header=header):
+                self.assertEqual(q850_cause(header), cause)
+        for reason, result in (("sip 603 cause 20", "NO ANSWER"), ("sip 603 cause 34 after ringing", "NO DIALTONE"),
+                               ("sip 500 cause 42", "NO DIALTONE"), ("sip 486 cause 16 after ringing", "BUSY"),
+                               ("sip 404 cause 1", "NO CARRIER")):
+            with self.subTest(reason=reason):
+                self.assertEqual(sip_failure_result(reason), result)
 
     def test_timeout_without_any_response(self) -> None:
         failures: list[str] = []
@@ -379,7 +452,7 @@ class SipOriginateCallTests(unittest.TestCase):
         self.assertEqual(failures, [])
         self.uas.send("480 Temporarily Unavailable", headers, source)
         thread.join(timeout=3)
-        self.assertEqual(failures, ["sip 480"])
+        self.assertEqual(failures, ["sip 480 after ringing"])
 
     def test_local_hangup_before_answer_sends_cancel(self) -> None:
         call = self._make_call()
@@ -525,6 +598,56 @@ class ByeTransactionTests(unittest.TestCase):
         self.assertTrue(hung_up.wait(2))
         self.assertTrue(call.cleared.wait(2))
         self.assertIsNone(call.bye_result)                    # we sent no BYE
+
+    def test_only_a_bye_of_this_dialog_ends_the_call(self) -> None:
+        hung_up = threading.Event()
+        call, thread, headers, source = self._answered_call(on_hangup=hung_up.set)
+        for wrong in (dict(our_tag="other"), dict(their_tag="other")):
+            self.uas.send_bye(headers, source, **wrong)
+            status, _, _ = self.uas.recv_any()
+            self.assertTrue(status.startswith("SIP/2.0 481"), status)
+            self.assertFalse(hung_up.is_set())
+        call.hangup()
+        bye, _, _ = self.uas.recv_any()
+        self.assertTrue(bye.startswith("BYE"), bye)
+        self.uas.send_bye(headers, source, our_tag="other")         # nor one that arrives while our BYE is open
+        status, _, _ = self.uas.recv_any()
+        self.assertTrue(status.startswith("SIP/2.0 481"), status)
+        self.uas.send_bye(headers, source)
+        thread.join(timeout=2)
+        self.assertEqual(call.bye_result, "crossed")
+
+    def test_another_transactions_response_does_not_settle_our_bye(self) -> None:
+        call, thread, _, _ = self._answered_call()
+        call.hangup()
+        _, headers, source = self.uas.recv_any()
+        self.uas.send("200 OK", dict(headers, via=headers["via"].replace("branch=", "branch=x")), source)
+        self.assertFalse(call.cleared.wait(0.3))
+        self.uas.send("200 OK", headers, source)
+        self.assertTrue(call.cleared.wait(2))
+        thread.join(timeout=2)
+
+    def test_the_ack_of_an_answer_is_a_transaction_of_its_own(self) -> None:
+        # RFC 3261 13.2.2.4, 8.1.1.7. The ACK of a failure belongs to the INVITE's (17.1.1.3).
+        for status, own in (("200 OK", True), ("486 Busy Here", False)):
+            with self.subTest(status=status):
+                call = self._make_call()
+                thread = threading.Thread(target=call.dial, args=("105", 5))
+                thread.start()
+                _, headers, source = self.uas.recv_invite()
+                self.uas.send(status, headers, source, body=(
+                    "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 17779 RTP/AVP 0\r\n") if own else "")
+                start, ack, _ = self.uas.recv_any()
+                self.assertTrue(start.startswith("ACK"), start)
+                self.assertEqual(ack["via"] != headers["via"], own)
+                self.assertIn("branch=z9hG4bK", ack["via"])
+                if own:
+                    self.uas.send(status, headers, source)          # our ACK was lost
+                    self.assertEqual(self.uas.recv_any()[1]["via"], ack["via"], "the same ACK again")
+                    self.uas.send_bye(headers, source)
+                    self.assertTrue(self.uas.recv_any()[0].startswith("SIP/2.0 200"))
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
 
     def test_cleared_is_set_after_cancel_before_answer(self) -> None:
         call = self._make_call()

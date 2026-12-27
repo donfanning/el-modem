@@ -2,13 +2,7 @@ import os
 import unittest
 from unittest.mock import patch
 import numpy as np
-from v32_stream import Baseband, EchoCanceller, _find_delay_gen
-
-
-def result(generator):
-    while True:
-        try:next(generator)
-        except StopIteration as completed:return completed.value
+from v32_stream import Baseband, EchoCanceller
 
 
 class SafeEchoTests(unittest.TestCase):
@@ -26,20 +20,6 @@ class SafeEchoTests(unittest.TestCase):
                 self.assertEqual(old.feed(samples),new.feed(samples))
                 self.assertEqual(old.pos,new.pos)
                 self.assertEqual(old.base,new.base)
-
-    def test_delay_search_matches_scalar_peak_ratio_and_null(self):
-        rng=np.random.default_rng(3810)
-        tx=rng.normal(size=1800)+1j*rng.normal(size=1800)
-        for lag in (0,173,399):
-            rx=np.r_[np.zeros(lag),.25*tx,np.zeros(450-lag)]
-            rx+=.02*(rng.normal(size=len(rx))+1j*rng.normal(size=len(rx)))
-            with patch.dict(os.environ,{'V32_ECHO_SAFE':'0'}):old=result(_find_delay_gen(tx[:1400].tolist(),rx.tolist(),400))
-            with patch.dict(os.environ,{'V32_ECHO_SAFE':'1'}):new=result(_find_delay_gen(tx[:1400].tolist(),rx.tolist(),400))
-            self.assertEqual(old[0],lag)
-            self.assertEqual(new[0],lag)
-            self.assertAlmostEqual(old[1],new[1],delta=1e-9)
-        with patch.dict(os.environ,{'V32_ECHO_SAFE':'1'}):
-            self.assertIsNone(result(_find_delay_gen(tx[:1400],np.zeros(2000),400)))
 
     def test_frozen_dot_matches_scalar_across_ring_and_history_wraps(self):
         rng=np.random.default_rng(3811)

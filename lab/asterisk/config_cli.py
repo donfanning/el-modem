@@ -199,6 +199,20 @@ APPLIES = {'now': 'now', 'next_call': 'from the next call', 'idle': 'when the mo
            'restart': 'when the modem restarts', 'stored': 'stored (not used by El-Modem yet)'}
 
 
+def _follow_standard(doc, target, where, standard):
+    """The highest rate follows the standard when only the standard is changed, unless it is a lower limit the user
+    set: V.34's 33600 left beside V92 would switch 56k off. Written out, so setup shows the rate a call will use."""
+    current = {'modem.modulation': 'V34', 'modem.max_rate': 33600}              # the factory settings
+    current.update(_flat(doc.get('defaults') or {}, 'defaults'))
+    current.update(_flat(target, where))
+    old, highest = str(current['modem.modulation']), int(current['modem.max_rate'])
+    if old == standard:
+        return
+    follows = config_file._max_rate_after(standard, old, highest)
+    if follows != highest:
+        config_file.set_nested(target, 'modem.max_rate', follows)
+
+
 def write_settings(toml, table, changes, also=None):
     """Write several settings in one locked update (all or none). ``changes``: (key, where, name, profile, value)
     tuples; value None removes the setting so it is inherited again. ``also(doc)`` runs in the same update (the
@@ -216,6 +230,7 @@ def write_settings(toml, table, changes, also=None):
         prepared.append((key, where, name, profile, value))
     journal = Journal(directory / 'secrets.journal.json')
     staged = {'refs': {}}
+    with_max = {(where, name, profile) for key, where, name, profile, _ in changes if key.name == 'modem.max_rate'}
 
     def change(doc):
         staged['refs'].clear()
@@ -237,6 +252,8 @@ def write_settings(toml, table, changes, also=None):
                 staged['refs'][ref] = value
                 config_file.set_nested(target, dotted, ref)
                 continue
+            if key.name == 'modem.modulation' and (where, name, profile) not in with_max:
+                _follow_standard(doc, target, where, value)
             config_file.set_nested(target, dotted, value)
         check_modems(doc, table, {name for _, where, name, _, _ in prepared if where == 'modem'})
         if staged['refs']:                             # journal, then the store, then the file names them

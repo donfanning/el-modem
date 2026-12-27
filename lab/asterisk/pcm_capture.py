@@ -249,24 +249,29 @@ class PcmCapture:
         rx_s = self._rx_bytes / 2 / SAMPLE_RATE
         tx_s = self._tx_bytes / 2 / SAMPLE_RATE
         skew = (self._tx_t0 - self._rx_t0) if (self._rx_t0 and self._tx_t0) else None
-        with open(f"{self.stem}.txt", "a") as fh:
-            fh.write(f"recording_mode {'async' if self._async else 'sync'}\n"
-                     f"capture_error {self._failure or 'none'}\n"
-                     f"queue_peak {self._queue_peak}\n")
-            fh.write(f"rx_seconds {rx_s:.2f}\ntx_seconds {tx_s:.2f}\n"
-                     f"truncated {self.truncated}\nwall_seconds {time.time() - self._started:.2f}\n")
-            # To line up an index in one .raw against an index in the other, add this skew to the
-            # tx index: tx_index_in_rx_time = tx_index + skew. Written whether or not it is known,
-            # so a reader can tell "no skew" from "skew unmeasured".
-            fh.write("rx_t0_monotonic {}\n"
-                     "tx_t0_monotonic {}\n"
-                     "tx_minus_rx_origin_s {}\n".format(
-                         f"{self._rx_t0:.6f}" if self._rx_t0 else "unknown",
-                         f"{self._tx_t0:.6f}" if self._tx_t0 else "unknown",
-                         f"{skew:+.4f}" if skew is not None else "unknown"))
+        try:
+            with open(f"{self.stem}.txt", "a") as fh:
+                fh.write(f"recording_mode {'async' if self._async else 'sync'}\n"
+                         f"capture_error {self._failure or 'none'}\n"
+                         f"queue_peak {self._queue_peak}\n")
+                fh.write(f"rx_seconds {rx_s:.2f}\ntx_seconds {tx_s:.2f}\n"
+                         f"truncated {self.truncated}\nwall_seconds {time.time() - self._started:.2f}\n")
+                # To line up an index in one .raw against an index in the other, add this skew to the
+                # tx index: tx_index_in_rx_time = tx_index + skew. Written whether or not it is known,
+                # so a reader can tell "no skew" from "skew unmeasured".
+                fh.write("rx_t0_monotonic {}\n"
+                         "tx_t0_monotonic {}\n"
+                         "tx_minus_rx_origin_s {}\n".format(
+                             f"{self._rx_t0:.6f}" if self._rx_t0 else "unknown",
+                             f"{self._tx_t0:.6f}" if self._tx_t0 else "unknown",
+                             f"{skew:+.4f}" if skew is not None else "unknown"))
+        except OSError as exc:
+            # The audio is what matters, and the call report still goes out: it names this error (report()).
+            self._failure = '; '.join(filter(None, (self._failure, f'recording note not written: {exc}')))
         print(f"[capture] {self.stem} rx={rx_s:.1f}s tx={tx_s:.1f}s"
               f"{' TRUNCATED' if self.truncated else ''}"
-              f"{'' if skew is None else f' tx-rx origin {skew:+.3f}s'}", flush=True)
+              f"{'' if skew is None else f' tx-rx origin {skew:+.3f}s'}"
+              f"{f' ERROR {self._failure}' if self._failure else ''}", flush=True)
 
 
 def capture_from_env(label: str, note: str = "") -> PcmCapture | None:

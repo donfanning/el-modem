@@ -40,13 +40,19 @@ DEFAULT_N401, DEFAULT_K = 128, 15
 MAX_K = 127                     # V.42 9.2.4: k is negotiable for each direction; modulo 128 allows 127 outstanding
 
 
+# An acknowledgement takes longer than the line's round trip: both receivers run behind the line, and the answer waits
+# for the frame being sent. 0.375 s of line took 0.53 to 0.63 s between paired modems, 0.63 s took 0.81 (2026-12-24).
+ACK_DELAY = 1.5
+
+
 def window_for(bit_rate, rtt_seconds, n401: int = DEFAULT_N401) -> int:
-    """The window that keeps one direction busy for a round trip: the octets the line carries in that time, in frames
-    of n401, and the frame each way being sent. A long-delay call (0.6 s through two VoIP legs, 2026-12-16) needs more
-    than the default 15 x 128 octets in flight; never less than the default, which every peer can select."""
+    """The window that keeps one direction busy until an acknowledgement comes: the octets the line carries in that
+    time, in frames of n401, and the frame each way being sent. A long-delay call (0.6 s through two VoIP legs,
+    2026-12-16) needs more than the default 15 x 128 octets in flight; never less than the default, which every peer
+    can select. Too large costs nothing: what is in flight, and sent again after a loss, is what the line holds."""
     if not rtt_seconds or not bit_rate or rtt_seconds <= 0 or bit_rate <= 0:
         return DEFAULT_K
-    return max(DEFAULT_K, min(MAX_K, math.ceil(bit_rate / 8 * rtt_seconds / n401) + 2))
+    return max(DEFAULT_K, min(MAX_K, math.ceil(ACK_DELAY * bit_rate / 8 * rtt_seconds / n401) + 2))
 
 
 def _between(own: int, request: int) -> int:
@@ -363,7 +369,7 @@ class V42Link:
                  receive_frame_size: int | None = None, receive_window: int | None = None,
                  xid_fallback: bool | None = None, t403: float | None = 60.0,
                  default_parameters: bool | None = None, rtt_hint: float | None = None,
-                 receive_bit_rate: int | None = None):
+                 receive_bit_rate: int | None = None, top_rate: int | None = None):
         # Zero is the internal "use V.42 default" sentinel. Explicit values
         # must be valid protocol parameters; silently retaining a negative
         # value eventually produces an invalid XID or broken frame limits.
@@ -425,13 +431,15 @@ class V42Link:
                         min((receive_frame_size if receive_frame_size is not None else frame_size)
                             or DEFAULT_N401, DEFAULT_N401))
         # Without a setting, the window offered for each direction covers the measured round trip at that direction's
-        # rate (rtt_hint: the training's measurement). A peer may still select the default.
+        # rate (rtt_hint: the training's measurement), or at ``top_rate`` where the rate can still rise to that: k is
+        # agreed once. A peer may still select the default.
+        top = top_rate or 0
         self.tx_k = (DEFAULT_K if self._default_parameters
-                     else min(window, MAX_K) if window else window_for(bit_rate, rtt_hint, self.tx_n401))
+                     else min(window, MAX_K) if window else window_for(max(bit_rate, top), rtt_hint, self.tx_n401))
         rx_window = receive_window if receive_window is not None else window
         self.rx_k = (DEFAULT_K if self._default_parameters
                      else min(rx_window, MAX_K) if rx_window
-                     else window_for(receive_bit_rate or bit_rate, rtt_hint, self.rx_n401))
+                     else window_for(max(receive_bit_rate or bit_rate, top), rtt_hint, self.rx_n401))
         self.stats['default_establishment'] = 0
         # Whether an XID exchange has set k. The window offered is only an offer: a link established by SABME alone
         # runs at the default (9.2.4), whatever we would have asked for.

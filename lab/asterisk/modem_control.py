@@ -68,7 +68,7 @@ class WorkerControl:
                 elif action=='hangup':
                     dce._execute('ATH0'); dce.notify_call_progress('NO CARRIER'); value='hung up'
                 elif action=='answer':
-                    if not dce._answer_incoming(): raise ValueError('no call is ringing')
+                    if dce._answer_incoming() is False: raise ValueError('no call is ringing')
                     value='answering'
                 elif action=='dial':
                     # A test or quick call from the dashboard: only while no terminal program holds the port and the

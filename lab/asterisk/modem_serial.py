@@ -17,7 +17,19 @@ from serial_port import PtySerial, TcpSerial
 
 
 def default_backend():
+    """What a saved modem that names no port type uses. Fixed, so its port cannot change from one start to the next."""
     return 'driver' if sys.platform.startswith('linux') else 'tcp' if sys.platform=='win32' else 'pty'
+
+
+def driver_available():
+    """The serialsim driver (Linux, installed separately) is loaded and this user may use it."""
+    return sys.platform.startswith('linux') and os.access('/dev/ttyPipe',os.R_OK|os.W_OK)
+
+
+def new_backend():
+    """What a new modem gets: the default, but TCP on a Linux without the driver, which most do not have."""
+    backend=default_backend()
+    return 'tcp' if backend=='driver' and not driver_available() else backend
 
 
 # Pinned serialsim UAPI plus EL-MODEM prerequisite-driver open-count extension.
@@ -29,6 +41,7 @@ GET_OPEN=0x800454ec
 
 class DriverSerial:
     supports_modem_control = True
+    terminal_kind = "COM"
     def __init__(self, link):
         if not sys.platform.startswith("linux"):raise ValueError("serialsim driver backend requires Linux; choose PTY/TCP")
         self.allocator=os.open('/dev/ttyPipe',os.O_RDWR|os.O_CLOEXEC)

@@ -143,6 +143,7 @@ class TimingTraceTests(unittest.TestCase):
             release.set()
             packet,_=sink.recvfrom(2048)
             self.assertEqual(len(packet),172)
+            sink.recvfrom(2048)                 # the first packet is recorded after it is sent, before the second
             metrics=session.realtime.report()['measurements']
             self.assertGreater(metrics['startup_sender_lateness_seconds']['maximum'],.04)
             event=session.timing_trace.report()['events']['sender_late']['first']

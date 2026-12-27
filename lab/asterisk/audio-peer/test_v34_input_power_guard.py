@@ -199,4 +199,102 @@ class InputPowerGuardTests(unittest.TestCase):
         self.assertEqual(guard.reference,ref)
 
 
+class DataPowerTests(unittest.TestCase):
+    """Training arrives at an even power, data does not: the band must not take the dips of normal data for a loss."""
+    MINUTE=60*3429
+
+    def guard(self,window):
+        guard=InputPowerGuard('silence');guard.use_edge_band(window)
+        for e in ([1.,.97,1.03,.98,1.02] if window<20 else [1.,.9,1.05,.95,1.03])*7:guard.observe_training(e*window)
+        guard.arm();self.band=guard.ENTER_RATIO,guard.EXIT_RATIO;guard.begin_data()
+        return guard
+
+    def data(self,window,symbols,seed=1):
+        """The power in the equalizer's window at each symbol, spread as in paired calls at 14400 to 33600: a variance
+        of .30 for a symbol of the short window, .25 at most of the long one."""
+        a=(3*(.30 if window<20 else .25))**.5
+        return np.convolve(1+a*(2*np.random.default_rng(seed).random(symbols+window)-1),np.ones(window),'valid')[:symbols]
+
+    def holds(self,guard,energies):
+        before=guard.events
+        for e in energies:guard.hold(float(e))
+        return guard.events-before
+
+    def test_normal_data_is_not_taken_for_a_loss(self):
+        for window in (12,26):
+            for seed in (1,2,3):
+                with self.subTest(window=window,seed=seed):
+                    guard=self.guard(window)
+                    self.assertEqual((self.holds(guard,self.data(window,5*self.MINUTE,seed)),guard.rereferences),(0,0))
+
+    def test_a_window_long_enough_keeps_the_band_of_the_training(self):
+        guard=self.guard(26);self.assertEqual((guard.ENTER_RATIO,guard.EXIT_RATIO),self.band)
+        self.holds(guard,self.data(26,self.MINUTE))
+        self.assertEqual((guard.ENTER_RATIO,guard.EXIT_RATIO),self.band)
+
+    def test_a_loss_in_data_is_held_until_the_window_is_full_again(self):
+        for window in (12,26):
+            with self.subTest(window=window):
+                guard=self.guard(window);self.holds(guard,self.data(window,self.MINUTE));events=guard.events
+                power=2*np.random.default_rng(7).random(900);power[400:469]=0.          # 20 ms
+                held=[guard.hold(float(e)) for e in np.convolve(power,np.ones(window),'valid')]
+                self.assertEqual((guard.events-events,guard.rereferences,held[-1]),(1,0,False))
+                start,end=held.index(True),len(held)-held[::-1].index(True)
+                self.assertLess(start,400)                                  # held[400] is the first of silence only
+                self.assertGreaterEqual(end,469)                            # held[469] the first without any
+                self.assertLess(end,469+3*window)
+
+    def test_a_hold_ends_with_the_loss_not_with_a_run_of_loud_data(self):
+        # with the level the training asks for, one gap in four passed for a new level as well
+        for seed in range(20):
+            guard=self.guard(12);self.holds(guard,self.data(12,20000,seed))
+            for e in [1e-6]*70:guard.hold(e)
+            x=iter(self.data(12,2000,seed+100));n=0                         # full windows from here on
+            while guard.hold(float(next(x))):n+=1
+            self.assertLessEqual(n,12);self.assertEqual(guard.rereferences,0)
+
+    def test_a_new_level_is_learned_afresh(self):
+        guard=self.guard(12);self.holds(guard,self.data(12,self.MINUTE))
+        x=.15*self.data(12,self.MINUTE,2)
+        self.holds(guard,x[:3429]);self.assertEqual(guard.rereferences,1)
+        self.assertEqual(self.holds(guard,x[3429:3*3429]),0)
+        self.assertGreater(guard.ENTER_RATIO,.1)                            # and not open to anything short of silence
+
+    def test_the_band_follows_a_level_that_falls_slowly(self):
+        guard=self.guard(12);x=self.data(12,2*self.MINUTE)
+        x*=np.interp(np.arange(len(x)),[self.MINUTE/6,self.MINUTE],[1.,.3])
+        self.assertEqual((self.holds(guard,x),guard.rereferences),(0,0))
+        self.assertTrue(guard.hold(.02*12))
+
+    def test_loud_clicks_do_not_open_the_band(self):
+        guard=self.guard(12);x=self.data(12,self.MINUTE)
+        for at in np.random.default_rng(3).integers(0,len(x),120):x[at:at+12]+=12*500.   # two a second
+        self.holds(guard,x)
+        self.assertGreater(guard.ENTER_RATIO,.1)
+
+    def test_the_band_is_as_wide_as_the_data_needs_and_starts_afresh_with_each_data_phase(self):
+        guard=self.guard(12);first=guard.ENTER_RATIO,guard.EXIT_RATIO
+        self.assertLess(first[0],self.band[0])
+        guard=self.guard(12);self.holds(guard,12+.5*(self.data(12,self.MINUTE)-12))     # half the spread
+        self.assertGreater(guard.ENTER_RATIO,first[0]+.1);self.assertLessEqual(guard.ENTER_RATIO,self.band[0])
+        guard.begin_data();self.assertEqual((guard.ENTER_RATIO,guard.EXIT_RATIO),first)
+
+    def test_a_guard_without_the_band_is_left_alone(self):
+        guard=InputPowerGuard('silence')
+        for _ in range(64):guard.observe_training(12.)
+        guard.arm();guard.begin_data()
+        self.assertEqual((self.holds(guard,self.data(12,self.MINUTE)),guard.ENTER_RATIO,guard.EXIT_RATIO),(0,1e-4,4e-4))
+
+    def test_the_receiver_learns_from_its_data(self):
+        R=Phase3Rx(3200,1800,'answer');R._span=12;R.lag=0;R.delay=0
+        R.taps=np.zeros(24,complex);R.taps[12]=1;R._z=np.ones(2000,complex)
+        eq=SymbolEq(R,0);eq._input_guard=guard=InputPowerGuard('silence');guard.use_edge_band(12)
+        eq.window=lambda k:np.ones(24,complex)
+        for _ in range(1024):eq.step(decide=lambda y:y)
+        eq.begin_data_tracking(False);first=guard.ENTER_RATIO;self.assertLess(first,.5*guard.edge_floor)
+        x=self.data(12,3*3429);eq.window=lambda k:np.full(24,(x[k-1024]/12)**.5+0j)
+        for _ in range(3*3429):eq.step(decide=lambda y:y)
+        self.assertNotEqual(guard.ENTER_RATIO,first)
+
+
 if __name__=='__main__':unittest.main()

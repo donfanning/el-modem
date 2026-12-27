@@ -996,6 +996,55 @@ class DetectionWindowTests(unittest.TestCase):
         with patch.dict(os.environ, {"V42_DETECT_EXTRA_S": "0"}):
             self.assertEqual(modem.v42_detect_extra_seconds, 0.0)
 
+    def test_every_link_of_a_call_knows_its_round_trip_and_top_rate(self):
+        from v42_lapm import window_for
+        engine = BitEngine()
+        engine.v42_rtt_hint_seconds, engine.v42_top_rate = .6, 33600
+        engine.start_v42(True, rate=9600)
+        first = engine._v42
+        engine._v42_restart_link(calling=True)
+        self.assertIsNot(engine._v42, first)
+        for link in (first, engine._v42):
+            self.assertEqual((link.tx_k, link.rx_k, link._srtt), (window_for(33600, .6),) * 2 + (.6 * 9600,))
+
+    def test_a_link_without_xid_is_replaced_by_one_without_xid(self):
+        # for numbers whose far end is known to take no XID: SABME at once, and the standard's parameters
+        def compatible_adp(engine):
+            for _ in range(ADP_ARM_BITS - 1):
+                engine.v42_tx_bit()
+            engine.v42_rx_bits([0, 0])
+            for _ in range(83 - ADP_ARM_BITS):
+                engine.v42_tx_bit()
+            engine.v42_rx_bits(self.adp_bits(8))
+
+        def restart(engine):
+            engine._v42_recovery_deadline = time.monotonic() + 60
+            engine._v42_restart_link(calling=True)
+
+        for name, replace in (("restart", restart), ("compatible ADP", compatible_adp)):
+            for defaults in (True, False):
+                with self.subTest(name, defaults=defaults):
+                    engine = BitEngine(rate=24000)
+                    engine.v42_rtt_hint_seconds, engine.v42_top_rate = .45, 33600
+                    engine.start_v42(True, rate=24000, default_parameters=defaults)
+                    first = engine._v42
+                    replace(engine)
+                    link = engine._v42
+                    self.assertIsNot(link, first)
+                    for _ in range(800):
+                        engine.v42_tx_bit()
+                    self.assertEqual((link._sabme_sent, bool(link._xid_sent)), (defaults, not defaults))
+                    self.assertEqual((link.tx_k, link.rx_k) == (15, 15), defaults)
+
+    def test_the_v34_engines_can_rise_to_what_they_were_configured_for(self):
+        from v34_answer_modem import V34AnswerModem
+        from v34_modem import V34Modem
+        for role in (V34Modem, V34AnswerModem):
+            with self.subTest(role.__name__):
+                modem = role(data_rate=33600)
+                modem.bit_rate = 24000
+                self.assertEqual(modem.v42_top_rate, 33600)
+
 
 class PeerFlagFillTests(unittest.TestCase):
     """2026-11-22: a Patton 3120 idled in V.42 flags while our XIDs never reached it; the establish deadline then

@@ -24,6 +24,7 @@ import v92_ja
 import v92_phase3_exchange as p3x
 import v92_phase4_controller as p4c
 import v92_renegotiation as renegotiation
+from v90_cp import downstream_rate
 from v90_lapm import V90LapmLink
 from v92_phase3_rx import (PatternTracker, TX_DELAY_BANK, TX_DELAY_BULK,
                            TX_DELAY_HISTORY, TX_DELAY_PHASES, TX_DELAY_TAPS)
@@ -200,6 +201,12 @@ def _stable_data_seconds() -> float:
     from v34_retrain_budget import RetrainBudget
     return float(RetrainBudget().stable_seconds)
 
+# What our Ja offers (V.92 Table 20): every step to 40000. Calls to a real server carried data at steps from 26667 to
+# 40000, and at 44000 it never entered data (4 calls, 2026-11). The digital modem makes the choice, and that server
+# ignores this list.
+UPSTREAM_RATES = tuple(24000 + step * 8000 / 6 for step in range(13))
+
+
 class V92AnalogueSession:
     # V.92 9.5.2.1.10 (zero-length DIL): after Ri we send CPt until R-bar-i acknowledges it. Astound acknowledges
     # after 6 CPt frames (about 0.75 s), but twice held Ri through ours and gave up after 6 s (2026-11-19, calls
@@ -241,7 +248,7 @@ class V92AnalogueSession:
         self._upstream_options = {"trn2u_noise": float(trn2u_noise), "pad_aware_upstream": bool(pad_aware_upstream),
                                   "upstream_landing_margin": float(upstream_landing_margin)}
         descriptor = v92_ja.build_ja_descriptor(N=len(dil_ucodes), Ucodes=list(dil_ucodes),
-                                                upstream_rates=(28000.0, 32000.0, 36000.0))
+                                                upstream_rates=UPSTREAM_RATES)
         cpt_bits = v92_cp.build_cpu(kind=v92_cp.CPT, drn=2, constellations=_masks(),
                                     interval_sets=(0, 1, 2, 3, 4, 5), alaw=(law == "pcma"))
         self._p3 = p3x.AnalogueSide(
@@ -668,7 +675,7 @@ class V92AnalogueSession:
         return {
             "stage": self.stage,
             "downstream_drn": drn,
-            "downstream_bps": round((drn + 20) * 8000 / 6),
+            "downstream_bps": downstream_rate(drn),
             "upstream_bps": None if not peer_cp else peer_cp.get("rate"),
             "rate_renegotiations": sum(1 for name, _ in self.events if name == "v92-rate-renegotiated"),
             "delay_steps": delay_steps(self),
@@ -988,7 +995,7 @@ class V92AnalogueSession:
                     compression=self._v42bis_compression,
                     compression_recovery=self._v42_compression_recovery,
                     rtt_seconds=(self.round_trip_samples / 8000) if self.round_trip_samples else None,
-                    receive_rate=round((int(self._drn_down) + 20) * 8000 / 6))
+                    receive_rate=downstream_rate(self._drn_down))
             if self._queued:
                 self.lapm.feed_bytes(bytes(self._queued))
                 self._queued.clear()

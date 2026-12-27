@@ -9,13 +9,13 @@ on:
         type: boolean
         default: true
       candidate_recipient:
-        description: Optional age public recipient for encrypted local review archives
+        description: age public recipient that keeps the candidates, encrypted (a release needs it)
         type: string
         default: ''
       candidate_version:
-        description: Candidate version (for example 1.0.1 or 1.1.0-rc1)
+        description: Candidate version (for example 1.1.0 or 1.2.0-rc1)
         type: string
-        default: '1.0.1'
+        default: '1.1.0'
 permissions:
   contents: read
 jobs:
@@ -34,6 +34,8 @@ jobs:
           python -m unittest discover -s packaging -p test_python_component_notices.py
           python -m unittest discover -s packaging -p test_runtime_requirements.py
           python -m unittest discover -s packaging -p test_audit_windows_install.py
+          python -m unittest discover -s packaging -p test_release_gate.py
+          python -m unittest discover -s packaging -p test_build_source_pack.py
       - name: Reconstruct pinned MS-PL Windows driver sources (no WDK build)
         run: python packaging/windows-driver/prepare_source.py "$RUNNER_TEMP/el-modem-driver-source"
       - name: Source and settings tests without private fixtures or calls
@@ -70,6 +72,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Candidates to keep carry the program's own version
+        if: inputs.candidate_recipient != ''
+        shell: bash
+        env:
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+        run: python3 packaging/release_gate.py version "$CANDIDATE_VERSION"
       - id: plan
         shell: bash
         env:
@@ -88,8 +96,8 @@ jobs:
               if [ "$REF" = refs/heads/main ]; then targets="$all"; fi ;;
             pull_request)
               changed="$(git diff --name-only "origin/$BASE_REF...HEAD")"
-              if printf '%s\n' "$changed" | grep -qvE '^(docs/|[^/]*\.md$)'; then targets="$pr"; fi
-              if printf '%s\n' "$changed" | grep -qE '^(packaging/|native/|\.github/)|tui|desktop|version'; then
+              if grep -qvE '^(docs/|[^/]*\.md$)' <<< "$changed"; then targets="$pr"; fi
+              if grep -qE '^(packaging/|native/|\.github/)|tui|desktop|version' <<< "$changed"; then
                 targets="$all"
               fi ;;
           esac
@@ -244,14 +252,36 @@ jobs:
           $setup = (Get-ChildItem build/installer -Filter '*-setup.exe').FullName
           python packaging/candidate_transport.py $setup "encrypted-candidates/el-modem-$env:CANDIDATE_VERSION-windows-x86_64-setup.exe.age"
       - name: Retain encrypted candidates only
+        id: encrypted
         if: inputs.candidate_recipient != '' && success()
         uses: actions/upload-artifact@v4
         with:
-          name: encrypted-candidate-${{ matrix.target }}
+          name: encrypted-candidate-${{ matrix.target }}-attempt-${{ github.run_attempt }}
           path: encrypted-candidates/
           if-no-files-found: error
           retention-days: 3
       # No plaintext binaries uploaded while review is open. Private identity stays local.
+      - name: Receipt for the retained candidate (hashes only; the release gate reads it)
+        if: inputs.candidate_recipient != '' && success()
+        shell: bash
+        env:
+          CANDIDATE_TARGET: ${{ matrix.target }}
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+          ARTIFACT_ID: ${{ steps.encrypted.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.encrypted.outputs.artifact-digest }}
+        run: |
+          python packaging/release_gate.py record "build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip" encrypted-candidates candidate-receipt/receipt.json \
+            --version "$CANDIDATE_VERSION" --target "$CANDIDATE_TARGET" --revision "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
+      - name: Retain the receipt
+        if: inputs.candidate_recipient != '' && success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-receipt-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: candidate-receipt/
+          if-no-files-found: error
+          retention-days: 90
   # The one native status branch protection should require: green when the planned candidates passed or the
   # plan built none (a docs-only PR), so a skipped matrix never leaves a required check waiting.
   native-gate:
@@ -267,8 +297,11 @@ jobs:
           echo "native-plan: $PLAN, native-candidates: $NATIVE"
           [ "$PLAN" = success ] || exit 1
           case "$NATIVE" in success|skipped) exit 0 ;; *) exit 1 ;; esac
-  # Releases are promoted, not rebuilt: a version tag is accepted only on a main commit whose full native run
-  # (all four candidates) already passed. Its candidates are the ones to publish, checked by SHA-256.
+  # Releases are promoted, not rebuilt: a version tag is accepted only on a main commit for which one dispatched
+  # run built, tested and kept all four candidates of exactly this version (packaging/release_gate.py). A run
+  # without a candidate_recipient keeps nothing and does not count, nor does one whose encrypted candidates have
+  # expired, so tag within their retention-days. This job cannot decrypt them: before publishing, the files must
+  # also pass  python packaging/release_gate.py files release-receipt.json DIR  with this job's release-receipt.
   release-gate:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
@@ -282,20 +315,15 @@ jobs:
       - name: The tagged commit is on main
         shell: bash
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - name: A full native run already passed for this commit
+      - name: One run built and kept every candidate of this version
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=50" \
-            --jq '.workflow_runs[] | select(.event == "workflow_dispatch" or (.event == "push" and .head_branch == "main")) | .id')"
-          for run in $runs; do
-            passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
-              --jq '[.jobs[] | select((.name | startswith("native-candidates")) and .conclusion == "success")] | length')"
-            if [ "$passed" -ge 4 ]; then
-              echo "Promoting run $run: $passed native candidates passed for $GITHUB_SHA"
-              exit 0
-            fi
-          done
-          echo "No successful full native run (4 candidates) for $GITHUB_SHA; merge to main or dispatch a build first." >&2
-          exit 1
+          python3 packaging/release_gate.py promote release-receipt.json \
+            --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --revision "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-receipt
+          path: release-receipt.json
+          if-no-files-found: error

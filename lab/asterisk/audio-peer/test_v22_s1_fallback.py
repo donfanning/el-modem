@@ -124,6 +124,182 @@ class V22bisFarEndRetrainTests(unittest.TestCase):
         self.assertEqual(bytes(got), b"after the retrain\r\n")
 
 
+class StartAt1200Tests(unittest.TestCase):
+    """A start with 2400 on offer where the far end does not go there, or has gone without us (Stellar Darkness,
+    2026-12-26: we missed its S1, took it for a 1200 modem, let every S1 it repeated pass and never gave a CONNECT)."""
+
+    def modems(self, caller="v22bis", answerer="v22bis"):
+        return [v22.V22Modem(calling, 2400 if profile == "v22bis" else 1200, min_rate=1200, profile=profile)
+                for calling, profile in ((True, caller), (False, answerer))]
+
+    def run_losing(self, caller, answerer, seconds, lost=()):
+        """``lost``: (who does not hear it, from, to), in seconds."""
+        for blk in range(int(seconds * 50)):
+            heard = {caller: answerer.tx_samples(160), answerer: caller.tx_samples(160)}
+            for modem, samples in heard.items():
+                x = np.asarray(samples, dtype="<i2")
+                if any(who is modem and start <= blk / 50 < end for who, start, end in lost):
+                    x = x * 0
+                modem.feed_pcm(x.tobytes())
+
+    def test_a_1200_modem_gets_its_connect_from_either_side(self):
+        for profiles in (("v22bis", "v22"), ("v22", "v22bis")):
+            with self.subTest(profiles=profiles):
+                caller, answerer = self.modems(*profiles)
+                self.run_losing(caller, answerer, 3)
+                self.assertEqual([m.is_settled() for m in (caller, answerer)], [True, True])
+                self.assertEqual([m.bit_rate for m in (caller, answerer)], [1200, 1200])
+                self.assertNotIn("RETRAIN_STARTED", [e[0] for e in caller.events + answerer.events])
+                caller.feed_bytes(b"to the answerer"), answerer.feed_bytes(b"to the caller")
+                got = {caller: b"", answerer: b""}
+                for _ in range(50):
+                    c, a = caller.tx_samples(160), answerer.tx_samples(160)
+                    got[answerer] += answerer.feed_pcm(np.asarray(c, dtype="<i2").tobytes())
+                    got[caller] += caller.feed_pcm(np.asarray(a, dtype="<i2").tobytes())
+                self.assertEqual((got[caller], got[answerer]), (b"to the caller", b"to the answerer"))
+
+    def test_s1_is_heard_from_any_timing_a_tone_has_left(self):
+        for quarter in range(4):
+            with self.subTest(quarter=quarter):
+                caller, answerer = self.modems()
+                moved = False
+                for blk in range(3 * 50):
+                    c, a = caller.tx_samples(160), answerer.tx_samples(160)
+                    if answerer._tx_mode == "s1" and not moved:
+                        caller._rb.t_next += quarter * v22.T / 4        # unscrambled ones have no symbol timing to hold on to
+                        moved = True
+                    answerer.feed_pcm(np.asarray(c, dtype="<i2").tobytes())
+                    caller.feed_pcm(np.asarray(a, dtype="<i2").tobytes())
+                self.assertTrue(moved and caller.is_settled() and answerer.is_settled())
+                self.assertEqual(caller.bit_rate, 2400)
+                self.assertNotIn("RETRAIN_STARTED", [e[0] for e in caller.events + answerer.events])
+
+    def test_a_side_alone_at_2400_asks_again(self):
+        """The other missed its S1, trained at 1200, and must neither settle there nor pass the next S1 by."""
+        caller, answerer = self.modems()
+        self.run_losing(caller, answerer, 2, [(caller, 0.74, 0.88)])
+        self.assertEqual((caller.connected, caller.bit_rate, caller.is_settled()), (True, 1200, False))
+        self.run_losing(caller, answerer, 3)
+        self.assertIn("RETRAIN_STARTED", [e[0] for e in answerer.events])
+        self.assertEqual([(m.is_settled(), m.bit_rate) for m in (caller, answerer)], [(True, 2400)] * 2)
+
+    def connected_at_1200(self, calling):
+        ours = v22.V22Modem(calling, 2400, min_rate=1200, profile="v22bis")
+        far = v22.V22Modem(not calling, 1200, min_rate=1200, profile="v22")
+        return ours, far
+
+    def heard_by(self, ours, far, blocks, gain=1.0):
+        got = b""
+        for _ in range(blocks):
+            x, y = np.asarray(far.tx_samples(160)) * gain, ours.tx_samples(160)
+            far.feed_pcm(np.asarray(y, dtype="<i2").tobytes())
+            got += ours.feed_pcm(x.astype("<i2").tobytes())
+        return got
+
+    def test_data_that_looks_like_s1_is_data(self):
+        """Codex on d70a95c2: these octets leave the scrambler as 12 symbols of S1."""
+        for calling, blocks, octets in ((True, 200, "1000780733"), (False, 220, "0200a81c33")):
+            with self.subTest(calling=calling):
+                ours, far = self.connected_at_1200(calling)
+                self.heard_by(ours, far, blocks)
+                self.assertTrue(ours.is_settled())
+                far.feed_bytes(bytes.fromhex(octets) + b"hello world")
+                self.assertEqual(self.heard_by(ours, far, 100), bytes.fromhex(octets) + b"hello world")
+                self.assertNotIn("RETRAIN_STARTED", [e[0] for e in ours.events])
+
+    def test_a_step_in_level_does_not_sound_like_2400(self):
+        for calling in (True, False):
+            for blocks in range(70, 110, 5):
+                for gain in (0.1, 0.4, 2.0):
+                    with self.subTest(calling=calling, blocks=blocks, gain=gain):
+                        ours, far = self.connected_at_1200(calling)
+                        self.heard_by(ours, far, blocks)
+                        self.heard_by(ours, far, 100, gain)
+                        self.assertTrue(ours.is_settled())
+                        far.feed_bytes(b"hello world")
+                        self.assertEqual(self.heard_by(ours, far, 50, gain), b"hello world")
+                        self.assertNotIn("RETRAIN_STARTED", [e[0] for e in ours.events])
+
+    def test_the_first_data_may_look_like_s1_too(self):
+        """Codex on 2d1ddd24: sent the moment the far end could, before we were settled."""
+        ours, far = self.connected_at_1200(True)
+        got = b""
+        while not far.dte_transmit_ready:
+            got += self.heard_by(ours, far, 1)
+        far.feed_bytes(bytes.fromhex("3100f8da33"))
+        got += self.heard_by(ours, far, 60)
+        far.feed_bytes(b"hello world")
+        self.assertEqual(got + self.heard_by(ours, far, 60), bytes.fromhex("3100f8da33") + b"hello world")
+        self.assertTrue(ours.is_settled())
+
+    def test_a_swinging_level_does_not_sound_like_2400(self):
+        """Codex on 2d1ddd24, 10 Hz between a quarter and all of it: its symbols have every size, but one angle."""
+        for low in (0.25, 0.1):
+            with self.subTest(low=low):
+                ours, far = self.connected_at_1200(True)
+                self.heard_by(ours, far, 92)
+                for block in range(92, 108):
+                    n = np.arange(160) + 160 * block
+                    self.heard_by(ours, far, 1, (1 + low) / 2 + (1 - low) / 2 * np.cos(2 * np.pi * 10 * n / 8000))
+                self.heard_by(ours, far, 30)
+                far.feed_bytes(b"hello world")
+                self.assertEqual(self.heard_by(ours, far, 60), b"hello world")
+                self.assertTrue(ours.is_settled())
+                self.assertNotIn("RETRAIN_STARTED", [e[0] for e in ours.events])
+
+    def test_an_echo_that_passes_does_not_sound_like_2400(self):
+        """Codex on e5a882e2: 5 or 10 ms at 0.45 puts 1200 on more points, and on more angles."""
+        for calling in (True, False):
+            for late in (40, 80):
+                with self.subTest(calling=calling, late=late):
+                    ours, far = self.connected_at_1200(calling)
+                    self.heard_by(ours, far, 70)
+                    last, got = np.zeros(160), b""
+                    for block in range(120):
+                        x, y = np.asarray(far.tx_samples(160), dtype=float), ours.tx_samples(160)
+                        echo, last = np.concatenate([last, x])[160 - late:320 - late], x
+                        far.feed_pcm(np.asarray(y, dtype="<i2").tobytes())
+                        got += ours.feed_pcm((x + 0.45 * echo * (block < 40)).astype("<i2").tobytes())
+                        if block == 50:
+                            far.feed_bytes(b"hello world")
+                    self.assertEqual(got, b"hello world")
+                    self.assertTrue(ours.is_settled())
+                    self.assertNotIn("RETRAIN_STARTED", [e[0] for e in ours.events])
+
+    def test_a_far_end_that_never_answers_our_s1_keeps_1200(self):
+        ours, far = self.connected_at_1200(True)
+        self.heard_by(ours, far, 200)
+        ours._start_retrain()
+        self.heard_by(ours, far, 150)
+        self.assertEqual([e[0] for e in ours.events][-2:], ["RETRAIN_ENDED_AT_1200", "TRAINING_SUCCEEDED"])
+        self.assertTrue(ours.is_settled())
+        far.feed_bytes(b"hello world")
+        self.assertEqual(self.heard_by(ours, far, 60), b"hello world")
+
+    def test_a_long_round_trip_is_waited_for(self):
+        """1.5 s each way. The second time the caller misses the first S1 as well: one more is asked for, and answered
+        before anybody gives up on it (Codex on 6a4f4842: both ends settled, at different rates)."""
+        for each_way in (38, 50, 75):
+            for lost in (False, True):
+                with self.subTest(each_way=each_way, lost=lost):
+                    caller, answerer = self.modems()
+                    way = {caller: [np.zeros(160)] * each_way, answerer: [np.zeros(160)] * each_way}
+                    got = {caller: b"", answerer: b""}
+                    for blk in range(16 * 50):
+                        c, a = np.asarray(caller.tx_samples(160)), np.asarray(answerer.tx_samples(160))
+                        way[answerer].append(c)
+                        way[caller].append(a * (not (lost and 37 <= blk - 2 * each_way < 44)))
+                        for modem in (caller, answerer):
+                            got[modem] += modem.feed_pcm(way[modem].pop(0).astype("<i2").tobytes())
+                        if blk == 620:
+                            self.assertEqual([(m.is_settled(), m.bit_rate) for m in (caller, answerer)], [(True, 2400)] * 2)
+                            got = {caller: b"", answerer: b""}
+                            caller.feed_bytes(b"hello"), answerer.feed_bytes(b"world")
+                    self.assertEqual((got[caller], got[answerer]), (b"world", b"hello"))
+                    asked = [[e[0] for e in m.events].count("RETRAIN_STARTED") for m in (caller, answerer)]
+                    self.assertEqual(asked, [int(lost)] * 2)
+
+
 class ChainV22ProfileTests(unittest.TestCase):
     def test_the_chain_runs_2400_as_v22bis_and_lower_rates_as_v22(self):
         from autochain import V8Chain

@@ -7,6 +7,18 @@ from v32_caller import V32_TCM_9600, rate_word
 from v32_rx import V32Rx, deframe_async, expected_trn, trellis_bytes
 
 
+class ExpectedTrnTests(unittest.TestCase):
+    def test_a_remembered_pattern_stays_right_whatever_a_caller_does_to_its_copy(self):
+        for tap in (5, 18):
+            first = expected_trn(400, tap)
+            wanted = list(first)
+            first[0] = 0j
+            first.append(0j)
+            self.assertEqual(expected_trn(400, tap), wanted)
+            self.assertEqual(expected_trn(900, tap)[:400], wanted)
+        self.assertNotEqual(expected_trn(400, 5), expected_trn(400, 18))
+
+
 class LoopbackTests(unittest.TestCase):
     def test_text_survives_8khz_audio_loopback(self):
         text = b"Hello, V.32 receiver!\r\n"

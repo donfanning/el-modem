@@ -5,9 +5,9 @@ from types import SimpleNamespace
 from modem_dce import OnlineAudioSession
 
 
-def size(rate, rtt):
+def size(rate, rtt, top=None):
     fake = SimpleNamespace(
-        _v22=SimpleNamespace(bit_rate=rate), line_speed=rate, debug=False,
+        _v22=SimpleNamespace(bit_rate=rate, v42_top_rate=top), line_speed=rate, debug=False,
         call_measurements=SimpleNamespace(rtt_upper=lambda: rtt),
         V42_N401_MIN=OnlineAudioSession.V42_N401_MIN, V42_N401_MAX=OnlineAudioSession.V42_N401_MAX,
         V42_RTT_UNMEASURED_S=OnlineAudioSession.V42_RTT_UNMEASURED_S)
@@ -27,6 +27,10 @@ class DynamicN401Tests(unittest.TestCase):
         n = size(9600, 0.3)
         self.assertGreaterEqual(15 * n * 8, 9600 * 0.3)
         self.assertLess(n, 128)
+
+    def test_frames_are_sized_for_the_rate_the_line_can_rise_to(self):
+        # Level 29, 2026-12-24: agreed at 24000 bit/s with 114 octets, received at 31200 later
+        self.assertEqual((size(24000, 0.38), size(24000, 0.38, top=33600)), (114, 128))
 
     def test_no_measurement_uses_a_typical_voip_round_trip(self):
         self.assertEqual(size(33600, None), size(33600, OnlineAudioSession.V42_RTT_UNMEASURED_S))

@@ -20,6 +20,7 @@ class CallbackBudget:
     def __init__(self):
         self.service, self.prediction, self.atomic, self.tx_service = _Cost(), _Cost(), _Cost(), _Cost()
         self.packet_seconds = None
+        self.overrun = 0.                   # time our own callbacks have run past their packets, not yet made up
         self.total_predictions = self.completed_predictions = 0
         self.active_prediction = False
         self.active_seconds = 0.
@@ -38,6 +39,10 @@ class CallbackBudget:
             self.completed_predictions += 1
             self.active_prediction = False
 
+    def callback(self, busy_seconds, packet_seconds, idle_seconds=0.):
+        """One callback for a packet of this length. Idle time before it means that no packet was waiting."""
+        self.overrun = max(0.,max(0.,self.overrun-idle_seconds)+busy_seconds-packet_seconds)
+
     def allowance(self, time_left, atomic_seconds, current_service):
         packet = self.packet_seconds
         if packet is None:
@@ -53,8 +58,8 @@ class CallbackBudget:
         atomic_reserve = (atomic_seconds if self.atomic.mean is None
                           else self.atomic.mean+4*self.atomic.deviation)
         reserve = 4*(self.service.deviation+tx_deviation)+atomic_reserve
-        capacity = max(0.,packet-service-tx_service-4*(self.service.deviation+tx_deviation))
-        headroom = max(0.,packet-service-tx_service-reserve)
+        capacity = max(0.,packet-service-tx_service-self.overrun-4*(self.service.deviation+tx_deviation))
+        headroom = max(0.,capacity-atomic_reserve)
         remaining = None
         callbacks = max(1,int(max(0.,time_left)/packet)-1)
         if self.prediction.mean is not None:
@@ -65,15 +70,19 @@ class CallbackBudget:
         # generator step to acquire a cost; no millisecond bootstrap value.
         # The peer's independently running timer is unknown. Its response
         # must not be delayed merely because our local guard has slack.
-        allowance = headroom if atomic_seconds else 0.
+        # A stall can raise the atomic reserve above the whole capacity. No
+        # reserve makes a step that long fit, and one step a packet until the
+        # estimate has decayed cost up to 0.4 s (2026-12-22), so go on in half
+        # the capacity. A further stall there is made up first (overrun).
         probing = headroom <= 0 < capacity
+        allowance = 0. if not atomic_seconds else capacity/2 if probing else headroom
         self.last = dict(mode='variance-probe' if probing else 'measured-headroom',
                          packet_seconds=packet, service_seconds=service,
                          tx_service_seconds=tx_service,tx_deviation_seconds=tx_deviation,
                          service_deviation_seconds=self.service.deviation,
                          atomic_reserve_seconds=atomic_reserve,
                          reserve_seconds=reserve, headroom_seconds=headroom,
-                         service_capacity_seconds=capacity, single_step_probe=probing,
+                         service_capacity_seconds=capacity, overrun_seconds=self.overrun,
                          remaining_work_seconds=remaining, callbacks_left=callbacks,
                          required_allowance_seconds=None if remaining is None else remaining/callbacks,
                          allowance_seconds=allowance,
@@ -102,6 +111,7 @@ class StartupWork:
         self.deferred_slices = 0
         self.callbacks = []
         self.callback_count = self.callback_rows_dropped = 0
+        self.last_callback_end = None
         self.max_callback_seconds = 0.
         self.reported = False
         self.feedback = CallbackBudget() if dynamic else None
@@ -168,8 +178,9 @@ class StartupWork:
             self.max_slice_seconds = max(self.max_slice_seconds, elapsed)
 
     def record_callback(self, preparation_seconds, callback_seconds, samples, scope):
-        if self.feedback is not None:
+        if self.feedback is not None and samples:       # without samples: a part of a callback, no measure of one
             self.feedback.service.observe(max(0.,callback_seconds-preparation_seconds))
+            self.charge(callback_seconds,samples)
         self.callback_count += 1
         self.max_callback_seconds = max(self.max_callback_seconds,callback_seconds)
         if len(self.callbacks) == 256:
@@ -185,6 +196,14 @@ class StartupWork:
                                    feedback=None if self.feedback is None else {
                                        key:self.feedback.last.get(key) for key in
                                        ('mode','headroom_seconds','remaining_work_seconds')}))
+
+    def charge(self, callback_seconds, samples):
+        """Note what a callback that has just ended took, for the following ones to make up."""
+        if self.feedback is not None:
+            end = self.clock()
+            idle = 0. if self.last_callback_end is None else max(0.,end-callback_seconds-self.last_callback_end)
+            self.feedback.callback(callback_seconds,samples/self.sample_rate,idle)
+            self.last_callback_end = end
 
     def record_tx(self, seconds, samples):
         if samples:

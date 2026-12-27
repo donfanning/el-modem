@@ -14,6 +14,7 @@ from datetime import datetime
 
 import config_file
 import config_schema
+import modem_serial
 from modem_dashboard import (AMBER, DIM, LIT, RED, TEXT, Grid, ascii_mode, cell_len, clip, frame_rows, glyphs,
                              keybar, status_line, title)
 
@@ -103,7 +104,9 @@ def factory_value(name, table):
 
 
 def backend_options(backends):
-    labels = config_schema.VALUE_LABELS['serial.backend']
+    labels = dict(config_schema.VALUE_LABELS['serial.backend'])
+    if not modem_serial.driver_available():
+        labels['driver'] += ', not available here'
     return [(b, labels.get(b, '')) for b in backends]
 
 
@@ -692,6 +695,8 @@ def main(argv=None):
 WIZARD_STEPS = ('Line', 'Account', 'Port', 'Modem', 'Test', 'Save')
 TEST_STEP = WIZARD_STEPS.index('Test')
 LINE_CHOICES = ('SIP', 'IAX2')
+PORT_HELP = {'tcp': 'TCP port', 'pty': 'pseudo-terminal', 'device': 'serial port', 'driver': 'serialsim',
+             'pipe': 'El-Modem COM port', 'com': 'another serial port'}
 # The wizard offers the error control a real line can use; \N1 (El-Modem's lab ARQ) is in the full editor only.
 WIZARD_ERROR_CONTROL = ('3', '2', '0')
 BAUDS = ('115200', '57600', '38400', '19200', '9600', '4800', '2400', '1200', '300', '230400', '460800', '921600')
@@ -728,15 +733,19 @@ class WizardState:
         own = modem.profiles.get(0, config_file.Profile()).values
         if backends is None:
             from modem_tui import serial_backend_choices
-            backends = serial_backend_choices()
-            if 'pipe' in backends and sys.platform == 'win32':
+            first = modem_serial.new_backend()
+            if sys.platform == 'win32':
                 import modem_ports                       # the driver is installed: its COM ports come first
                 if modem_ports.Driver().available():
-                    backends = ('pipe',) + tuple(b for b in backends if b != 'pipe')
+                    first = 'pipe'
+            backends = sorted(serial_backend_choices(), key=lambda b: (b != first, b == 'driver'))
         self.backends = tuple(backends)
+        saved = str(own.get('serial.backend') or '')
+        if saved == 'driver' and not modem_serial.driver_available():
+            saved = ''                                   # chosen by an earlier version, not by anyone: it cannot start
         self.answers = {
             'line': 'SIP', 'server': '', 'port': '', 'user': '', 'password': '',
-            'serial.backend': str(own.get('serial.backend') or self.backends[0]),
+            'serial.backend': saved or self.backends[0],
             'serial.device': str(own.get('serial.device') or ''), 'serial.baud': str(own.get('serial.baud') or 115200),
             'modem.modulation': 'V34', 'modem.max_rate': '33600', 'modem.error_control': '3', 's0': '1',
         }
@@ -755,8 +764,7 @@ class WizardState:
                     WizardField('password', 'Password', 'kept in the secret store, never in the file', secret=True)]
         if step == 2:
             backend = self.answers['serial.backend']
-            out = [WizardField('serial.backend', 'Port type', 'pipe: El-Modem COM port; tcp: TCP port; com: another '
-                               'serial port',
+            out = [WizardField('serial.backend', 'Port type', '; '.join(f'{b}: {PORT_HELP[b]}' for b in self.backends),
                                self.backends, required=True)]
             if backend in ('com', 'pipe', 'device'):
                 out.append(WizardField('serial.device', 'Port', 'picked from the ports this machine has',
@@ -848,6 +856,8 @@ class WizardState:
         here, not found later when the modem fails to start (or `setup add --like` copies it)."""
         from modem_supervisor import ModemSpec
         a = self.answers
+        if a['serial.backend'] == 'driver' and not modem_serial.driver_available():
+            return ['the serialsim driver is not available here; pick tcp or pty']
         try:
             ModemSpec(id=self.modem_id, name='check', serial=a['serial.backend'],
                       serial_device=a.get('serial.device', '') if a['serial.backend'] in ('com', 'pipe', 'device')
@@ -896,9 +906,7 @@ class WizardState:
             out.append((t['serial.device'], 'modem', m, 0, a['serial.device']))
         out.append((t['serial.baud'], 'modem', m, 0, a['serial.baud']))
         standard, top = a['modem.modulation'], a['modem.max_rate']
-        if standard in ('V90', 'V92') and top == '33600':
-            top = '56000'                                # still the V.34 default: PCM reaches 56000
-        elif standard not in ('V90', 'V92') and int(top) > 33600:
+        if standard not in ('V90', 'V92') and int(top) > 33600:
             top = '33600' if standard == 'V34' else '14400'
         out.append((t['modem.modulation'], 'modem', m, 0, standard))
         out.append((t['modem.max_rate'], 'modem', m, 0, top))
