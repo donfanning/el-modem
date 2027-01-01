@@ -438,6 +438,55 @@ class RetrainTriggerTests(unittest.TestCase):
         self.assertFalse(engine.retraining)
         self.assertEqual(engine.retrain_count, 0)
 
+    def test_the_first_data_block_that_does_not_decode_starts_a_retrain(self):
+        # The receiver never reads what follows, so the call stayed up and heard nothing from the caller.
+        import types
+        engine = self.engine()
+        data = types.SimpleNamespace(FAILED="failed", state="data")
+        engine._phase3 = types.SimpleNamespace(upstream_data=data, upstream=None)
+        self.assertFalse(engine._upstream_unreadable())
+        data.state = "failed"
+        self.assertTrue(engine._upstream_unreadable())
+        engine.retrain_count = engine._max_retrains
+        self.assertFalse(engine._upstream_unreadable())
+
+    def test_a_second_retrain_keeps_the_link_that_was_not_resumed_yet(self):
+        import types
+        engine = self.engine(retrain_on_failure=True)
+        link = types.SimpleNamespace(v42_lost=False, v42_mode="lapm")
+        engine._phase3 = types.SimpleNamespace(state="failed", transmit_ready=False, lapm=None, inherited_lapm=link,
+                                                _queued_dte=bytearray(b"typed first, "))
+        engine._queued_dte.extend(b"then this")
+        for _ in range(8):
+            engine.tx_g711(160, "pcmu")
+        self.assertIs(engine._retained_lapm, link)
+        self.assertEqual(engine._queued_dte, b"typed first, then this")
+
+    def test_the_limit_on_typed_bytes_counts_those_the_session_holds(self):
+        import types
+        engine = self.engine(retrain_on_failure=True)
+        engine._phase3_enable_lapm = False
+        engine._phase3 = types.SimpleNamespace(state="failed", transmit_ready=False, lapm=None,
+                                                _queued_dte=bytearray(40 * 1024))
+        with self.assertRaises(OverflowError):
+            engine.feed_bytes(bytes(40 * 1024))
+        engine.feed_bytes(bytes(24 * 1024))
+        for _ in range(8):
+            engine.tx_g711(160, "pcmu")
+        self.assertEqual(len(engine._queued_dte), engine._queue_limit)
+
+    def test_bytes_received_before_the_failure_still_reach_the_terminal(self):
+        import types
+        engine = self.engine()
+        data = types.SimpleNamespace(FAILED="failed", state="failed", failure_reason="", next_symbol=0)
+        engine._phase2.state = engine._phase2.COMPLETE
+        engine._phase3 = types.SimpleNamespace(
+            state="running", transmit_ready=False, lapm=None, upstream_data=data, upstream=None,
+            feed_pcm=lambda *a, **k: None, read_received_data=lambda: b"acknowledged")
+        context = {"packet_playout_deadline_monotonic": time.monotonic()}
+        self.assertEqual(engine.feed_g711(bytes((0xFF,)) * 160, "pcmu", context), b"acknowledged")
+        self.assertTrue(engine.retraining)
+
     def test_off_by_default(self):
         engine = self.engine()
         engine._phase3 = self.stub(state="failed")

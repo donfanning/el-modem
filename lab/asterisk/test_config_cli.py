@@ -41,6 +41,22 @@ class CliTests(Workspace):
         code, out, _ = self.run_cli('set', 'display.lamps', 'classic')
         self.assertEqual((code, config_file.load(self.toml).display['lamps']), (0, 'classic'))
 
+    def test_a_new_password_does_not_replace_one_another_profile_uses(self):
+        ref = config_file.load(self.toml).modems[0].profiles[0].values['sip.password']
+
+        def change(doc):
+            block = doc['modem'][0]
+            config_file.set_nested(block['profile_1'], 'sip.password', ref)
+            config_file.remove_nested(block, 'sip.password')
+        config_file.update(self.toml, change)
+        self.assertEqual(self.run_cli('set', 'sip.password', '--modem', 'modem-1', stdin='new\n')[0], 0)
+        self.assertEqual(self.store.get(ref), PASSWORD_1)
+
+    def test_a_password_removed_leaves_the_store(self):
+        reference = config_file.load(self.toml).modems[0].profiles[0].values['sip.password']
+        self.assertEqual(self.run_cli('unset', 'sip.password', '--modem', 'modem-1')[0], 0)
+        self.assertIsNone(self.store.get(reference))
+
     def test_the_highest_rate_follows_the_standard(self):
         def stored():
             values = config_file.load(self.toml).modems[0].profiles[0].values

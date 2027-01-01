@@ -36,9 +36,16 @@ class Path:
         return bytes(self.line.popleft() for _ in range(160))
 
 
-def modems(v92):
-    digital = dict(info0d_fields={"rate3429": 1, "v90_3429_upstream": 1},
-                   info1d_fields={"blocks": [{}, {}, {}, {}, {}, {"hi_carrier": 0}]}, tone_b_peak=900, probe_rms=450,
+UPSTREAM = {3000: 3, 3200: 4}                   # the INFO1d block of each symbol rate
+
+
+def modems(v92, upstream=None):
+    """``upstream``: the only symbol rate the digital side offers, instead of the best of them all."""
+    rates = {} if upstream is None else dict.fromkeys(("lo3000", "hi3000", "lo3200", "hi3200"), 1)
+    blocks = ([{}, {}, {}, {}, {}, {"hi_carrier": 0}] if upstream is None
+              else [{"max_rate": 14 if i == UPSTREAM[upstream] else 0} for i in range(6)])
+    digital = dict(info0d_fields={"rate3429": 1, "v90_3429_upstream": 1, **rates},
+                   info1d_fields={"blocks": blocks}, tone_b_peak=900, probe_rms=450,
                    phase3_rate_mask=65535, phase3_enable_lapm=True, v92=v92, v92_pcm_upstream=v92,
                    phase2_l2_echo_window_policy="advance-after-window")
     with open(os.path.join(HERE, "..", "profiles", "v92-pcm-upstream-analogue-caller.json")) as f:
@@ -53,13 +60,13 @@ def modems(v92):
 DATA_SECONDS = 9
 
 
-def call(v92, up_by, steps):
+def call(v92, up_by, steps, upstream=None):
     """(when both reported data, retrains, bytes received and whether they are exact, per direction).
 
     The call ends DATA_SECONDS after both reported data, or at ``up_by`` if they had not."""
     clock = [1000.0]
     with mock.patch.object(time, "monotonic", lambda: clock[0]):
-        pair = modems(v92)
+        pair = modems(v92, upstream)
         paths = [Path(2400, [s[1:] for s in steps if s[0] == way]) for way in ("down", "up")]
         rng, sent, got = random.Random(1), [bytearray(), bytearray()], [bytearray(), bytearray()]
         connected = None
@@ -92,6 +99,9 @@ def call(v92, up_by, steps):
                 fit.join(10)
             if connected is None and all(getattr(c.engine, "connected", False) for c in pair):
                 connected = at
+                if upstream is not None:
+                    baud = round(pair[0].engine._phase3.upstream.baud)
+                    assert baud == upstream, f"upstream at {baud} baud, not {upstream}"
             if connected is not None and tick % 10 == 0:
                 for source, chain in enumerate(pair):
                     if len(sent[source]) - len(got[source]) < 4000:
@@ -105,8 +115,8 @@ def call(v92, up_by, steps):
 
 
 class DelayStepTests(unittest.TestCase):
-    def check(self, v92, up_by, steps, retrains=0):
-        connected, count, received = call(v92, up_by, steps)
+    def check(self, v92, up_by, steps, retrains=0, upstream=None):
+        connected, count, received = call(v92, up_by, steps, upstream)
         self.assertIsNotNone(connected, f"no CONNECT within {up_by} s")
         self.assertEqual(count, retrains)
         for way, (size, exact) in zip(("down", "up"), received):
@@ -115,6 +125,14 @@ class DelayStepTests(unittest.TestCase):
 
     def test_v90_rides_through_steps_in_data_both_ways(self):
         self.check(False, 16, [("up", 18.0, 80), ("down", 19.0, 160), ("up", 20.0, -160), ("down", 21.0, -80)])
+
+    def test_v90_rides_through_steps_at_the_slower_upstream_symbol_rates(self):
+        # At 3000 baud every step of 10 ms looks like none to the decisions, and at 3200 like the one 5 or 7 away. The
+        # steps were only searched for at 3429: the answerer trained again, or read on and framed nothing.
+        for upstream in UPSTREAM:
+            for step in (80, -160):
+                with self.subTest(upstream=upstream, step=step):
+                    self.check(False, 16, [("up", 20.0, step)], upstream=upstream)
 
     def test_v90_rides_through_steps_before_lapm_is_up(self):
         # Without a step CONNECT comes at 15.1 s. One on the downstream moves it to 17.0: the new alignment is

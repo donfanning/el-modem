@@ -5,31 +5,47 @@ Python containers or allocate one object per observation. CPU-time sampling is
 opt-in because it adds two clock reads per measured packet.
 """
 import os
+import threading
 import time
 from array import array
+from collections import deque
 
 
 class _Samples:
-    __slots__ = ('values', 'size', 'next', 'count', 'total', 'maximum')
+    __slots__ = ('values', 'next', 'count', 'total', 'maximum')
 
     def __init__(self, capacity):
         self.values = array('d', [0.0]) * capacity
-        self.size = 0
         self.next = 0
         self.count = 0
         self.total = 0.0
         self.maximum = 0.0
 
+    @property
+    def size(self):
+        return min(self.count, len(self.values))
+
     def add(self, value):
         value = float(value)
-        self.values[self.next] = value
-        self.next = (self.next + 1) % len(self.values)
-        if self.size < len(self.values):
-            self.size += 1
+        place = self.next
+        self.values[place] = value
+        place += 1
+        self.next = place if place < len(self.values) else 0
         self.count += 1
         self.total += value
         if value > self.maximum:
             self.maximum = value
+
+    def add_all(self, values):
+        if self.next + len(values) > len(self.values):
+            for value in values:
+                self.add(value)
+            return
+        self.values[self.next:self.next + len(values)] = array('d', values)
+        self.next = (self.next + len(values)) % len(self.values)
+        self.count += len(values)
+        self.total += sum(values)
+        self.maximum = max(self.maximum, *values)
 
     def report(self):
         if not self.size:
@@ -48,10 +64,16 @@ class _Samples:
 
 
 class RealtimeStats:
+    """``add`` only notes a value; they are sorted in a batch at a time, which costs a packet far less than finding each
+    its place. Both threads of a call add: a deque keeps every value, whoever takes the batch."""
     CAPACITY = 32768
+    BATCH = 250
 
     def __init__(self, *, thread_timing=None):
-        self.values = {}
+        self._values = {}
+        self._noted = deque()
+        self._several = {names: (deque(), deque()) for names in (self.SENT, self.RECEIVED)}      # startup, data
+        self._sorting = threading.Lock()
         self.started = time.monotonic()
         self.data_started = None
         if thread_timing is None:
@@ -61,13 +83,49 @@ class RealtimeStats:
         self.thread_timing = bool(thread_timing)
 
     def add(self, name, value, *, data=False):
-        key = ('data_' if data else 'startup_') + name
-        samples = self.values.get(key)
-        if samples is None:
-            samples = self.values[key] = _Samples(self.CAPACITY)
-        samples.add(value)
+        self._noted.append((name, value, data))
         if data and self.data_started is None:
             self.data_started = time.monotonic()
+        if len(self._noted) >= self.BATCH:
+            self._sort_in()
+
+    SENT = ('sender_start_lateness_seconds', 'sender_lateness_seconds', 'tx_packet_gap_seconds', 'tx_seconds')
+    RECEIVED = ('queue_age_seconds', 'rx_seconds')
+
+    def add_all(self, names, values, data):
+        """``add`` of several at once, with ``values`` in the order of ``names`` (SENT or RECEIVED); a None is left
+        out."""
+        rows = self._several[names][1 if data else 0]
+        rows.append(values)
+        if data and self.data_started is None:
+            self.data_started = time.monotonic()
+        if len(rows) >= self.BATCH:
+            self._sort_in()
+
+    def _sort_in(self):
+        with self._sorting:
+            take, batch = self._noted.popleft, {}
+            for _ in range(len(self._noted)):
+                name, value, data = take()
+                batch.setdefault((name, bool(data)), []).append(float(value))
+            for names, both in self._several.items():
+                for data, rows in enumerate(both):
+                    take = rows.popleft
+                    for name, values in zip(names, zip(*[take() for _ in range(len(rows))])):
+                        batch.setdefault((name, bool(data)), []).extend(
+                            [v for v in values if v is not None] if None in values else values)
+            for (name, data), values in batch.items():
+                if not values:
+                    continue
+                samples = self._values.get(('data_' if data else 'startup_') + name)
+                if samples is None:
+                    samples = self._values[('data_' if data else 'startup_') + name] = _Samples(self.CAPACITY)
+                samples.add_all(values)
+
+    @property
+    def values(self):
+        self._sort_in()
+        return self._values
 
     def report(self):
         rows = {name: samples.report() for name, samples in self.values.items()}

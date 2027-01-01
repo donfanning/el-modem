@@ -483,6 +483,22 @@ class PhaseThreeExchangeTests(unittest.TestCase):
         level_delta_db = 20.0 * np.log10(rms["jp_5000"] / rms["integer"])
         self.assertLess(abs(level_delta_db), 0.2)
 
+    def test_the_quick_look_for_ones_agrees_with_the_decoder(self):
+        rnd = np.random.default_rng(5)
+        for tap in (5, 18):
+            for wrong in (None, 0, 1, 6, 16, 17, 23, 30):
+                history = rnd.integers(0, 2, 23).tolist()
+                line, signs, previous = list(history), [], int(rnd.integers(0, 2))
+                for n in range(40):                         # scrambled and differentially coded ones, but for one of them
+                    line.append((n != wrong) ^ line[-tap] ^ line[-23])
+                    signs.append(line[-1] ^ (signs[-1] if signs else previous))
+                bits = ex._decode_diff_scrambled(signs, previous, history, tap, 40)
+                self.assertEqual(bits, [int(n != wrong) for n in range(40)])
+                for first, count in ((0, 17), (0, 24), (7, 17), (24, 16)):
+                    self.assertEqual(ex._reads_ones(signs, previous, history, tap, count, first),
+                                     all(bits[first:first + count]), (tap, wrong, first, count))
+                self.assertFalse(ex._reads_ones(signs[:20], previous, history, tap, 24))
+
     def test_trn1d_scan_history_extends_incrementally_with_spec_sequence(self):
         analogue = ex.AnalogueSide(descriptor())
         analogue._ensure_trn1d_history(ex.TRN_MIN + 6)

@@ -37,14 +37,12 @@ def _mask(bits, start: int) -> tuple[int, ...]:
 
 def cp_frame_length(header) -> int | None:
     """Return the CP frame length once its fixed 129-bit header is available."""
-    data = [int(bit) for bit in header]
-    if len(data) < 129 or data[:18] != list(SYNC):
+    data = header if type(header) in (bytes, bytearray) else [int(bit) for bit in header]
+    if len(data) < 129 or tuple(data[:18]) != tuple(SYNC):
         return None
-    if any(bit not in (0, 1) for bit in data[:129]):
+    if data[18] or any(data[25:30]) or any(data[34:120:17]):
         return None
-    if data[18] or any(data[index] for index in range(25, 30)):
-        return None
-    if any(data[index] for index in (34, 51, 68, 85, 102, 119)):
+    if min(data[:129]) < 0 or max(data[:129]) > 1:
         return None
     if _value(data, 20, 5) > 22:
         return None
@@ -359,6 +357,13 @@ class V90CpScanner:
         return ([] if found is None and not empty_none else found)
 
 
+    def skip(self, count: int) -> None:
+        """So many bits went by that cannot hold a frame."""
+        self._base_offset += len(self._bits) + count
+        self._bits.clear()
+        self._cursor = 0
+
+
 class V90CpSymbolDecoder:
     """Descramble V.90 analogue CP symbol decisions and scan for CP/CPt.
 
@@ -410,6 +415,13 @@ class V90CpSymbolDecoder:
                 decoded.append(plain)
         self.last_descrambled_bits = tuple(decoded)
         return self.scanner.feed(decoded)
+
+    def skip(self, rotations: list[int]) -> None:
+        """Symbols that cannot hold a frame, by their rotations: only the count and the descrambler go on with them."""
+        bits = 4 if self.constellation == 16 else 2
+        for rotation in rotations[-13:]:                 # the descrambler looks back 23 bits
+            self._descramble_symbol_unchecked(rotation, 0)
+        self.scanner.skip(bits * len(rotations))
 
     def feed_symbol(self, rotation: int, quarter: int) -> list[dict]:
         """Decode one already-sliced symbol without singleton-list overhead."""

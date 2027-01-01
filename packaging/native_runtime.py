@@ -4,7 +4,11 @@ import json
 from pathlib import PurePosixPath
 
 
+# The compiled signal processing (native/equalizer), a switch for each mode. Without the module they do nothing.
+COMPILED_MODES = 'FSK_NATIVE', 'G711_NATIVE', 'V22_NATIVE', 'V32_NATIVE', 'V34_NATIVE', 'V42_NATIVE','V92_NATIVE'
+
 NATIVE_ENV = {
+    **dict.fromkeys(COMPILED_MODES, '1'), 'EL_MODEM_COMPILED': '1',
     'OPENBLAS_NUM_THREADS': '1', 'V34_PHASE4_EQ_SPAN': '24',
     'V34_TRN_CLOCK': '1', 'V34_CLOCK_FIT_GATE': '1',
     'V34_SURVIVOR_STATE_SYNC': '1', 'V34_L2_GUARD': '1',

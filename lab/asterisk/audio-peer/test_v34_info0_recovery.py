@@ -293,3 +293,15 @@ class InFlightInfo0cTests(unittest.TestCase):
         late = np.zeros(8000); late[6400:6400 + len(frame)] = frame               # starts 300 ms after: RTD + a frame
         ans._rx = late; ans.rx_t = len(late); ans._info0c_rep_checked = 0
         self.assertTrue(ans._info0c_repeated())
+
+    def test_a_caller_that_has_info0a_and_repeats_info0c_gets_tone_a(self):
+        # Some callers repeat INFO0c with the acknowledgement until they hear tone A; INFO0a every time looped.
+        ans = v34_ans.V34Answerer()
+        ans.info0c, ans._info0c_at, ans._info0a_end_rx = {'ack': 0}, -8000, 0
+        frame = vi.InfoModulator('call', amplitude=1200, guard=False).modulate(vi.build_info0(ack=1), tail_bits=0)
+        got = []
+        for k in range(1, 4):
+            x = np.zeros(8000 * k); x[8000 * k - 4000:8000 * k - 4000 + len(frame)] = frame
+            ans._rx, ans.rx_t = x, len(x)
+            got.append(ans._info0c_repeated())
+        self.assertEqual(got, [True, False, False])

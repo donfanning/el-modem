@@ -110,13 +110,13 @@ def _install_hooks():
                 eq._diagnostic_grid_source = (lo, owned_support(eq.R._z,lo-origin,hi-lo),positions)
             return result
 
-        def step_hook(eq, desired=None, decide=None):
+        def step_hook(eq, desired=None, decide=None, *, _window=None):
             cap = _symbol_capture()
             # Once the bounded initial-data capture is full, before_symbol
             # returns None and trajectory mode is preserved. Avoid its target
             # list and try/finally on every remaining production symbol.
             if cap is None or not cap.requires_exact_windows():
-                return step(eq, desired=desired, decide=decide)
+                return step(eq, desired=desired, decide=decide, _window=_window)
             requested_trajectory = eq._traj
             if cap.requires_exact_windows():
                 eq._traj = False
@@ -135,6 +135,11 @@ def _install_hooks():
                 return y
             finally:
                 eq._traj = requested_trajectory
+
+        def passes_through():
+            cap = _symbol_capture()
+            return cap is None or not cap.requires_exact_windows()
+        step_hook.passes_through = passes_through            # v34_native: compiled runs may take these symbols
 
         def phase3_hook(receiver, *args, **kwargs):
             cap = _current()

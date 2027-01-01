@@ -133,7 +133,7 @@ class V42LayerTests(unittest.TestCase):
         self.assertEqual((caller.v42_mode, answerer.v42_mode), ("lapm", "lapm"))
 
         answerer._v42._dec.compressed = True
-        invalid_codeword = answerer._v42._dec.d.c1.to_bytes(2, "little")
+        invalid_codeword = answerer._v42._dec.c1.to_bytes(2, "little")
         answerer._v42._on_i(bytes((answerer._v42.cmd_addr, 0, 0)) + invalid_codeword)
         answerer._v42_check()
         self.assertEqual(answerer._v42.state, "lapm")
@@ -152,7 +152,7 @@ class V42LayerTests(unittest.TestCase):
 
         decoder = answerer._v42._dec
         decoder.compressed = True
-        invalid = decoder.d.c1.to_bytes(2, "little")
+        invalid = decoder.c1.to_bytes(2, "little")
         valid_after_error = (N6 + ord("X")).to_bytes(2, "little")
         tx = caller._v42
         # The C-ERROR frame also polls us, so it exercises the mandatory
@@ -191,7 +191,7 @@ class V42LayerTests(unittest.TestCase):
 
         old_decoder = answerer._v42._dec
         answerer._v42._dec.compressed = True
-        invalid_codeword = old_decoder.d.c1.to_bytes(2, "little")
+        invalid_codeword = old_decoder.c1.to_bytes(2, "little")
         answerer._v42._on_i(bytes((answerer._v42.cmd_addr, 0, 0)) + invalid_codeword)
         answerer._v42_check()
         self.assertEqual(answerer.v42_mode, "recovering")
@@ -232,7 +232,7 @@ class V42LayerTests(unittest.TestCase):
         for engine in (caller, answerer):
             decoder = engine._v42._dec
             decoder.compressed = True
-            invalid = decoder.d.c1.to_bytes(2, "little")
+            invalid = decoder.c1.to_bytes(2, "little")
             link = engine._v42
             link._on_i(bytes((link.cmd_addr, 0, 0)) + invalid)
             engine._v42_check()
@@ -272,7 +272,7 @@ class V42LayerTests(unittest.TestCase):
             decoder.compressed = True
             link = engine._v42
             link._on_i(bytes((link.cmd_addr, 0, 0))
-                       + decoder.d.c1.to_bytes(2, "little"))
+                       + decoder.c1.to_bytes(2, "little"))
             engine._v42_check()
 
         pump(caller, answerer, 9600 * 8)
@@ -306,7 +306,7 @@ class V42LayerTests(unittest.TestCase):
 
         decoder = answerer._v42._dec
         decoder.compressed = True
-        invalid = decoder.d.c1.to_bytes(2, "little")
+        invalid = decoder.c1.to_bytes(2, "little")
         tx = caller._v42
         tx._queue_i(invalid)
         tx._send_i(*tx._unacked[-1])
@@ -420,6 +420,7 @@ class V42LayerTests(unittest.TestCase):
         self.assertIn("DTE data exceeded recovery hold limit", engine._v42.events[-1])
         engine._v42.close()
 
+    @patch.dict(os.environ, V42_NATIVE="0")                     # reaches into the decoder; the compiled one: test_v42bis
     def test_all_v42bis_c_error_conditions_recover_in_both_lapm_roles(self):
         import v42bis
 
@@ -577,6 +578,37 @@ class V42LayerTests(unittest.TestCase):
         self.assertEqual(answerer.v42_read(), b"")
         pump(caller, answerer, 9600 // 2)
         self.assertEqual((caller.v42_mode, answerer.v42_mode), ("lapm", "lapm"))
+
+    def test_what_the_main_loop_asks_every_packet_does_not_wait_for_the_lock(self):
+        """No BREAK waiting and the terminal's state unchanged is the rule. The audio thread holds the lock."""
+        class Lock:
+            taken = 0
+            def __enter__(self):
+                self.taken += 1
+            def __exit__(self, *_):
+                pass
+
+        engine, peer = BitEngine(), BitEngine()
+        engine._v42_lock = lock = Lock()
+        self.assertEqual(engine.v42_read_break_events(), [])        # before there is a link
+        engine.v42_set_local_busy(True)
+        self.assertEqual(lock.taken, 0)
+        engine.start_v42(True, rate=9600)
+        peer.start_v42(False, rate=9600)
+        pump(engine, peer, 9600 * 4)
+        self.assertEqual((engine.v42_mode, peer.v42_mode), ("lapm", "lapm"))
+        lock.taken = 0
+        self.assertEqual(engine.v42_read_break_events(), [])
+        engine.v42_set_local_busy(False)
+        self.assertEqual(lock.taken, 0)
+        for busy in (True, True, False, False):
+            engine.v42_set_local_busy(busy)
+            self.assertEqual(engine._v42._local_busy, busy)
+        self.assertEqual(lock.taken, 2)
+        engine._v42._local_busy = True              # while it asks for other parameters, the link is busy by itself,
+        engine._v42._renegotiation = {}             # and it stops being busy when it gives that up
+        engine.v42_set_local_busy(True)
+        self.assertEqual(lock.taken, 3)
 
     def test_l_signal_api_keeps_control_function_in_the_break_ack_path(self):
         caller, answerer = BitEngine(), BitEngine()
@@ -906,6 +938,110 @@ class DetectionWindowTests(unittest.TestCase):
         delayed_pump(a, b, int(9600 * 1.2), int(0.05 * 9600))
         self.assertEqual(a.v42_mode, "failed")                  # within T400 plus a little, not the 4 s bound
 
+    # What TuxedoCat's line gave 1.0 s into our detection (2026-12-30), between marks: 60 ms of wrong bits.
+    WRONG_BITS = [int(b) for b in "1110001001110000101000010111110000010111010100110111011101110111011101110111011101110111"
+                  "0111011101111011011111111100100101011101001010111011111111101111"]
+
+    def quiet_then(self, *line, rate=2400, group=1, extra=0.0, rtt=None):
+        """A caller at ``rate`` and what it hears, ``group`` bits at a time: (seconds, bits) of marks and then these
+        bits. ``extra``, ``rtt``: what a modulation that measures the round trip adds to T400, and that round trip."""
+        a = BitEngine(rate)
+        a.v42_detect_extra_seconds, a.v42_rtt_hint_seconds = extra, rtt
+        a.start_v42(True, rate=rate)
+        self.failed_at = None
+        heard = [bit for seconds, bits in line for bit in [1] * round(seconds * rate) + list(bits)]
+        for i in range(0, len(heard), group):
+            for _ in heard[i:i + group]:
+                a.v42_tx_bit()
+            a.out += a.v42_rx_bits(heard[i:i + group])
+            if a.v42_mode == "failed" and self.failed_at is None:
+                self.failed_at = a._v42_bits / rate
+        return a
+
+    @staticmethod
+    def text_bits(text):
+        return [b for v in text for b in [0] + [(v >> i) & 1 for i in range(8)] + [1]]
+
+    def test_an_adp_after_wrong_bits_is_still_an_answer(self):
+        for rate in (1200, 2400, 9600):
+            for at in (0.3, 0.7, 1.0, 2.0):
+                with self.subTest(rate=rate, at=at):
+                    a = self.quiet_then((at, self.WRONG_BITS), (0.3, self.adp_bits(8)), rate=rate)
+                    self.assertTrue(a._v42.adp_seen)
+                    self.assertEqual((a.v42_mode, a._v42._phase, bytes(a.out)), ("detect", "protocol", b""))
+                    self.assertFalse(a._v42_unread and a.v42_rx_bits([1] * 8))
+
+    def test_wrong_bits_again_and_again_do_not_hold_the_call_longer_than_silence(self):
+        self.quiet_then(*[(0.5, self.WRONG_BITS)] * 12)
+        self.assertGreater(self.failed_at, 4.0)
+        self.assertLess(self.failed_at, 0.75 + 4.0 + 0.05)
+
+    def test_a_short_prompt_after_t400_arrives_whole(self):
+        # A board that asks for the cursor position and waits: too short to be sure that it is text. And prompts that
+        # begin with characters an ADP has too.
+        for text, wait in ((b"\x1b[6n", 0.75), (b"Enter name: ", 0.75), (b"CECE? ", 0.75), (b"E", 4.0)):
+            for offset in (0, 3, 9):
+                for group in (1, 7, 16, 48):
+                    with self.subTest(text=text, offset=offset, group=group):
+                        a = self.quiet_then((1.5 + offset / 2400, self.text_bits(text)), (4.0, ()), group=group)
+                        self.assertLess(self.failed_at, (1.5 if wait < 1 else 0.75) + wait + 0.1)
+                        self.assertEqual(bytes(a.out), text)
+
+    def test_the_wait_after_a_prompt_does_not_grow_with_the_round_trip(self):
+        # V.32 and V.34 add the round trip and a second for their own delay to T400.
+        a = self.quiet_then((2.0, self.text_bits(b"\x1b[6n")), (2.5, ()), rate=9600, group=16, extra=1.2, rtt=0.2)
+        self.assertLess(self.failed_at, 2.0 + 0.75 + 0.05)
+        self.assertEqual(bytes(a.out), b"\x1b[6n")
+
+    def test_characters_before_t400_do_not_come_back_as_others(self):
+        for end in range(1780, 1812):                       # T400 is bit 1800
+            with self.subTest(end=end):
+                a = self.quiet_then(((end - 10) / 2400, self.text_bits(b"X")), (4.5, ()))
+                self.assertIn(bytes(a.out), (b"", b"X"))
+                self.assertIsNotNone(self.failed_at)
+
+    def test_an_answer_that_there_is_no_v42_is_not_for_the_terminal(self):
+        from v42_detect import char_bits
+        refusal = [b for char in b"E\0E\0" for b in list(char_bits(char)) + [1] * 8]
+        for group in (1, 16):
+            with self.subTest(group=group):
+                a = self.quiet_then((1.5, refusal), (0.5, ()), group=group)
+                self.assertLess(self.failed_at, 1.7)
+                self.assertEqual(bytes(a.out), b"")
+
+    def test_a_retrain_while_we_wait_drops_what_came_before_it(self):
+        a = self.quiet_then((1.5, self.text_bits(b"\x1b[6n")), (0.1, ()))
+        self.assertTrue(a._v42_unread)
+        a.v42_restart_establishment(trained=True)
+        for bit in [1] * int(2400 * 1.5) + self.adp_bits(8):      # longer than T400 after those characters
+            a.v42_tx_bit()
+            a.out += a.v42_rx_bits([bit])
+        self.assertEqual((a._v42._phase, a.v42_mode, bytes(a.out)), ("protocol", "detect", b""))
+
+    def test_a_prompt_that_begins_with_the_first_bit_after_a_retrain_arrives_whole(self):
+        for text in (b"A" * 12, b"\x1b[6n", b"Enter name: "):
+            with self.subTest(text=text):
+                a = self.quiet_then((1.5, ()))
+                a.v42_restart_establishment(trained=True)
+                for bit in self.text_bits(text) + [1] * 2400:
+                    a.v42_tx_bit()
+                    a.out += a.v42_rx_bits([bit])
+                self.assertEqual((a.v42_mode, bytes(a.out)), ("failed", text))
+
+    def test_text_before_a_retrain_stays_text(self):
+        a = self.quiet_then((0.2, self.text_bits(b"Welcome to the board, please wait. ")))
+        a.v42_restart_establishment(trained=True)
+        for _ in range(int(2400 * 0.5)):
+            a.v42_tx_bit()
+            a.out += a.v42_rx_bits([1])
+        self.assertEqual(a.v42_mode, "failed")               # at T400, as without the retrain
+
+    def test_text_after_t400_ends_the_wait_at_once_and_arrives_whole(self):
+        text = b"\r\nWelcome to the board. What is your name? "
+        a = self.quiet_then((1.5, self.text_bits(text)), (0.1, ()))
+        self.assertLess(self.failed_at, 1.5 + 0.13)
+        self.assertEqual(bytes(a.out), text)
+
     def test_a_silent_peer_without_v42_falls_back_at_the_round_trip_bound(self):
         a, b = self.text_peer(b"")
         delayed_pump(a, b, int(9600 * 4.5), int(0.05 * 9600))
@@ -1107,9 +1243,9 @@ class PeerFlagFillTests(unittest.TestCase):
 class ReceivePathLostTests(unittest.TestCase):
     """V.8 agreed LAPM; the peer's LAPM never decodes and the received bits are scrambler noise: retrain."""
 
-    def run_link(self, received, seconds=20, direct=True):
+    def run_link(self, received, seconds=20, direct=True, calling=True):
         a = BitEngine(9600)
-        a.start_v42(calling_party=True, detect=not direct, frame_size=128)
+        a.start_v42(calling_party=calling, detect=not direct, frame_size=128)
         reasons = []
         for _ in range(seconds * 9600 // 96):
             for _ in range(96):
@@ -1129,12 +1265,41 @@ class ReceivePathLostTests(unittest.TestCase):
         self.assertIn("3 T401 rounds", reasons[0])
         self.assertLess(len(reasons), 4)                  # once per episode of three T401 rounds, not every poll
 
+    def test_an_answerer_that_reads_noise_asks_for_a_retrain_too(self):
+        # It has no T401 running while it waits for the caller, so it never asked (matrix, 2026-12-27).
+        import random
+        rnd = random.Random(5)
+        a, reasons = self.run_link(lambda n: [rnd.getrandbits(1) for _ in range(n)], seconds=8, calling=False)
+        self.assertEqual(a._v42.stats["t401_expiries"], 0)
+        self.assertEqual(len(reasons), 8 * 9600 // (3 * a._v42._t401_effective_bits()))
+        self.assertIn("3 T401 rounds", reasons[0])
+
+    def test_an_answerer_that_reads_start_stop_text_has_lost_nothing(self):
+        text = [bit for c in b"A caller without error control, typing. " * 40
+                for bit in (0, *((c >> i) & 1 for i in range(8)), 1)]
+        at = [0]
+        def typed(n):
+            at[0] += n
+            return [text[(at[0] - n + i) % len(text)] for i in range(n)]
+        a, reasons = self.run_link(typed, seconds=8, calling=False)
+        self.assertEqual(reasons, [])
+
+    def test_a_new_physical_stream_is_judged_afresh(self):
+        import random
+        rnd = random.Random(5)
+        a, reasons = self.run_link(lambda n: [rnd.getrandbits(1) for _ in range(n)], seconds=3, calling=False)
+        a.v42_restart_establishment()
+        for _ in range(3 * 100):
+            a.v42_rx_bits([rnd.getrandbits(1) for _ in range(96)])
+            self.assertIsNone(a.v42_receive_lost())
+
     def test_a_peer_idling_in_marks_or_flags_is_not_lost(self):
-        a, reasons = self.run_link(lambda n: [1] * n)                        # marks: LAPM not started yet
-        self.assertEqual(reasons, [])
         flag = [0, 1, 1, 1, 1, 1, 1, 0]
-        a, reasons = self.run_link(lambda n: (flag * (n // 8 + 1))[:n])      # flags (75 % ones)
-        self.assertEqual(reasons, [])
+        for calling in (True, False):
+            a, reasons = self.run_link(lambda n: [1] * n, calling=calling)   # marks: LAPM not started yet
+            self.assertEqual(reasons, [])
+            a, reasons = self.run_link(lambda n: (flag * (n // 8 + 1))[:n], calling=calling)      # flags (75 % ones)
+            self.assertEqual(reasons, [])
 
     def test_too_few_received_bits_are_not_evidence(self):
         # Three T401 rounds pass with almost nothing received: "half ones" from a handful of bits says nothing
@@ -1238,6 +1403,115 @@ class EstablishedReceiveLostTests(unittest.TestCase):
         a, b = self.established()
         b.v42_feed_bytes(bytes(range(256)) * 40)
         self.assertEqual(self.run_damaged(a, b, 20, damage=False), [])
+
+class DeafPeerTests(unittest.TestCase):
+    """A far end we read well that answers nothing: it does not read us, and only a new training helps it."""
+
+    def call(self, rate=9600):
+        a, b = BitEngine(rate), BitEngine(rate)
+        a.start_v42(True, rate=rate)
+        b.start_v42(False, rate=rate)
+        self.go_on(a, b, 3)
+        self.assertEqual((a.v42_mode, b.v42_mode), ("lapm", "lapm"))
+        return a, b
+
+    def go_on(self, a, b, seconds, there=lambda bit: bit, back=lambda bit: bit):
+        """Every reason ``a`` gives to train again, with the second it gave it at."""
+        reasons, packet = [], a.bit_rate // 50
+        for n in range(int(seconds * 50)):
+            to_b, to_a = ([line(bit) for bit in side.v42_tx_bits(packet)] for side, line in ((a, there), (b, back)))
+            a.out += a.v42_rx_bits(to_a) + a.v42_read()
+            b.out += b.v42_rx_bits(to_b) + b.v42_read()
+            why = a.v42_unheard()
+            if why:
+                reasons.append((n / 50, why))
+        return reasons
+
+    def noise(self, seed=1):
+        import random
+        rng = random.Random(seed)
+        return lambda bit: rng.randrange(2)
+
+    def test_where_no_training_helps_v42_ends_the_link(self):
+        a, b = self.call()
+        a.v42_feed_bytes(b"nobody reads this")
+        asked = 0
+        for _ in range(900):
+            if self.go_on(a, b, 1, there=self.noise(_)):
+                asked += 1
+                a.set_v42_rate(9600)                         # trained, and we go on reading it well
+            if a._v42.state != "lapm":
+                break
+        self.assertEqual(asked, 2)
+        self.assertNotEqual(a._v42.state, "lapm")
+
+    def test_one_that_reads_us_again_has_all_its_trainings_back(self):
+        a, b = self.call()
+        for turn in range(4):
+            a.v42_feed_bytes(b"data")
+            self.assertEqual(len(self.go_on(a, b, 60, there=self.noise(turn))), 1, turn)
+            for side in (a, b):
+                side.set_v42_rate(9600)
+            self.assertEqual(self.go_on(a, b, 25), [])
+        self.assertEqual(bytes(b.out), 4 * b"data")
+
+    def test_not_while_the_link_is_being_released(self):
+        a, b = self.call()
+        a.v42_feed_bytes(b"data")
+        self.go_on(a, b, 9, there=self.noise())
+        self.assertEqual(a._v42._tries, 2)
+        a._v42._tries = 3                                    # the one that makes it ask
+        lock = a._v42_lock
+
+        class Later:                                         # the release comes between the look and the lock
+            def __enter__(self):
+                a._v42_lock = lock
+                a.v42_release()
+                return lock.__enter__()
+
+            def __exit__(self, *why):
+                return lock.__exit__(*why)
+        a._v42_lock = Later()
+        self.assertIsNone(a.v42_unheard())
+        self.assertEqual(a._v42.state, "releasing")
+
+    def test_it_is_noticed_once_and_data_goes_on_after_the_training(self):
+        for rate in (2400, 33600):
+            with self.subTest(rate):
+                a, b = self.call(rate)
+                a.v42_feed_bytes(b"first")
+                self.assertEqual(self.go_on(a, b, 3), [])
+                a.v42_feed_bytes(b" and the rest")
+                reasons = self.go_on(a, b, 40, there=self.noise())
+                self.assertEqual(len(reasons), 1, reasons)
+                self.assertLess(reasons[0][0], 30)
+                self.assertIn("does not read us", reasons[0][1])
+                a.set_v42_rate(rate)
+                b.set_v42_rate(rate)
+                self.assertEqual(self.go_on(a, b, 6), [])
+                self.assertEqual(bytes(b.out), b"first and the rest")
+
+    def test_a_quiet_link_says_nothing(self):
+        a, b = self.call()
+        self.assertEqual(self.go_on(a, b, 90, there=self.noise())[1:], [])      # asked by T403 at most
+        a, b = self.call()
+        self.assertEqual(self.go_on(a, b, 90), [])
+
+    def test_a_line_that_damages_the_answers_is_another_matter(self):
+        a, b = self.call()
+        a.v42_feed_bytes(b"x" * 50)
+        self.assertEqual(self.go_on(a, b, 40, back=self.noise(), there=self.noise(2)), [])
+
+    def test_the_questions_begin_again_after_a_training(self):
+        a, b = self.call()
+        a.v42_feed_bytes(b"x")
+        self.go_on(a, b, 40, there=self.noise())
+        link = a._v42
+        self.assertGreater(link._t401_at - link.bits_sent, 4 * link._t401_bits)
+        a.set_v42_rate(7200)
+        self.assertEqual((link._tries, link._rto_backoff), (0, 1))
+        self.assertLessEqual(link._t401_at - link.bits_sent, max(link._t401_bits, (link._srtt or 0) + 4 * (link._rttvar or 0)))
+
 
 if __name__ == "__main__":
     unittest.main()

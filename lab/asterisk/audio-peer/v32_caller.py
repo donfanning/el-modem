@@ -31,6 +31,7 @@ from __future__ import annotations
 import cmath
 import math
 from collections import deque
+from functools import lru_cache
 
 FS = 8000
 BAUD = 2400
@@ -59,10 +60,16 @@ NR_DIFF = _quadrant_table()
 # Table 5 numbers the 16 bits of the rate word B0 (first sent, MSB) to B15
 _RATE_POSITION = {4800: 5, 7200: 9, 9600: 6, 12000: 10, 14400: 12}
 RATE_BITS = {rate: 1 << (15 - pos) for rate, pos in _RATE_POSITION.items()}
+ONES_AFTER_E = 128                  # symbols of scrambled ones between our E and our data (V.32 5.4)
 RATE_WORD_BASE = sum(1 << (15 - pos) for pos in (4, 7, 8, 11, 15))   # the fixed ones: 0x0991
 
 TRN_LENGTH = 8044          # measured from the Smart Link answerer; the rate word follows at once
 S_LENGTH, SBAR_LENGTH, TRN_AC_LENGTH = 256, 16, 256
+
+# Transmit level, tones and data alike: V.22's and V.34's (see v34_tx.NOMINAL_TX_DBM0 for V.2's limit and the reference).
+# V.32 sent -17.9 dBm0 until 2026-12-28, 5 dB under the board at the other end; Stellar Darkness lost our E in two of five
+# trainings and read it with a wrong symbol in a third.
+NOMINAL_TX_RMS = 32768.0 / math.sqrt(2.0) * 10 ** ((-3.14 - 13.5) / 20.0)
 
 GPC = 18   # caller's scrambler tap (1 + x^-18 + x^-23)
 GPA = 5    # answerer's scrambler tap (1 + x^-5 + x^-23)
@@ -263,7 +270,8 @@ class Differential4800Encoder:
         return POINTS[self.q]
 
 
-def rrc_pulse(rolloff: float, span: int = SPAN, per_symbol: int = SPS24) -> list[float]:
+@lru_cache(maxsize=8)
+def rrc_pulse(rolloff: float, span: int = SPAN, per_symbol: int = SPS24) -> tuple[float, ...]:
     """Root-raised-cosine pulse on a grid of ``per_symbol`` points per symbol (10 =
     the 24 kHz grid used for 8 kHz output), returned over -span*per_symbol ..
     +span*per_symbol (centre at ``span * per_symbol``)."""
@@ -283,14 +291,14 @@ def rrc_pulse(rolloff: float, span: int = SPAN, per_symbol: int = SPS24) -> list
                 math.pi * t * (1 - (4 * b * t) ** 2)
             )
         out.append(v)
-    return out
+    return tuple(out)
 
 
 class V32CallerTx:
     """Generates the caller's audio. Call ``start_training()`` when it is time (after
     the answerer's R1), then ``tx_samples(n)`` for every 8 kHz block."""
 
-    def __init__(self, my_rates=(9600,), amplitude: float = 900.0, rolloff: float = 0.25,
+    def __init__(self, my_rates=(9600,), amplitude: float | None = None, rolloff: float = 0.25,
                  scrambler_tap: int = GPC, sample_rate: int = FS, span: int = SPAN,
                  role: str = "caller", s_length: int = S_LENGTH, trn_length: int = TRN_LENGTH,
                  carrier: float = CARRIER):
@@ -308,9 +316,11 @@ class V32CallerTx:
         self._g_sample = 3 if sample_rate == 8000 else 1
         self._g_symbol = 10 if sample_rate == 8000 else 4
         self.rate_word = rate_word(*my_rates)
-        self.amplitude = amplitude
         self._span = span
         self._pulse = rrc_pulse(rolloff, span, self._g_symbol)
+        if amplitude is None:                       # symbols of mean power 10 (Figure 1), shaped, on a carrier
+            amplitude = NOMINAL_TX_RMS / math.sqrt(10 / 2 * sum(v * v for v in self._pulse) / self._g_symbol)
+        self.amplitude = amplitude
         self._centre = span * self._g_symbol
         # Integer-grid polyphase support, preserving the original summation
         # order. Only the symbol origin changes between samples of a phase.
@@ -331,6 +341,14 @@ class V32CallerTx:
         self._e_word = None
         self.data_rate = max(my_rates)
         self.bit_source = None
+        self.batch_bit_source = None           # (bit_source, the same for many bits at once)
+        self.waits_for_e = False               # the calling modem: ones until the answerer's E has been read as well
+        self.asks_early = None                 # () -> bool: what waits is V.42's question, which goes out at once
+        self._far_e_read = False
+        self._ones_due = 0                     # bits of the ones after E still to come; None: until the far E is read
+        import v32_native
+        self._shaper = v32_native.shaper(self) if v32_native.module() is not None else None
+        self._wanted = 0                       # symbols the audio being made needs from the symbol source
         self._tx_bytes: deque[int] = deque()
         self._byte_bits: deque[int] = deque()
         self._current_byte = None
@@ -364,7 +382,8 @@ class V32CallerTx:
         self.state = "rate"
         yield from self._rate_signal(last)
 
-    def _rate_signal(self, last_point: int = 0):
+    def _rate_signal(self, last_point: int = 0, words: int = 0):
+        """The rate word over and over, then (request_e) E, not before ``words`` of them, and the data."""
         enc = self._enc
         enc.q = last_point                          # differential coding continues from the TRN
         scr = self._scr                             # ... and so does the scrambler
@@ -372,17 +391,20 @@ class V32CallerTx:
         bits = []                                   # the word starts right after the TRN
         sent_e = False
         while True:
-            if self._send_e and not sent_e and not bits:
+            if self._send_e and not sent_e and not bits and words <= 0:
                 # E: the agreed rate (one bit) with the top nibble set (the agreed rate with the top nibble set, 0xF000)
                 word_now, sent_e, self.state = (self._e_word if self._e_word is not None else (word | 0xF000)), True, "e"
+                self._ones_due = None if self.waits_for_e and not self._far_e_read else self._ones_bits()
             elif sent_e:
                 word_now = None                     # after E: scrambled ones until data starts
             else:
                 word_now = word
+                words -= 1
             if word_now is None and self.data_rate in (7200, 9600, 12000, 14400):
                 break                               # E is out; switch to trellis data
             if word_now is None:
-                bits += [self._next_data_bit() for _ in range(16)]
+                # one symbol's: what is taken and not sent is lost when another signal takes over
+                bits += [self._next_data_bit(), self._next_data_bit()]
             else:
                 bits += [(word_now >> (15 - i)) & 1 for i in range(16)]
             while len(bits) >= 2:
@@ -394,6 +416,17 @@ class V32CallerTx:
             tenc, nbits = TrellisEncoder(self.data_rate), TCM_BITS[self.data_rate]
         else:
             tenc, nbits = Trellis7200Encoder(0), 3
+        while self._shaper is not None:             # compiled: all the symbols this block of audio still wants
+            import v32_native
+            seven = self.data_rate == 7200
+            points, scr.wd, tenc.t, previous = v32_native.trellis(self.data_rate).encode(
+                bytes(self._next_data_bits(max(1, self._wanted) * nbits)), scr.wd, scr.tap, tenc.t,
+                tenc.q if seven else tenc.y)
+            if seven:
+                tenc.q = previous
+            else:
+                tenc.y = previous
+            yield from points
         while True:
             b = 0
             for _ in range(nbits):
@@ -419,14 +452,54 @@ class V32CallerTx:
                 self._current_byte = None
         return bit
 
+    def _frame_bits(self, count: int) -> list[int]:
+        """The next ``count`` of them."""
+        if not self._byte_bits and not self._tx_bytes and not self._current_bits_left:
+            return [1] * count
+        return [self._frame_bit() for _ in range(count)]
+
     def feed_marks(self, n: int) -> None:
         """Queue ``n`` idle mark bits (lets a peer's async receiver resynchronise)."""
         self._byte_bits.extend([1] * n)
 
+    def _ones_bits(self) -> int:
+        return ONES_AFTER_E * TCM_BITS.get(self.data_rate, 3 if self.data_rate == 7200 else 2)
+
+    def far_e_read(self) -> None:
+        """The answerer's E has been read: our data follows after 128 symbols more (V.32 5.4.1)."""
+        self._far_e_read = True
+        if self._ones_due is None:
+            self._ones_due = self._ones_bits()
+
+    def _ones_now(self, count: int) -> int:
+        """How many of the next ``count`` bits are the ones after E.
+
+        The far end hands on nothing it receives in the 128 symbols after E (V.32 5.4), and one that takes start-stop
+        characters finds the first of them after an idle line. In a training in the middle of data bytes are waiting:
+        sent at once they were lost, and as they left no pause, so was everything after them until the queue ran dry.
+        V.42's question (ODP, or XID after V.8) is not held back. It is repeated until it is answered, and the
+        answerer gives up on it after a time that a long round trip already takes most of."""
+        ones = count if self._ones_due is None else min(count, self._ones_due)
+        if self._ones_due is not None:
+            self._ones_due -= ones
+        return 0 if self.asks_early is not None and self.asks_early() else ones
+
     def _next_data_bit(self) -> int:
+        if self._ones_due != 0 and self._ones_now(1):
+            return 1
         if self.bit_source is not None:               # e.g. a V.42 layer owns the bit stream
             return self.bit_source()
         return self._frame_bit()
+
+    def _next_data_bits(self, count: int) -> list[int]:
+        """The same bits as from ``count`` calls of _next_data_bit."""
+        if self._ones_due != 0:
+            ones = self._ones_now(count)
+            if ones:
+                return [1] * ones + (self._next_data_bits(count - ones) if count > ones else [])
+        if self.batch_bit_source is not None and self.batch_bit_source[0] == self.bit_source:
+            return self.batch_bit_source[1](count)
+        return [self._next_data_bit() for _ in range(count)]
 
     def request_e(self, rate: int | None = None) -> None:
         """Send E (once) at the next rate-word boundary: the answerer's R3 has been seen.
@@ -435,6 +508,14 @@ class V32CallerTx:
             self.data_rate = rate
             self._e_word = 0xF000 | RATE_WORD_BASE | RATE_BITS[rate]
         self._send_e = True
+
+    def repeat_rate_signal(self) -> None:
+        """Back from the data after E to our rate signal, and E again: the answerer goes on with R3. Its descrambler
+        and its differential decoder have to find their place first, so E follows eight words, as many as we read of
+        its own rate signals."""
+        self.state = "rate"
+        self._send_e = True
+        self._symbol_source = self._rate_signal(words=8)
 
     def start_rate_change(self, exchange):
         """Install a section-8 symbol stream without resetting PCM clock/history.
@@ -511,6 +592,24 @@ class V32CallerTx:
         self._sym = {k: 0j for k in self._sym}
 
     # -- audio -----------------------------------------------------------------
+    def _native_samples(self, count: int) -> list[int]:
+        if count <= 0:
+            return []
+        gs, gy, span, symbols = self._g_sample, self._g_symbol, self._span, self._sym
+        last = gs * (self._n + count - 1) // gy + span
+        while self._k_next <= last:
+            self._wanted = last - self._k_next + 1
+            symbols[self._k_next] = next(self._symbol_source) * self.amplitude
+            self._k_next += 1
+        self._wanted = 0
+        first = gs * self._n // gy - span
+        out = self._shaper.run([symbols.get(k, 0j) for k in range(first, last + 1)], first, self._n, count)
+        self._n += count
+        horizon = gs * self._n // gy - span - 2
+        for k in [k for k in symbols if k < horizon]:
+            del symbols[k]
+        return out
+
     def _symbol(self, k: int) -> complex:
         while self._k_next <= k:
             self._sym[self._k_next] = next(self._symbol_source) * self.amplitude
@@ -518,6 +617,8 @@ class V32CallerTx:
         return self._sym.get(k, 0j)
 
     def tx_samples(self, count: int) -> list[int]:
+        if self._shaper is not None:
+            return self._native_samples(count)
         out = []
         phases = self._pulse_phases
         gs, gy = self._g_sample, self._g_symbol

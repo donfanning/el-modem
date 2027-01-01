@@ -12,20 +12,16 @@ import numpy as np
 import os
 from functools import lru_cache
 
+import dsp_native
 import v34_data as vd
 
 
 @lru_cache(maxsize=16)
 def _trellis_geometry(L: int):
     """Build immutable constellation and transition tables once per size."""
-    pts, lab, par = [], [], []
-    for qi in range(L // 4):
-        for r in range(4):
-            point = vd.rotate_cw(vd.QUARTER[qi], r)
-            pts.append(point)
-            lab.append(vd.subset_label(point))
-            par.append(r & 1)
-    pts, lab, par = np.asarray(pts), np.asarray(lab), np.asarray(par)
+    turns = np.array([vd.rotate_cw(1, r) for r in range(4)])
+    pts = (np.array(vd.QUARTER[:L // 4])[:, None] * turns).ravel()
+    lab, par = vd.subset_labels(pts), np.arange(L) & 1
     cls = [[np.nonzero((lab == subset) & (par == parity))[0]
             for parity in (0, 1)] for subset in range(8)]
     order, starts, cls_ids = [], [], []
@@ -40,17 +36,11 @@ def _trellis_geometry(L: int):
     cls_s = np.asarray([item[0] for item in cls_ids])
     cls_p = np.asarray([item[1] for item in cls_ids])
 
-    next_states = np.zeros((16, 8, 8), dtype=int)
-    for state in range(16):
-        d1, d2, d3, d4 = ((state >> 3) & 1, (state >> 2) & 1,
-                          (state >> 1) & 1, state & 1)
-        for s0 in range(8):
-            for s1 in range(8):
-                nib = vd.TABLE13[s0][s1]
-                y2, y1 = (nib >> 1) & 1, nib & 1
-                next_states[state, s0, s1] = (
-                    (d4 << 3) | ((d1 ^ y2 ^ d4) << 2)
-                    | ((d2 ^ y2) << 1) | (d3 ^ y1))
+    state = np.arange(16)[:, None, None]
+    d1, d2, d3, d4 = (state >> 3) & 1, (state >> 2) & 1, (state >> 1) & 1, state & 1
+    nib = np.array([vd.TABLE13[s0] for s0 in range(8)])
+    y2, y1 = (nib >> 1) & 1, nib & 1
+    next_states = (d4 << 3) | ((d1 ^ y2 ^ d4) << 2) | ((d2 ^ y2) << 1) | (d3 ^ y1)
     flat_next = next_states.reshape(-1)
     incoming = np.asarray([np.nonzero(flat_next == target)[0]
                            for target in range(16)])
@@ -77,6 +67,11 @@ def _native_trellis_layouts(L: int):
     labels = layouts(_trellis_geometry(int(L))[0])
     labels.setflags(write=False)
     return labels
+
+
+@lru_cache(maxsize=16)
+def compiled_points(L: int):
+    return dsp_native.load('V34Points').V34Points(vd.QUARTER[:L // 4])
 
 
 class TrellisDetector:
@@ -120,9 +115,10 @@ class TrellisDetector:
         self.x_hist = list(x_hist) if x_hist is not None else [0j]*3
         self.w, self.nonlinear, self.energy = w, nonlinear, energy
         self._layouts = {}
+        self._kept = None                   # with V34_NATIVE: the intervals not decided yet; hist stays empty
         if self.backend=='numba':
-            from v34_trellis_native import njit
-            if njit is None:raise RuntimeError('native trellis requires Numba')
+            if not dsp_native.numba_there() and dsp_native.load('V34Points') is None:
+                raise RuntimeError('native trellis requires Numba')
             # The njit kernel reimplements the production detector (unprecode and its
             # x_hist update, label layout, distances, best-point selection) and never
             # calls these methods. A subclass that overrides any of them would silently
@@ -135,9 +131,13 @@ class TrellisDetector:
             if overridden:
                 raise ValueError('native trellis cannot honour overridden detector methods: '
                                  +', '.join(overridden)+'; use backend=\'python\'')
-            self._native_labels = _native_trellis_layouts(int(L))
             capacity = self._gap_hold_capacity if self.erasure_hold else self.depth + 1
             self._native_previous=np.empty((max(self.depth+1,capacity),16),np.int64)
+
+    @property
+    def _native_labels(self):
+        """What the Numba kernel reads the points by; the compiled module has its own."""
+        return _native_trellis_layouts(len(self.pts))
 
     def _layout(self, c):
         # Figure 9 repeats every eight coordinate units.
@@ -197,6 +197,8 @@ class TrellisDetector:
         history_before = list(self.x_hist) if self.trace is not None else None
         if erasure and any(self.h):
             raise ValueError('trellis erasure experiment requires a zero precoder')
+        if self._compiled():
+            return self._run((y0, y1), bool(erasure))
         v0 = 0
         P2 = 2 * self.P
         if self.m4 % P2 == 0:
@@ -267,6 +269,8 @@ class TrellisDetector:
         if pairs.ndim!=2 or pairs.shape[1]!=2:
             raise ValueError('trellis block must have shape (intervals, 2)')
         if not len(pairs):return
+        if self._compiled():
+            return self._run(pairs.ravel().tolist())
         if (self.backend!='numba' or self.record_snapshots or self.trace is not None
                 or self.emit_states or self.emit_metrics or self.erasure_hold
                 or len(pairs)>=len(self._native_previous)):
@@ -295,6 +299,47 @@ class TrellisDetector:
             self._native_previous[interval%len(self._native_previous)]=prevs[j]
             if len(self.hist)>self.depth:self._decide()
         self.metric=metric
+
+    def feed_symbols(self, symbols: list[complex]) -> None:
+        """``feed`` for an even number of consecutive clean symbols."""
+        if self._compiled():
+            self._run(symbols)
+        else:
+            self.feed_many(np.array(symbols, dtype=complex).reshape(-1, 2))
+
+    def _compiled(self) -> bool:
+        """Whether this detector runs in the compiled module: settled by the first interval, for all of them."""
+        if self._kept is None and not self.hist:
+            ordinary = (dsp_native.without_numba('V34_NATIVE', 'V34Points') is not None and self.backend == 'numba'
+                        and type(self) is TrellisDetector and TrellisDetector.feed.__module__ == __name__
+                        and len(self.h) == 3
+                        and not (self.nonlinear or self.record_snapshots or self.emit_metrics or self.erasure_hold)
+                        and self.trace is None and not os.environ.get('V34_DATA_TRACE'))
+            self._kept = b'' if ordinary else None
+            if not ordinary and self.backend == 'numba' and not dsp_native.numba_there():
+                self.backend = 'python'         # one for diagnosis: the compiled module has no part for it
+        return self._kept is not None
+
+    def _run(self, symbols, erasure: bool = False) -> None:
+        """``feed`` for these symbols, two at a time."""
+        first, half, count = self.m4, 2 * self.P, len(symbols) // 2
+        inversions = bytearray(count)
+        for m4 in range(first + -first % half, first + count, half):
+            inversions[m4 - first] = self._inv[(m4 // half + self.inv_offset) % len(self._inv)]
+        points, states, self.metric, self.metric_offset, self.x_hist, self._kept, heard = compiled_points(len(self.pts)).detect(
+            symbols, bytes(inversions), erasure, self.metric, self.metric_offset, (self.h, self.x_hist, 2. ** self.w),
+            self._kept, self.depth, self.heard is not None and not erasure)
+        self.m4 += count
+        self._decided(points, states)
+        if erasure:
+            self.erased_intervals += count
+        elif self.heard is not None:
+            self.heard.extend(zip(range(first, self.m4), heard[::2], heard[1::2]))
+
+    def _decided(self, points, states) -> None:
+        self.decided += zip(points[::2], points[1::2])
+        if self.emit_states:
+            self.decided_states += states
 
     def _native_feed(self,wave0,wave1,interval,v0,metric_before,history_before,erasure=False):
         from v34_trellis_native import advance
@@ -394,6 +439,9 @@ class TrellisDetector:
         self.hist.pop(0)
 
     def flush(self) -> None:
+        if self._kept:
+            self._decided(*compiled_points(len(self.pts)).finish(self.metric, self._kept))
+            self._kept = b''
         while self.hist:
             n = len(self.hist)
             h, s0, s1, p0, U0, before, after = self._path(n, with_states=True)

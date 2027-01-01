@@ -31,7 +31,7 @@ class RetrainBudget:
         self.used = self.total = self.rearms = 0
         self.startup_used = None            # what start-up took of its own allowance; None until data mode qualified
         self.samples = self.bytes = self.delivery_gap_samples = 0
-        self._core = None
+        self._core = self._proven_by = None
         self._bad = None
         self._line = None                   # (HDLC receiver, its flags, the link's valid frames) last seen
         # Why the clean count restarted, and the longest it reached: what a call that never renewed was missing.
@@ -192,6 +192,14 @@ def observe(modem, core, samples, delivered, *, concealed=False):
     link = getattr(modem, '_v42', None)
     exchange = getattr(getattr(core, '_connected_rate', None), 'exchange', None)
     bad = (getattr(link, 'stats', None) or {}).get('hdlc_bad')
+    budget, state = modem._retrain_budget, getattr(core, '_rx_state', None)
+    if (not budget.used and budget.startup_used is not None and not budget._after_gap and bad is not None
+            and bad == budget._bad and state is not None and state is budget._core and q is budget._proven_by
+            and core.stage == 'data' and exchange is None and not concealed and not getattr(guard, 'holding', False)
+            and modem.v42_mode == 'lapm' and link.state == 'lapm' and modem.connected and not modem._retraining
+            and not (getattr(core, 'lost_too_long', False) or getattr(core, '_freeze_held', False))):
+        budget._line = None                                  # all is well and there is nothing to win back
+        return
     checks = (('not connected', modem.connected), ('retraining', not modem._retraining),
               ('concealed audio', not concealed), ('rate exchange', exchange is None),
               ('not in data', core.stage == 'data' and getattr(core, '_rx_state', None) is not None),
@@ -205,7 +213,7 @@ def observe(modem, core, samples, delivered, *, concealed=False):
     gap = why == 'concealed audio' and all(ok for name, ok in checks if name != 'concealed audio')
     lost = getattr(core, '_concealed', None) or ()
     gap_end = sum(lost[-1]) if gap and lost else None
-    budget = modem._retrain_budget
+    budget._proven_by = q if healthy else None
     proven = budget.proven_octets(link)
     if healthy and budget.enter_data() and budget.startup_used:
         modem._ev(f'first qualified LAPM data: start-up used {budget.startup_used}/{budget.limit} retrains, '

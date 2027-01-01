@@ -24,6 +24,18 @@ import math
 import os
 import re
 import time
+from bisect import bisect_right
+from collections import deque
+from functools import lru_cache
+
+import dsp_native
+from v42_detect import ADP_NO_V42, ADP_V42
+
+
+# A number's eight bits, the oldest first, and back.
+_LAST_BITS = [bytes(number >> place & 1 for place in range(7, -1, -1)) for number in range(256)]
+_BITS_NUMBER = {bits: number for number, bits in enumerate(_LAST_BITS)}
+_ADP_CHARACTERS = frozenset(ADP_V42 + ADP_NO_V42)
 
 
 class _StartStopTally:
@@ -35,32 +47,52 @@ class _StartStopTally:
     is just another bit, one with the measured ones probability of the same stream (noise can sit off
     half ones, so half is not the null). Seven-data-bit formats with no parity are not counted as framed."""
 
+    LEAST_ONES = 0.4              # the lower edge of noise (V42Layer.RX_LOST_ONES)
+
     def __init__(self) -> None:
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, marked: bool = False) -> None:
         self.frames = self.framed = 0
         self.bits = self.ones = 0
-        self._marked = False      # line seen at mark since the last frame: the next 0 is a start bit
+        self._marked = marked     # line seen at mark since the last frame: the next 0 is a start bit
         self._left = -1           # bits still to take in the current frame (-1: between frames)
+        self._data = 0            # ones among its data bits so far
+        self.run = deque(maxlen=100)      # ones among the data bits of each frame since the last framing error
 
-    def push(self, bits) -> None:
-        for bit in bits:
-            self.bits += 1
-            self.ones += bit
+    def push(self, bits) -> int | None:
+        """Where the first character that begins in ``bits`` has its start bit."""
+        bits = dsp_native.as_bits(bits)
+        first, at, end = None, 0, len(bits)
+        self.bits += end
+        self.ones += bits.count(1)
+        while at < end:
             if self._left < 0:
-                if bit:
+                start = bits.find(0, at)                     # on to the next start bit
+                if start > at or start < 0:
                     self._marked = True
-                elif self._marked:
-                    self._left = 9                # eight data bits, then the stop bit
+                if start < 0:
+                    break
+                at = start + 1
+                if self._marked:
+                    self._left, self._data = 9, 0            # eight data bits, then the stop bit
+                    first = start if first is None else first
                 continue
-            self._left -= 1
-            if self._left == 0:
+            data = bits[at:at + self._left - 1]
+            self._data += data.count(1)
+            self._left -= len(data)
+            at += len(data)
+            if self._left == 1 and at < end:
                 self.frames += 1
-                if bit:
+                if bits[at]:
                     self.framed += 1
-                self._marked = bool(bit)
+                    self.run.append(self._data)
+                else:
+                    self.run.clear()
+                self._marked = bits[at] == 1
                 self._left = -1
+                at += 1
+        return first
 
     def z(self) -> float:
         """How far the valid-stop count sits above what unframed bits with this stream's own ones probability
@@ -71,6 +103,18 @@ class _StartStopTally:
         if not 0.0 < p < 1.0:
             return 0.0
         return (self.framed - self.frames * p) / math.sqrt(self.frames * p * (1.0 - p))
+
+    def run_z(self) -> float:
+        """The same for the best stretch of frames up to the last one, without a framing error in it and against the
+        ones among its own data bits. So nothing before a prompt counts, neither idle nor wrong bits. Wrong bits in
+        marks are not text: nearly all their data bits are ones. A score of 5 takes 17 characters in capitals, 25 with
+        as many ones as zeros."""
+        best = ones = 0
+        for count, data in enumerate(reversed(self.run), 1):
+            ones += data
+            p = max(ones / (8 * count), self.LEAST_ONES)
+            best = max(best, count * (1.0 - p) / p)
+        return math.sqrt(best)
 
 
 class _Framer:
@@ -94,9 +138,15 @@ class _Framer:
         b += bits
         self.total_bits += len(bits)
         out: list[tuple[int, int | None]] = []
-        i = 0
-        while i + self.frame_bits <= len(b):
-            if b[i] == 0 and b[i + self.frame_bits - 1] == 1:
+        i, end = 0, len(b) - self.frame_bits + 1
+        while i < end:
+            if b[i]:                                        # between characters: on to the next start bit
+                try:
+                    i = b.index(0, i, end)
+                except ValueError:
+                    i = end
+                    break
+            if b[i + self.frame_bits - 1] == 1:
                 start = first_bit + i
                 gap = (None if self.last_char_end is None else
                        start - self.last_char_end)
@@ -108,6 +158,51 @@ class _Framer:
                 i += 1
         del b[:i]
         return out
+
+
+class PlainBits(deque):
+    """The bits waiting to go out as start-stop characters, which knows where each character began.
+
+    A training cuts the stream anywhere. Going on with the rest of the character it cut, the far end takes the first
+    0 of that rest for a start bit, and with no pause in the data everything after it is read shifted as well."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._fed = 0                                       # bits queued so far
+        self._runs = deque()                                # (_fed when queued, the bytes, their data bits)
+
+    def extend(self, bits) -> None:
+        bits = list(bits)
+        super().extend(bits)
+        self._fed += len(bits)
+
+    def put(self, data: bytes, data_bits: int = 8) -> None:
+        """Queue start-stop characters: start bit 0, data bits LSB first, stop bit 1."""
+        at = self._fed - len(self)                          # the bit that goes out next
+        while self._runs and self._runs[0][0] + len(self._runs[0][1]) * (self._runs[0][2] + 2) <= at:
+            self._runs.popleft()
+        if data:
+            self._runs.append((self._fed, bytes(data), data_bits))
+        for value in data:
+            self.extend([0] + [(value >> i) & 1 for i in range(data_bits)] + [1])
+
+    def whole_character(self) -> None:
+        """If the next bit lies inside a character, that character goes out again from its start bit."""
+        at = self._fed - len(self)
+        for first, data, data_bits in self._runs:
+            index, sent = divmod(at - first, data_bits + 2)
+            if 0 <= index < len(data):
+                if sent:
+                    bits = [0] + [(data[index] >> i) & 1 for i in range(data_bits)] + [1]
+                    self.extendleft(reversed(bits[:sent]))
+                return
+
+
+@lru_cache(maxsize=None)
+def _link_class():
+    """Loaded with the first call that needs it. An import in a function looks the module up every time."""
+    from v42_lapm import V42Link
+    return V42Link
 
 
 class V42Layer:
@@ -185,6 +280,10 @@ class V42Layer:
         if rate:
             state.note_rtt(srtt / rate, "lapm srtt", (getattr(link, "_rttvar", None) or srtt / 2) / rate)
 
+    UNHEARD_TRAININGS = 2               # with no sign between them that the far end reads us: then V.42 ends the call
+    _v42_questions = None
+    _v42_unheard_times = _v42_unheard_acked = 0
+
     def _v42_setup(self) -> None:
         self._v42 = None
         self._v42_late_used = self._v42_late_disarmed = False
@@ -199,6 +298,8 @@ class V42Layer:
         self._v42_establishment_taken = False
         self._v42_establishment_episode = 0
         self._v42_retry_link = None
+        self._v42_good_mark = None
+        self._v42_steady = None                         # the established link that _v42_check found nothing to do for
         self._v42_retry_seen = 0
         self._v42_est_window = None      # receive evidence window while our establishment goes unanswered
         self._v42_peer_left = None       # evidence that the ADP-confirmed peer is not running LAPM
@@ -210,6 +311,8 @@ class V42Layer:
         self._v42_left_recovery = None   # peer-left evidence handed to the modulation owner for a rate exchange
         self._v42_left_recovery_taken = False
         self._v42_left_recovery_used = False
+        self._v42_trained_again = False  # a full retrain has completed since V.42 began
+        self._v42_peer_text = False      # the far end has sent start-stop text since V.42 or a full retrain
         self._v42_adp_tail = ''          # the last received line bits, for an ADP across two groups
         self._v42_adp_run = None         # [first, last] receive-stream index of the ADP seen last
         self._v42_lock = threading.RLock()
@@ -220,6 +323,9 @@ class V42Layer:
         self._v42_calling = False
         self._v42_direct = False
         self._v42_hold = bytearray()
+        self._v42_unread: list[int] = []
+        self._v42_detect_tally = _StartStopTally()
+        self._v42_detect_text, self._v42_rx_chars = False, 0
         self._v42_adp_framer = _Framer()
         self._v42_adp_detector = None
         self._v42_adp_armed = False
@@ -262,16 +368,27 @@ class V42Layer:
     START_STOP_Z = 5.0
 
     def _v42_peer_evidence_due(self) -> bool:
-        """Originator, ADP seen, protocol phase, our establishment unanswered past its first T401 round.
+        """Originator, ADP seen or LAPM agreed in V.8, protocol phase, our establishment unanswered past its first
+        T401 round.
 
         From then on our flags and XID/SABME have been on the line for at least SRTT + 4 RTTVAR, so a V.42
         answerer that decoded our ODP has had a full measured round trip to leave mark idle for flags."""
         link = self._v42
         return (link is not None and self._v42_calling and self.v42_mode == 'detect'
                 and not self._v42_ever_established and getattr(link, '_phase', None) == 'protocol'
-                and link.state == 'idle' and getattr(link, 'adp_seen', False)
+                and link.state == 'idle'
+                and (getattr(link, 'adp_seen', False) or self._v42_judges_direct_peer())
                 and getattr(link, 'rx_frames_ok', 1) == 0
                 and link.stats.get('t401_expiries', 0) > self._v42_est_expiry_base)
+
+    def _v42_judges_direct_peer(self) -> bool:
+        """A peer that agreed LAPM in V.8 and has sent neither ADP nor flags is judged only while a retrain is left to
+        help it, or when it has had one; else N400 decides. Not during a rate exchange, which restarts the
+        establishment."""
+        budget = self.__dict__.get('_retrain_budget')
+        return (self._v42_direct and self._v42_can_renegotiate() and not self._v42_confirmed()
+                and (self._v42_trained_again or budget is None or budget.used < budget.limit)
+                and not self.v42_rate_exchange_active())
 
     def _v42_reply_due_rx_index(self, link) -> int | None:
         """Receive-stream bit index by which an ADP peer that is still in V.42 has switched to flags.
@@ -289,37 +406,49 @@ class V42Layer:
         initiator), and the peer's answer to our first frame takes another. So the reply is due two SRTT plus
         4 RTTVAR of receive bits after that position, again erring late. The position is snapshotted when the owner
         sees the new rate epoch after processing a receive block, so it can only fall after the peer's first new
-        data bit: a late snapshot delays the judgement, it never brings stale marks into it."""
+        data bit: a late snapshot delays the judgement, it never brings stale marks into it.
+
+        A link without ODP (LAPM agreed in V.8, or an ADP read leniently) sends flags from its first bit on: one T401
+        is the round trip and its slack. The link may be younger than the last physical restart, so the later of the
+        two counts."""
+        effective = getattr(link, '_t401_effective_bits', None)
+        if not callable(effective):
+            return None                                  # not an LAPM link
+        rx_rate = getattr(self, 'rx_bit_rate', None) or link.rate
+        scale = rx_rate / link.rate
+        direct = self._v42_direct_rx_index + int(effective() * rx_rate / link.rate) if self._v42_direct else None
         if self._v42_establishment_episode != 0:
             anchor = self._v42_restart_rx_index
             flags_tx = 0
         else:
-            anchor = self._v42_adp_rx_index
+            anchor = None if self._v42_direct else self._v42_adp_rx_index
             flags_tx = getattr(link, 'protocol_started_at', None)
-        effective = getattr(link, '_t401_effective_bits', None)
-        if anchor is None or flags_tx is None or not callable(effective):
-            return None                                  # not an LAPM link, or nothing pairs the streams yet
-        rx_rate = getattr(self, 'rx_bit_rate', None) or link.rate
-        scale = rx_rate / link.rate
+        if anchor is None or flags_tx is None:
+            return direct                                # None: nothing pairs the streams yet
         measured = getattr(link, '_srtt', None) is not None
         srtt = link._srtt if measured else effective()
         rttvar = link._rttvar if measured else effective() / 4
         if self._v42_establishment_episode != 0:
-            return anchor + int((2 * srtt + 4 * rttvar) * scale)
+            return max(anchor + int((2 * srtt + 4 * rttvar) * scale), direct or 0)
         return anchor + int((flags_tx + 4 * rttvar) * scale)
 
     def _v42_establishment_rx(self, link, bits) -> None:
-        """Classify what an ADP-confirmed peer sends while our establishment goes unanswered.
+        """Classify what a V.42 peer (ADP seen, or LAPM agreed in V.8) sends while our establishment goes unanswered.
 
         One window is one T401 of receive bits, all at or after the stream position by which the peer's answer to
         our flags is due (_v42_reply_due_rx_index), and only once a T401 has also expired on our side. A peer idling
         in flags is running V.42 (N400 decides). Near half ones is a receive path decoding noise (v42_receive_lost
         retrains). Above LAPM_MAX_ONES no LAPM transmitter can be the source, so the peer has left V.42: record the
         evidence; _v42_check falls back to non-error-correcting operation as V.42 7.2.2 permits and as AT\\N3
-        (auto-reliable) promises."""
+        (auto-reliable) promises. A peer that agreed LAPM in V.8 and sends text instead is read well and not deaf:
+        N400 decides, as before."""
+        if (self._v42_direct and not self._v42_peer_text
+                and self._v42_rx_start_stop.run_z() >= self.START_STOP_Z):
+            self._v42_peer_text = True
         due = self._v42_reply_due_rx_index(link)
         if (due is None or not self._v42_peer_evidence_due() or getattr(link, 'peer_flag_fill', False)
-                or self._v42_left_recovery is not None):
+                or self._v42_direct and self._v42_peer_text
+                or self._v42_left_recovery is not None or self._v42_establishment_request is not None):
             self._v42_est_window = None
             return
         end = self._v42_rx_total                         # receive-stream index just past these bits
@@ -336,7 +465,7 @@ class V42Layer:
         counted = bits[first - (end - len(bits)):] if first > end - len(bits) else bits
         window['bits'] += len(counted)
         window['ones'] += sum(counted)
-        if window['bits'] < window['need']:
+        if window['bits'] < window['need'] or self._v42_frame_begun(link):
             return
         ones = window['ones'] / window['bits']
         self._v42_est_window = None      # the next group opens a fresh window
@@ -361,7 +490,7 @@ class V42Layer:
         (_v42_check), and a retrain if the ADP comes again after that. An ADP counts when it begins after our flags
         have had their round trip; the rest of an earlier one does not. It is judged one longest frame after it began:
         a valid frame in that time shows that the peer does read us, or that the ADP was data inside the frame (Codex,
-        2026-12-26). One that comes later still withdraws the request (_v42_adp_disproved)."""
+        2026-12-26). One that comes later still withdraws the request (_v42_peer_answered)."""
         effective = getattr(link, '_t401_effective_bits', None)
         if (not callable(effective) or not self._v42_calling or self._v42_ever_established
                 or not self._v42_can_renegotiate()
@@ -373,13 +502,7 @@ class V42Layer:
         text = self._v42_adp_tail + ''.join(map(str, bits))
         self._v42_adp_tail = text[-2 * self.ADP_AGAIN_BITS:]        # with what lies between two bursts
         origin = self._v42_rx_total - len(text)
-        due = None if self._v42_direct and self._v42_establishment_episode == 0 else self._v42_reply_due_rx_index(link)
-        if self._v42_direct:
-            # Flags from this link's first bit on: one T401 is the round trip and its slack. The link may be younger
-            # than the last physical restart, so the later of the two counts.
-            flags_due = self._v42_direct_rx_index + int(
-                effective() * (getattr(self, 'rx_bit_rate', None) or link.rate) / link.rate)
-            due = flags_due if due is None else max(due, flags_due)
+        due = self._v42_reply_due_rx_index(link)
         for found in self.ADP_AGAIN.finditer(text):
             first, last = origin + found.start(), origin + found.end()
             run = self._v42_adp_run
@@ -407,6 +530,14 @@ class V42Layer:
 
     def v42_receive_lost(self) -> str | None:
         """A reason to retrain when the receive path is decoding noise, else None (see RX_LOST_T401); once."""
+        link, mark = self._v42, self._v42_good_mark
+        if self._v42_steady is not None and mark is not None and mark[0] == link.rx_frames_ok:      # nearly always
+            clean, damaged = link._hdlc.continuous_flags, link.stats['fcs_errors']     # see _v42_established_receive_lost
+            if 7 * clean >= self.RX_LOST_T401 * (link.rx_n401 + link.FRAME_OVERHEAD) * 8:
+                self._v42_good_mark = mark[0], self._v42_rx_total, damaged
+                return None
+            if damaged == mark[2]:
+                return None
         with self._v42_lock:
             link = self._v42
             established = self._v42_established_receive_lost(link)
@@ -419,6 +550,12 @@ class V42Layer:
                 return None
             expiries = link.stats.get("t401_expiries", 0) - self._v42_rx_lost_t401
             seen = self._v42_rx_seen
+            effective = getattr(link, "_t401_effective_bits", None)
+            if not self._v42_calling and callable(effective):
+                # An answerer waits for the caller's first frame with no timer of its own running: count the rounds in
+                # received bits. A step in the network delay just after B1 left one decoding noise; it asked for
+                # nothing, and had given V.42 up when the caller's own recovery came 20 s later (2026-12-27).
+                expiries = int(seen * link.rate / ((getattr(self, "rx_bit_rate", None) or link.rate) * effective()))
             # Evidence floor: at least three maximum-length frames' worth of bits over those rounds. A peer sending
             # frames would have put that much on the line; a few bits that happen to be half ones say nothing.
             from v42_lapm import FRAME_OVERHEAD_OCTETS
@@ -439,7 +576,8 @@ class V42Layer:
                                            t401_expiries=link.stats.get('t401_expiries', 0),
                                            episode=self._v42_establishment_episode)
                 return None
-            if not self.RX_LOST_ONES[0] <= ones <= self.RX_LOST_ONES[1]:
+            if (not self.RX_LOST_ONES[0] <= ones <= self.RX_LOST_ONES[1]
+                    or not self._v42_calling and tally.z() >= self.START_STOP_Z):       # read well, and not LAPM
                 return None
             self._v42_rx_lost_t401 = link.stats.get("t401_expiries", 0)
             self._v42_rx_seen = self._v42_rx_ones = 0
@@ -491,7 +629,7 @@ class V42Layer:
     def _v42_request_physical_recovery(self, link, why, **more) -> None:
         from v42_lapm import N400
         effective = getattr(link, '_t401_effective_bits', None)
-        self._v42_establishment_request = dict(episode=self._v42_establishment_episode,
+        self._v42_establishment_request = dict(why=why, episode=self._v42_establishment_episode,
             adp_seen=bool(getattr(link, 'adp_seen', False)),
             peer_flag_fill=bool(getattr(link, 'peer_flag_fill', False)),
             t401_expiries=link.stats.get('t401_expiries', 0),
@@ -502,32 +640,58 @@ class V42Layer:
         self._v42_establishment_taken = False
         link._event(why + '; requesting physical recovery')
 
-    def _v42_adp_disproved(self) -> bool:
-        """A valid frame arrived after a repeated ADP asked for a recovery and before the owner began it."""
-        return getattr(self._v42, 'rx_frames_ok', 0) > 0
+    @staticmethod
+    def _v42_frame_begun(link) -> bool:
+        """A flag has come in, and neither seven ones nor an end of the frame since: it may be the peer's answer."""
+        return bool(getattr(getattr(link, '_hdlc', None), 'active', False))
+
+    def _v42_peer_answered(self, marks: bool) -> bool:
+        """After an ADP or ``marks`` asked for a recovery, and before the owner began it, the peer has answered: a
+        valid frame, or flags or text where there were marks."""
+        link = self._v42
+        return (getattr(link, 'rx_frames_ok', 0) > 0
+                or marks and (getattr(link, 'peer_flag_fill', False) or self._v42_peer_text))
 
     def v42_take_establishment_recovery(self) -> dict | None:
-        """One owner-side handoff per exhausted establishment episode."""
+        """One owner-side handoff per exhausted establishment episode, or earlier on what the peer sends."""
         with self._v42_lock:
-            if self._v42_establishment_request is None or self._v42_establishment_taken:
+            request = self._v42_establishment_request
+            if request is None or self._v42_establishment_taken:
                 return None
-            if self._v42_establishment_request.get('peer_adp_again') and self._v42_adp_disproved():
-                self._v42_establishment_request = None
-                return None
+            marks = bool(request.get('peer_marks'))
+            if marks or request.get('peer_adp_again'):
+                if self._v42_peer_answered(marks):
+                    self._v42_establishment_request = None
+                    return None
+                # A rate exchange restarts the establishment, and the peer is then judged afresh.
+                if self.v42_rate_exchange_active() or marks and self._v42_frame_begun(self._v42):
+                    return None
             self._v42_establishment_taken = True
-            return dict(self._v42_establishment_request)
+            return dict(request)
 
     def v42_recover_establishment(self) -> bool:
         """Run only in the modulation owner, never from a transmit-bit callback."""
         evidence = self.v42_take_establishment_recovery()
         if evidence is None:
             return False
-        reason = 'confirmed V.42 establishment unanswered'
+        reason = evidence.pop('why')
         self._ladder.establishment_recovery(reason, **evidence)
         self.request_retrain(reason)
         if getattr(self, '_phase', None) == 'failed':
             self.v42_mode = 'lost'
         return True
+
+    def _v42_deaf_peer(self) -> bool:
+        """A peer that agreed LAPM in V.8, idles in marks and has shown nothing yet that says it reads our data.
+
+        KEEP 2026-12-30: our signal reached it 10 ms later from the middle of the training on. It still read our MP,
+        but no data: only marks for 21 s, two rate changes of its own that did not help, then it hung up. We read it
+        without an error, so nothing on our side asked for a retrain. An ADP is an answer to our ODP, so a peer that
+        sent one has read us; this one never has. After one rate exchange, its or ours, a full retrain lets it learn
+        our signal again; marks from a peer that has trained again are those of one without LAPM."""
+        return (self._v42_peer_left is not None and self.v42_mode == 'detect' and self._v42_direct
+                and not self._v42_ever_established and not self._v42_trained_again
+                and self._v42_peer_left.get('kind') is None)
 
     def _v42_can_renegotiate(self) -> bool:
         """The modulation owner can run a physical rate renegotiation (V.34 11.6, else a retrain)."""
@@ -542,8 +706,11 @@ class V42Layer:
         with self._v42_lock:
             if self._v42_left_recovery is None or self._v42_left_recovery_taken:
                 return None
-            if self._v42_left_recovery.get('kind') == 'adp-again' and self._v42_adp_disproved():
+            marks = self._v42_left_recovery.get('kind') != 'adp-again'
+            if self._v42_peer_answered(marks):
                 self._v42_left_recovery, self._v42_left_recovery_used = None, False
+                return None
+            if marks and self._v42_frame_begun(self._v42):
                 return None
             self._v42_left_recovery_taken = True
             return dict(self._v42_left_recovery)
@@ -556,17 +723,15 @@ class V42Layer:
         if evidence is None:
             return False
         reason = ('the peer repeats its ADP, so it does not read us' if evidence.get('kind') == 'adp-again' else
-                  'ADP peer idles in marks while our establishment goes unanswered')
+                  ('ADP peer' if self._v42_confirmed() else 'far end')
+                  + ' idles in marks while our establishment goes unanswered')
         if self.v42_rate_exchange_active():
             self._ev(f'{reason}: a rate exchange is already under way; it restarts establishment')
             return True
         try:
             self.request_rate_change()
             self._ev(f'{reason}: connected rate exchange so the peer can restate its receive rate')
-        except RuntimeError as exc:
-            self._ev(f'{reason}: no connected rate exchange ({exc}); retraining')
-            self.request_retrain(reason)
-        except ValueError as exc:
+        except (RuntimeError, ValueError) as exc:
             self._ev(f'{reason}: no connected rate exchange ({exc}); retraining')
             self.request_retrain(reason)
         if getattr(self, '_phase', None) == 'failed':
@@ -611,6 +776,40 @@ class V42Layer:
         return (f"receive path lost: every frame from the peer failed its FCS ({damaged}) and none was valid "
                 f"for {span / max(1, link.rate):.1f} s ({self.RX_LOST_T401} T401 rounds) on an established link")
 
+    def v42_unheard(self) -> str | None:
+        """A reason to train again when the far end is read well but answers none of V.42's questions, else None; once until
+        it answers, and no more than UNHEARD_TRAININGS times if no training helps.
+
+        It does not read us then. After a gap of 0.2 to 0.4 s in the sound an original modem went on sending flags and read
+        nothing for 23 s, until its own V.42 gave up and it hung up (2026-12-31). Our N400 rounds take minutes with their
+        growing pauses. A question counts only if its answer cannot have been damaged on the way."""
+        if not (getattr(self._v42, "_tries", 0) or self._v42_unheard_times or self._v42_questions is not None):
+            return None                                         # nearly always; MNP has no _tries
+        with self._v42_lock:
+            link, seen = self._v42, self._v42_questions
+            tries = getattr(link, "_tries", None)
+            if self._v42_unheard_times and tries is not None and (
+                    link.stats["wire_acked"] != self._v42_unheard_acked or not tries and link._t401_at is None):
+                self._v42_unheard_times = 0                     # acknowledged or answered: it reads us
+            if (not tries or self.v42_mode != "lapm" or link.state != "lapm" or link._renegotiation is not None
+                    or self._v42_unheard_times >= self.UNHEARD_TRAININGS):
+                self._v42_questions = None
+                return None
+            damaged = link.stats["fcs_errors"], link.stats["hdlc_bad"]
+            if seen is None or seen["link"] is not link or tries < seen["asked"]:
+                seen = self._v42_questions = dict(link=link, asked=0, ignored=0, hurt=False, damaged=damaged,
+                                                  frames=link.rx_frames_ok, told=False)
+            if damaged != seen["damaged"]:
+                seen.update(damaged=damaged, hurt=True)
+            if tries > seen["asked"]:
+                seen.update(asked=tries, ignored=seen["ignored"] + (not seen["hurt"]), hurt=False)
+            if (seen["told"] or tries < self.RX_LOST_T401 or seen["ignored"] < 2
+                    or not (link.rx_frames_ok > seen["frames"] or link._hdlc.continuous_flags)):
+                return None
+            seen["told"] = True
+            self._v42_unheard_times, self._v42_unheard_acked = self._v42_unheard_times + 1, link.stats["wire_acked"]
+        return f"the far end is read well and left {tries} of our V.42 questions unanswered: it does not read us"
+
     # -- control -------------------------------------------------------------------
     # The policy asks from its own thread while the sender runs the same link's timers: each of these is one step
     # under the engine's lock, on the link the question was put to and no other.
@@ -638,6 +837,7 @@ class V42Layer:
             # A new receiver: what the old one damaged says nothing about it. On an idle link no valid frame would
             # clear the watch, and the first bits after a retrain we had answered asked for another.
             self._v42_good_mark = None
+            getattr(link, "line_began_again", lambda: None)()
             rate = max(int(bit_rate), 300)
             previous = link.rate
             if rate == previous:
@@ -681,6 +881,8 @@ class V42Layer:
             self._v42_left_recovery = None
             self._v42_left_recovery_taken = False
             self._v42_left_recovery_used = False
+            self._v42_trained_again = False
+            self._v42_peer_text = False
             self._v42_adp_tail, self._v42_adp_run = '', None
             rate = max(rate or getattr(self, "bit_rate", 0), 300)
             extra = max(0.0, float(self.v42_detect_extra_seconds)) if detect else 0.0
@@ -712,6 +914,10 @@ class V42Layer:
                 self._v42.detect_hold = self._v42_detect_hold
             self._v42_bits = 0
             self._v42_rx_chars = 0
+            self._v42_rx_char_at = 0                        # our bit at which the last of them came
+            self._v42_detect_tally = _StartStopTally()      # received bits of the detection phase,
+            self._v42_detect_text = False                   # and whether they are text
+            self._v42_unread = []      # from the first character after T400 on: for the terminal if there is no V.42
             self._v42_detect_deadline = int(detect_seconds * rate) if detect else 10 ** 9
             if establish_seconds is None:
                 establish_seconds = self._v42_window_seconds()
@@ -721,6 +927,7 @@ class V42Layer:
             self._v42_rx_start_stop = _StartStopTally()     # the same bits, read as start-stop characters
             self._v42_rx_lost_t401 = 0                     # T401 expiries already accounted to an earlier episode
             self._v42_rx_total = 0                          # every received line bit (established-link watch)
+            self._v42_questions, self._v42_unheard_times = None, 0      # what v42_unheard counts
             self._v42_good_mark = None                      # (rx_frames_ok, bits, fcs_errors) at the last valid frame
             self.v42_mode = "detect"
 
@@ -759,7 +966,7 @@ class V42Layer:
         scheduling boundary use the existing single-bit path. Holding the
         layer lock prevents RX or application writes changing a queued run.
         """
-        from v42_lapm import V42Link
+        V42Link=_link_class()
         if count<0:raise ValueError('bit count must be nonnegative')
         single=self.v42_tx_bit
         if getattr(single,'__func__',None) is not V42Layer.v42_tx_bit:
@@ -770,12 +977,38 @@ class V42Layer:
                 link=self._v42
                 if (self.v42_mode=='lapm' and type(link) is V42Link
                         and link.state=='lapm' and not self._v42_hold):
-                    queued=link.take_queued_tx(count-len(bits))
-                    if queued:
+                    left,waiting=count-len(bits),len(link._tx)
+                    if waiting<left and link.queue_idle_flags(left-waiting):
+                        self._v42_check()
+                        waiting=left                        # at least
+                    if waiting:
+                        queued=link.take_queued_tx(left)
                         self._v42_bits+=len(queued)
-                        bits.extend(queued)
+                        bits+=queued
                         continue
+                elif self.v42_mode not in ('lost','detect','lapm','recovering'):
+                    bits.extend(self._plain_tx_bits(count-len(bits)))
+                    continue
                 bits.append(single())
+                bits.extend(self._v42_same_answer(link,count-len(bits)))
+        return bits
+
+    def _v42_same_answer(self, link, limit: int) -> list[int]:
+        """While the link is being established: the bits after one from ``v42_tx_bit`` that are waiting in the link
+        already, or the flags it would send next. Nothing changes with them but the clocks, so ``_v42_check`` would find
+        what it just found, until the time to establish runs out. Not while an ADP may still be read more leniently: that
+        waits for its place in our ODP (``_v42_lenient_adp``)."""
+        from v42_lapm import V42Link
+        if (self.v42_mode != 'detect' or link is not self._v42 or type(link) is not V42Link or link.state != 'idle'
+                or self._v42_adp_detector is not None and not (link.adp_seen or self._v42_direct)):
+            return []
+        if not (self._v42_calling and self._v42_confirmed()):
+            limit = min(limit, int(self._v42_establish_deadline) - self._v42_bits)
+        if not link._tx:
+            link.queue_idle_flags(limit)
+        bits = link.take_waiting(limit)
+        self._v42_bits += len(bits)
+        self._v42_arm_adp_detector()
         return bits
 
     def v42_rx_bits(self, bits) -> bytes:
@@ -803,28 +1036,34 @@ class V42Layer:
                     self._v42_rx_seen += len(bits)
                     self._v42_rx_ones += sum(bits)
                     self._v42_rx_start_stop.push(bits)
-                for bit in bits:
-                    if (self.v42_mode == "detect" and self._v42_adp_detector is not None
-                            and self._v42_adp_armed):
-                        got = self._v42_adp_framer.push_with_gaps([bit])
-                        if got:
-                            # Only characters that cannot belong to an ADP mean the peer is talking without one.
-                            from v42_detect import ADP_NO_V42, ADP_V42
-                            adp = set(ADP_V42) | set(ADP_NO_V42)
-                            self._v42_rx_chars += sum(1 for char, _gap in got if char not in adp)
-                            if self._v42_adp_trace_enabled:
-                                room = self.ADP_TRACE_LIMIT - len(self._v42_adp_trace_bytes)
-                                if room > 0:
-                                    kept = got[:room]
-                                    self._v42_adp_trace_bytes.extend(char for char, _gap in kept)
-                                    self._v42_adp_trace_gaps.extend(gap for _char, gap in kept)
-                                if len(got) > room:
-                                    self._v42_adp_trace_truncated = True
-                            self._v42_adp_detector.feed(
-                                bytes(char for char, _gap in got),
-                                [gap for _char, gap in got],
-                            )
-                    self._v42.rx_bit(bit)
+                if self.v42_mode == "detect" and not self._v42_direct and getattr(link, "_phase", None) == "detect":
+                    bits = list(bits)
+                    self._v42_listen(bits)
+                elif self._v42_unread:
+                    self._v42_unread = []                   # there is V.42: they were not for the terminal
+                watched = (self.v42_mode == "detect" and self._v42_adp_detector is not None and self._v42_adp_armed)
+                if type(link) is V42Link and getattr(link.rx_bit, '__func__', None) is V42Link.rx_bit:
+                    if watched:
+                        # Both look at the same characters while the link detects: at most one ends in zeros and the
+                        # ones after them, so in parts like that each sees what the other has when it ends.
+                        bits, at = dsp_native.as_bits(bits), 0
+                        while at < len(bits):
+                            end = len(bits)
+                            if link._phase == "detect":
+                                one = bits.find(1, at)
+                                zero = bits.find(0, one) if one >= 0 else -1
+                                end = zero if zero >= 0 else end
+                            part = bits[at:end]
+                            self._v42_adp_characters(part)
+                            link.rx_bits(part)
+                            at = end
+                    else:
+                        link.rx_bits(bits)
+                else:
+                    for bit in bits:
+                        if watched:
+                            self._v42_adp_characters([bit])
+                        self._v42.rx_bit(bit)
                 if self.v42_mode == "detect":
                     if self._v42_adp_rx_index is None and getattr(link, "adp_seen", False):
                         self._v42_adp_rx_index = self._v42_rx_total   # end of the group it was recognised in: late
@@ -832,13 +1071,92 @@ class V42Layer:
                     self._v42_adp_again(link, bits)
                 self._v42_check()
                 return b""
+            if self._v42_unread:
+                bits, self._v42_unread = self._v42_unread + list(bits), []
             late = self._v42_late_flags(bits)
             if late is not None:
                 return late
         return self._plain_rx_bits(bits)
 
+    def _v42_adp_characters(self, bits) -> None:
+        """The characters that end in ``bits``, for the lenient look for an ADP."""
+        got = self._v42_adp_framer.push_with_gaps(bits)
+        if not got:
+            return
+        # Only characters that cannot belong to an ADP mean the peer is talking without one.
+        others = sum(1 for char, _gap in got if char not in _ADP_CHARACTERS)
+        if others:
+            self._v42_rx_chars += others
+            self._v42_rx_char_at = self._v42_bits
+        if self._v42_adp_trace_enabled:
+            room = self.ADP_TRACE_LIMIT - len(self._v42_adp_trace_bytes)
+            if room > 0:
+                kept = got[:room]
+                self._v42_adp_trace_bytes.extend(char for char, _gap in kept)
+                self._v42_adp_trace_gaps.extend(gap for _char, gap in kept)
+            if len(got) > room:
+                self._v42_adp_trace_truncated = True
+        for char, gap in got:                               # it only looks at the last four
+            self._v42_adp_detector.feed(bytes((char,)), [gap])
+
+    def v42_rx_groups(self, bits, ends) -> bytes:
+        """``v42_rx_bits`` for every group of ``bits``, given where each of them ends; many at once where that gives the
+        same."""
+        out, at = b"", 0
+        while at < len(bits):
+            count, data = self.v42_rx_run(bits, at, ends)
+            if not count:
+                end = ends[bisect_right(ends, at)]
+                count, data = end - at, self.v42_rx_bits(list(bits[at:end]))
+            out += data
+            at += count
+        return out
+
+    def v42_rx_run(self, bits, start: int, group):
+        """As many of ``bits`` from ``start`` on as can be taken at once with the same result as ``v42_rx_bits`` for
+        every group of them (``group``: how many bits each has, or where each ends): (how many, application bytes). None where they have to come group by group."""
+        V42Link = _link_class()
+        with self._v42_lock:
+            link, count = self._v42, len(bits) - start
+            if (self.v42_mode == 'lapm' and type(link) is V42Link and link.state == 'lapm'
+                    and getattr(link.rx_bit, '__func__', None) is V42Link.rx_bit):
+                count = link.rx_run(bits, start, group) - start
+                self._v42_rx_total = getattr(self, "_v42_rx_total", 0) + count
+                self._v42_check()
+                return count, b""
+        if self.v42_mode == 'off':
+            return count, self.v42_rx_bits(bits[start:])
+        return 0, b""
+
+    def _v42_listen(self, bits) -> None:
+        """Received bits while we wait for an ADP: are they text, and which are for the terminal if none comes?"""
+        tally = self._v42_detect_tally
+        frames = tally.frames
+        first = tally.push(bits)
+        if self._v42_unread:
+            self._v42_unread += bits
+        elif first is not None and self._v42_bits > self._v42_detect_deadline:
+            self._v42_unread = [1] + bits[first:]
+        if self._v42_rx_chars and not self._v42_detect_text and tally.frames != frames:
+            self._v42_detect_text = tally.run_z() >= self.START_STOP_Z
+
     # Back-to-back HDLC flags that send a caller which fell back to start-stop data into LAPM after all.
     LATE_PEER_FLAG_FILL = 16
+
+    def _plain_after_training(self, sent: PlainBits, framer: _Framer | None = None) -> bytes:
+        """Start-stop data goes on after a training: both directions with a whole character. Returns what had come whole
+        before it and was still held back; it goes to the DTE ahead of all that follows."""
+        came = b""
+        with self._v42_lock:
+            sent.whole_character()
+            if framer is not None:
+                if self.v42_mode == "failed":
+                    # The watch for late flags may hold the end of a character that came whole.
+                    held = self._v42_unread + self._v42_late_pending
+                    self.v42_rx_discard()
+                    came = self._plain_rx_bits(held)
+                framer.buf.clear()
+        return came
 
     def v42_rx_discard(self) -> None:
         """The engine discarded its received start-stop data (a retrain's holdback, a new deframer): drop the line
@@ -847,7 +1165,7 @@ class V42Layer:
         if lock is None:
             return                                          # the layer is not set up yet: nothing is held
         with lock:
-            self._v42_late_pending = []
+            self._v42_late_pending, self._v42_unread = [], []
             self._v42_late_sr = self._v42_late_run = self._v42_late_since = 0
 
     def _v42_late_flags(self, bits) -> bytes | None:
@@ -877,6 +1195,14 @@ class V42Layer:
             return None
         sr, run, since = self._v42_late_sr, self._v42_late_run, self._v42_late_since
         pending = self._v42_late_pending
+        if run < 2 and not pending and len(bits):
+            line = bytes(map(bool, bits))
+            seen = _LAST_BITS[sr] + line
+            if b"\0\1\1\1\1\1\1\0" not in seen[1:]:            # no flag ends here: all of it is start-stop data
+                since += len(line)
+                self._v42_late_sr, self._v42_late_since = _BITS_NUMBER[seen[-8:]], since
+                self._v42_late_run = 0 if since > 8 else run
+                return self._plain_rx_bits(list(line))
         release = []
         for i, bit in enumerate(bits):
             pending.append(1 if bit else 0)
@@ -945,6 +1271,8 @@ class V42Layer:
             self._plain_feed_bytes(data)
 
     def v42_read(self) -> bytes:
+        if self._v42_steady is not None and not (self._v42_rx or self._v42._out):
+            return b""
         with self._v42_lock:
             if self._v42_rx:
                 out = bytes(self._v42_rx)
@@ -982,6 +1310,9 @@ class V42Layer:
 
     def v42_set_local_busy(self, busy: bool) -> None:
         """Throttle an established LAPM peer while DTE receive flow is paused."""
+        if (getattr(self._v42, "_renegotiation", None) is None          # that is busy on its own account; asked first,
+                and getattr(self._v42, "_local_busy", busy) == busy):   # as the audio thread can end it in between
+            return                              # told for every packet; nothing new, or no link to tell
         from v42_lapm import V42Link
         with self._v42_lock:
             if self.v42_mode == "lapm" and type(self._v42) is V42Link:
@@ -1027,7 +1358,7 @@ class V42Layer:
         from v42_lapm import V42Link
         with self._v42_lock:
             if self.v42_mode == "lapm" and type(self._v42) is V42Link:
-                started = self._v42.release()
+                started = self._v42.release(ending=True)
                 self._v42_local_release = started
                 return started
         return False
@@ -1045,6 +1376,8 @@ class V42Layer:
 
     def v42_read_break_events(self) -> list[dict]:
         """Collect LAPM break indications/confirmations for the DCE control function."""
+        if not getattr(self._v42, "_break_events", None):
+            return []                           # asked twice for every packet: no lock for what is nearly always empty
         from v42_lapm import V42Link
         with self._v42_lock:
             if self.v42_mode == "lapm" and type(self._v42) is V42Link:
@@ -1069,6 +1402,13 @@ class V42Layer:
     def _v42_check(self) -> None:
         link = self._v42
         state = link.state
+        steady = self._v42_steady
+        if steady is not None:
+            stats = link.stats
+            if (steady[0] is link and state == "lapm" == self.v42_mode and stats['t401_expiries'] == steady[1]
+                    and stats.get('srtt_ms') == steady[2] and not (self._v42_hold or link._compression_error)):
+                return
+            self._v42_steady = None
         self._v42_note_retries(link)
         srtt_ms = getattr(link, "stats", {}).get("srtt_ms") if self.call_measurements is not None else None
         if srtt_ms and srtt_ms != getattr(self, "_v42_noted_srtt_ms", None):
@@ -1078,9 +1418,17 @@ class V42Layer:
             self._v42_ever_established = True
             self._v42_establishment_request = None
             self._v42_establishment_taken = False
+        deaf = self._v42_deaf_peer()
+        if deaf and (self._v42_left_recovery_used or self._v42_establishment_episode):
+            evidence, self._v42_peer_left = self._v42_peer_left, None
+            self._v42_request_physical_recovery(
+                link, 'far end still idles in marks after a rate exchange, so it does not read us',
+                peer_marks=True, ones=evidence['ones'], rx_bits=evidence['rx_bits'])
+            return
         if (self._v42_peer_left is not None and self.v42_mode == 'detect'
                 and not self._v42_ever_established and not self._v42_left_recovery_used
                 and self._v42_peer_left.get('kind') != 'start-stop'
+                and (deaf or not self._v42_direct or self._v42_peer_left.get('kind') == 'adp-again')
                 and self._v42_can_renegotiate()):
             # Marks are what a V.42 peer that left LAPM sends, and also what one that cannot decode our frames
             # idles in (Party Bowl 2026-12-12: ADP, then marks; our XID unanswered; its next MP asked us to drop
@@ -1096,12 +1444,13 @@ class V42Layer:
                 link._event('the peer repeats its ADP although our flags have reached it: it does not read us; '
                             'asking it to restate its receive rate')
             else:
-                link._event(f"ADP peer idles in marks: {evidence['ones']:.3f} ones over {evidence['rx_bits']} received "
-                            f"bits while our establishment goes unanswered; asking the peer to restate its receive "
-                            f"rate before any non-error-correcting fallback")
+                link._event(f"{'far end' if deaf else 'ADP peer'} idles in marks: {evidence['ones']:.3f} ones over "
+                            f"{evidence['rx_bits']} received bits while our establishment goes unanswered; asking the "
+                            f"peer to restate its receive rate before any non-error-correcting fallback")
             ladder = self.__dict__.get('_call_ladder')
             if ladder is not None:
-                ladder.record('renegotiate', 'peer repeats its ADP' if again else 'ADP peer idles in marks',
+                ladder.record('renegotiate', 'peer repeats its ADP' if again else
+                              'far end idles in marks' if deaf else 'ADP peer idles in marks',
                               action='rate exchange' if again else 'rate exchange before fallback', **evidence)
             return
         if (self._v42_peer_left is not None and self.v42_mode == 'detect'
@@ -1113,7 +1462,7 @@ class V42Layer:
                             f"over {evidence['rx_bits']} received bits after {evidence['tries']} T401 round(s) "
                             f"unanswered; falling back to non-error-correcting operation")
             else:
-                link._event(f"ADP peer left V.42: {evidence['ones']:.3f} ones over {evidence['rx_bits']} received "
+                link._event(f"peer left V.42: {evidence['ones']:.3f} ones over {evidence['rx_bits']} received "
                             f"bits (above the LAPM maximum {self.LAPM_MAX_ONES:.3f}) after {evidence['tries']} "
                             f"T401 round(s) unanswered; falling back to non-error-correcting operation")
             ladder = self.__dict__.get('_call_ladder')
@@ -1245,6 +1594,8 @@ class V42Layer:
             if self._v42_hold:
                 link.write(bytes(self._v42_hold))
                 self._v42_hold.clear()
+            if type(link) is _link_class():
+                self._v42_steady = link, link.stats['t401_expiries'], link.stats.get('srtt_ms')
         elif self._v42_lenient_adp():
             return
         else:
@@ -1281,27 +1632,47 @@ class V42Layer:
                 self._v42_fallback()
 
     def _v42_detect_expired(self) -> bool:
-        """T400, judged on evidence: once the peer has sent characters (no ADP among them), T400 decides as V.42
-        says. While it has sent only marks, its ADP may still be crossing a long round trip that nothing measured
-        (V.22), so keep listening up to the outer round-trip bound before falling back."""
+        """T400, judged on evidence: once the peer has sent text, T400 decides as V.42 says. While it has sent only
+        marks, its ADP may still be crossing a long round trip that nothing measured (V.22), so keep listening up to
+        the outer round-trip bound before falling back."""
         return self._v42_bits > self._v42_detect_deadline and not self._v42_detect_hold()
 
     def _v42_detect_hold(self) -> bool:
         """True while a caller's peer has sent only marks and one more round trip has not passed: the measured one
-        (covering its estimate error), or the outer bound where nothing measured it (V.22)."""
-        if not self._v42_calling or getattr(self, "_v42_rx_chars", 1):
+        (covering its estimate error), or the outer bound where nothing measured it (V.22).
+
+        A few characters among the marks are not text yet: a far end that begins its own data phase later than we did
+        can put wrong bits on the line there, and its ADP comes after them (TuxedoCat 2026-12-30: 60 ms of wrong bits
+        1.0 s after we began, the ADP 0.3 s later). T400 runs once more from the last of them, up to the outer bound,
+        and without what the round trip added: our ODPs are there already. Text ends the wait at once."""
+        if not self._v42_calling or self._v42_detect_text:
             return False
+        rate, deadline = self._v42_params[0], self._v42_detect_deadline
+        if self._v42_rx_chars:
+            return self._v42_bits <= min(self._v42_rx_char_at + int(self._v42_detect_arg * rate),
+                                         deadline + int(self.V42_SILENT_DETECT_BOUND_S * rate))
         rtt = self._v42_measured_rtt()
         seconds = min(self.V42_SILENT_DETECT_BOUND_S, rtt) if rtt else self.V42_SILENT_DETECT_BOUND_S
-        bound = int(seconds * self._v42_params[0])
-        return self._v42_bits <= self._v42_detect_deadline + bound
+        return self._v42_bits <= deadline + int(seconds * rate)
 
-    def v42_restart_establishment(self) -> bool:
-        """Retry LAPM establishment after a physical-layer rate change, with a fresh N400 count and deadline."""
+    def v42_restart_establishment(self, *, trained: bool = False) -> bool:
+        """Retry LAPM establishment after a physical-layer rate change, with a fresh N400 count and deadline.
+
+        ``trained``: after a full retrain, whoever asked for it. The peer has learned our signal again in it, so marks
+        after that are no reason for another one (_v42_deaf_peer), whatever it sent before."""
         with self._v42_lock:
+            if trained:
+                self._v42_trained_again, self._v42_peer_text = True, False
             link = self._v42
             if link is None or self.v42_mode != "detect":
                 return False
+            self._v42_unread = []                           # it may end in the middle of a character
+            self._v42_rx_chars = 0                          # a few of them were the old stream's trouble; text was text
+            self._v42_detect_tally.reset(marked=True)       # the first 0 of the new one begins a character
+            # A new physical stream: what the old one brought says nothing about it (v42_receive_lost).
+            self._v42_rx_seen = self._v42_rx_ones = 0
+            self._v42_rx_start_stop.reset()
+            self._v42_rx_lost_t401 = getattr(link, 'stats', {}).get('t401_expiries', 0)
             restart = getattr(link, "restart_establishment", None)
             if restart is None:
                 return False
@@ -1315,7 +1686,6 @@ class V42Layer:
             # A new physical stream: judge the peer afresh, from this episode's first T401 round.
             self._v42_est_window = None
             self._v42_peer_left = None
-            self._v42_rx_start_stop.reset()  # frames decoded before the restart say nothing about the new stream
             self._v42_est_expiry_base = link.stats.get('t401_expiries', 0)
             self._v42_restart_rx_index = self._v42_rx_total
             self._v42_left_recovery = None
@@ -1428,6 +1798,8 @@ class V42Layer:
             self.v42_mode = 'lost'
             return
         self.v42_mode = "failed"
+        if getattr(self._v42, "adp_refused", False):
+            self._v42_unread = []                           # it was that ADP
         self._plain_feed_marks(24)               # let the peer's async receiver resync
         held, self._v42_hold = bytes(self._v42_hold), bytearray()
         if held:
@@ -1437,6 +1809,9 @@ class V42Layer:
     # -- defaults an engine overrides ---------------------------------------------------------
     def _plain_tx_bit(self) -> int:
         return 1
+
+    def _plain_tx_bits(self, count: int) -> list[int]:
+        return [self._plain_tx_bit() for _ in range(count)]
 
     def _plain_feed_bytes(self, data: bytes) -> None:
         raise NotImplementedError

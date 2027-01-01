@@ -13,7 +13,7 @@ import numpy as np
 
 
 class RateChangeMidTransferTests(unittest.TestCase):
-    def run_pair(self, who: str, cap: int, click=False, sender=lambda send: send):
+    def run_pair(self, who: str, cap: int, click=False, sender=lambda send: send, pairs=False, retrain=False):
         env = {"V34_CONNECTED_RATE": "1", "V34_TIMING_MODE": "data-gradient"}
         saved = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
@@ -34,10 +34,29 @@ class RateChangeMidTransferTests(unittest.TestCase):
         def pcm(x):
             return struct.pack("<160h", *np.clip(np.round(x), -32768, 32767).astype(int))
 
-        caller_sends, answerer_sends = (lambda m=m: m.tx_samples(160) for m in (caller, answerer))
+        ahead, together = {caller: [], answerer: []}, {caller: 0, answerer: 0}
+        waits, joined = {caller: b"", answerer: b""}, {caller: 0, answerer: 0}
+
+        def hear(m, packet):
+            waits[m] += packet
+            if pairs and len(waits[m]) == 320 and m.hears_in_pairs():
+                return b""                                        # with the next one
+            packet, waits[m] = waits[m], b""
+            joined[m] += len(packet) == 640
+            return m.feed_pcm(packet)
+
+        def frame(m):
+            if not ahead[m]:
+                two = pairs and m.sends_in_pairs()
+                made = m.tx_samples(320 if two else 160)
+                ahead[m] = [made[at:at + 160] for at in range(0, len(made), 160)]
+                together[m] += two
+            return ahead[m].pop(0)
+
+        caller_sends, answerer_sends = (lambda m=m: frame(m) for m in (caller, answerer))
         for _ in range(40 * 50):
             ctx, atx = np.array(caller_sends(), dtype=float), np.array(answerer_sends(), dtype=float)
-            caller_sends, answerer_sends = (sender(lambda m=m: m.tx_samples(160)) for m in (caller, answerer))
+            caller_sends, answerer_sends = (sender(lambda m=m: frame(m)) for m in (caller, answerer))
             ctx += rng.normal(0, 30, 160)
             atx += rng.normal(0, 30, 160)
             if click:                                                # on the B1 the caller receives
@@ -45,8 +64,8 @@ class RateChangeMidTransferTests(unittest.TestCase):
                 if getattr(rate, "phase", None) == "b1":
                     atx[40:44] += 9000 * np.array([1, -1, 1, -1])
                     click = False
-            got_up.extend(answerer.feed_pcm(pcm(ctx)))
-            got_down.extend(caller.feed_pcm(pcm(atx)))
+            got_up.extend(hear(answerer, pcm(ctx)))
+            got_down.extend(hear(caller, pcm(atx)))
             for name, m, calling in (("c", caller, True), ("a", answerer, False)):
                 if m.connected and name not in started:
                     started.add(name)
@@ -56,7 +75,8 @@ class RateChangeMidTransferTests(unittest.TestCase):
                 caller.feed_bytes(up)
                 answerer.feed_bytes(down)
             if fed and not asked and len(got_up) > 1000 and len(got_down) > 1000:
-                (caller if who == "c" else answerer).request_rate_change(cap)
+                m = caller if who == "c" else answerer
+                m.request_retrain("test") if retrain else m.request_rate_change(cap)
                 asked = True
             if caller.state == "failed" or answerer.state == "failed":
                 break
@@ -64,14 +84,23 @@ class RateChangeMidTransferTests(unittest.TestCase):
                 break
         self.assertTrue(asked, "the link never carried enough data to ask for a rate change")
         for m in (caller, answerer):
-            self.assertTrue(any(f"connected rate changed: tx={cap} rx={cap}" in t for _, t in m.events),
-                            [t for _, t in m.events][-8:])
+            self.assertTrue(any(("retrain complete" if retrain else f"connected rate changed: tx={cap} rx={cap}") in t
+                                for _, t in m.events), [t for _, t in m.events][-8:])
+            for count in together[m], joined[m]:
+                self.assertTrue(count > 10 if pairs else not count, count)
         self.assertEqual(bytes(got_up), up)
         self.assertEqual(bytes(got_down), down)
         return caller, answerer
 
     def test_caller_initiated_change_keeps_the_payload_exact(self):
         self.run_pair("c", 24000)
+
+    def test_two_packets_in_one_step_lose_nothing_around_a_change_or_a_retrain(self):
+        for who in "ca":
+            for retrain in (False, True):
+                with self.subTest(who, retrain=retrain):
+                    caller, answerer = self.run_pair(who, 24000, pairs=True, retrain=retrain)
+                    self.assertEqual((caller._retrains, answerer._retrains), (int(retrain),) * 2)
 
     def test_a_click_on_b1_costs_no_retrain(self):
         caller, answerer = self.run_pair("c", 24000, click=True)

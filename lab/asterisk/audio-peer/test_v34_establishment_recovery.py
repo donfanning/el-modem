@@ -511,6 +511,334 @@ class PeerRepeatsItsAdpTests(unittest.TestCase):
                 self.assertEqual(m._v42_left_recovery['kind'], 'adp-again')
 
 
+class DeafFarEndTests(unittest.TestCase):
+    """KEEP 2026-12-30: V.8 agreed LAPM, our receiver was perfect, and the far end read none of our data: only marks,
+    until it hung up after 21 s. The answerer here does the same, with an El-Modem's transmitter: marks until
+    ``reads`` says that it hears us, then V.42."""
+
+    BANNER = b'Welcome to the BBS. Press RETURN twice to begin.\r\n' * 8
+
+    def run_far_end(self, reads, *, one_way=0.0, seconds=60, text=b'', typed=b'', act=None):
+        """Returns caller, answerer, seconds from data mode to the end of the wait, and what the answerer received.
+        ``act``: called with both half a second into data mode."""
+        from collections import deque
+        with patch.dict(os.environ, PRODUCT_V34):
+            caller, answerer = V34Modem(data_rate=33600), V34AnswerModem(data_rate=33600)
+            hold = round(one_way * 50)
+            up, down = deque([np.zeros(160)] * hold), deque([np.zeros(160)] * hold)
+            began, end, started, got = None, None, False, bytearray()
+            for tick in range(seconds * 50):
+                up.append(caller.tx_samples(160)); down.append(answerer.tx_samples(160))
+                got.extend(answerer.feed_pcm(pcm(up.popleft()))); caller.feed_pcm(pcm(down.popleft()))
+                if began is None and caller.connected and answerer.connected:
+                    began = tick
+                    caller.start_v42(True, rate=caller.bit_rate, frame_size=128, detect=False)
+                    caller.feed_bytes(typed)
+                    answerer.feed_bytes(text)
+                if began is None:
+                    continue
+                if act is not None and tick - began == 25:
+                    act(caller, answerer)
+                if not started and not answerer._retraining and not caller._retraining and reads(caller):
+                    started = True
+                    answerer.start_v42(False, rate=answerer.bit_rate, frame_size=128, detect=False)
+                if caller.failed_reason or answerer.failed_reason:
+                    break
+                if caller.v42_mode == 'failed' or caller.v42_mode == answerer.v42_mode == 'lapm':
+                    if end is None:
+                        end = (tick - began) / 50
+                    if caller.v42_mode == 'lapm' or not typed or got.endswith(typed):
+                        break
+            return caller, answerer, end, bytes(got)
+
+    def exchanges(self, modem):
+        rate = getattr(modem.caller, '_connected_rate', None)
+        return [x['origin'] for x in getattr(rate, 'completed', []) or []]
+
+    def events(self, modem):
+        return ' '.join(str(e) for e in modem.events)
+
+    def test_a_far_end_that_hears_us_only_after_a_retrain_gets_one(self):
+        for one_way in (0.0, 0.23):                                              # the second: KEEP's own round trip
+            with self.subTest(one_way=one_way):
+                caller, answerer, end, _ = self.run_far_end(
+                    lambda c: c._retrain_counts['completed'] > 0, one_way=one_way)
+                self.assertEqual((caller.v42_mode, answerer.v42_mode), ('lapm', 'lapm'), caller.events[-15:])
+                self.assertEqual(caller._retrain_counts['local_started'], 1)
+                self.assertIn('still idles in marks after a rate exchange', self.events(caller))
+                self.assertLess(end, 21)                                         # KEEP's patience
+
+    def test_a_rate_exchange_that_helps_is_the_end_of_it(self):
+        caller, answerer, end, _ = self.run_far_end(lambda c: len(self.exchanges(c)) > 0)
+        self.assertEqual((caller.v42_mode, answerer.v42_mode), ('lapm', 'lapm'), caller.events[-15:])
+        self.assertEqual(caller._retrain_counts['local_started'], 0, caller.events[-15:])
+        self.assertIn('far end idles in marks', self.events(caller))
+
+    def test_its_own_rate_exchange_counts(self):
+        """The far end has asked for new rates itself and still reads nothing: no second exchange first."""
+        ours = []
+
+        def reads(c):
+            ours[:] = self.exchanges(c) or ours
+            return c._retrain_counts['completed'] > 0
+        caller, answerer, end, _ = self.run_far_end(reads, act=lambda c, a: a.request_rate_change(28800))
+        self.assertEqual((caller.v42_mode, answerer.v42_mode), ('lapm', 'lapm'), caller.events[-15:])
+        self.assertEqual(ours, ['peer'])
+        self.assertEqual(caller._retrain_counts['local_started'], 1)
+
+    def test_marks_after_the_retrain_are_a_far_end_without_v42(self):
+        caller, answerer, end, got = self.run_far_end(lambda c: False, seconds=80, typed=b'guest\r')
+        self.assertEqual(caller.v42_mode, 'failed', caller.events[-15:])
+        self.assertEqual(caller._retrain_counts['local_started'], 1, caller.events[-15:])
+        self.assertEqual(caller.failed_reason, '')
+        self.assertTrue(got.endswith(b'guest\r'), got[-40:])                    # connected without error control
+
+    def test_a_retrain_for_another_reason_counts(self):
+        """The far end has just learned our signal again, so marks after that say that it has no LAPM. A second retrain
+        kept a far end that had given up on error control waiting for 8 s more (offline, 2026-12-30)."""
+        for name, act in (('ours', lambda c, a: c.request_retrain('test')), ('its own', lambda c, a: a.request_retrain('test'))):
+            with self.subTest(retrain=name):
+                caller, answerer, end, _ = self.run_far_end(lambda c: False, act=act)
+                self.assertEqual(caller.v42_mode, 'failed', caller.events[-15:])
+                self.assertEqual(caller._retrain_counts['completed'], 1, caller.events[-15:])
+                self.assertEqual(self.exchanges(caller), [])
+
+    def test_a_retrain_during_start_up_does_not_count(self):
+        """What went wrong in KEEP's training can go wrong in that one too."""
+        m = self.calling()
+        m.v42_restart_establishment(trained=True)
+        m.start_v42(True, rate=33600, detect=False, frame_size=128)              # V.42 begins with data mode
+        self.assertIsNotNone(self.marks(m)._v42_left_recovery)
+
+    def test_a_far_end_that_sends_text_is_not_deaf(self):
+        caller, answerer, end, _ = self.run_far_end(lambda c: False, text=self.BANNER)
+        self.assertEqual(caller.v42_mode, 'failed', caller.events[-15:])         # N400 decides, as before
+        self.assertEqual(self.exchanges(caller), [])
+        self.assertEqual(caller._retrain_counts['local_started'], 0, caller.events[-15:])
+
+    def test_a_far_end_that_answers_in_its_round_trip_is_left_alone(self):
+        for one_way in (0.0, 0.35, 0.6):
+            with self.subTest(one_way=one_way):
+                heard = {}
+
+                def reads(c):
+                    heard.setdefault('from', c._v42_bits)
+                    return c._v42_bits - heard['from'] > (one_way + 0.1) * c.bit_rate
+                caller, answerer, end, _ = self.run_far_end(reads, one_way=one_way)
+                self.assertEqual((caller.v42_mode, answerer.v42_mode), ('lapm', 'lapm'), caller.events[-15:])
+                self.assertEqual(self.exchanges(caller), [])
+                self.assertEqual(caller._retrain_counts['local_started'], 0)
+
+    FLAG = [0, 1, 1, 1, 1, 1, 1, 0]
+
+    def calling(self, rate=33600, rx_rate=33600):
+        with patch.dict(os.environ, PRODUCT_V34):
+            m = V34Modem(with_v8=False)
+        m.state, m.bit_rate, m.rx_bit_rate = 'data', rate, rx_rate
+        m.start_v42(True, rate=rate, detect=False, frame_size=128)
+        return m
+
+    def marks(self, m, until=lambda m: m._v42_left_recovery or m._v42_establishment_request, seconds=60):
+        """The far end idles in marks, one mapping frame after the other, until ``until`` says so."""
+        for _ in range(seconds * 600):
+            m.v42_tx_bits(56); m.v42_rx_bits([1] * 56)
+            if until(m) or m.v42_mode != 'detect':
+                return m
+
+    def asked(self, exchanged):
+        """A caller that has just asked for the rate exchange, or ``exchanged``: for the retrain after it."""
+        m = self.marks(self.calling())
+        self.assertIsNotNone(m._v42_left_recovery)
+        if exchanged:
+            self.assertIsNotNone(m.v42_take_peer_left_recovery())
+            self.assertTrue(m.v42_restart_establishment())
+            self.marks(m)
+            self.assertTrue(m._v42_establishment_request['peer_marks'])
+        return m, m.v42_take_establishment_recovery if exchanged else m.v42_take_peer_left_recovery
+
+    def groups(self, m, bits):
+        m.v42_rx_groups(bits, list(range(56, len(bits), 56)) + [len(bits)])
+
+    def test_a_valid_frame_withdraws_the_recovery(self):
+        """Codex on 5200e9fe: the far end's XID came in the same block of samples as the end of the evidence."""
+        from v42_lapm import XID, _stuffed
+        xid = self.FLAG + _stuffed(bytes((3, XID, 0x82))) + self.FLAG
+        for exchanged in (False, True):
+            with self.subTest(exchanged=exchanged, answer='frame'):
+                m, take = self.asked(exchanged)
+                self.groups(m, [1] * 100 + xid)
+                self.assertEqual(m._v42.rx_frames_ok, 1)
+                self.assertIsNone(take())
+                self.assertEqual((m._v42_left_recovery, m._v42_establishment_request), (None, None))
+                self.assertEqual(m._v42_left_recovery_used, exchanged)           # its exchange is still to come
+                self.assertEqual(m._retrain_budget.used, 0)
+            with self.subTest(exchanged=exchanged, answer='flags'):
+                m, take = self.asked(exchanged)
+                self.groups(m, self.FLAG * 20)
+                self.assertIsNone(take())
+                self.assertEqual((m._v42_left_recovery, m._v42_establishment_request), (None, None))
+            with self.subTest(exchanged=exchanged, answer='text'):                # Codex on b046d5ee
+                m, take = self.asked(exchanged)
+                self.groups(m, self.text(self.BANNER * 3))
+                self.assertFalse(m._v42.rx_frames_ok or m._v42.peer_flag_fill)
+                self.assertIsNone(take())
+                self.assertEqual((m._v42_left_recovery, m._v42_establishment_request), (None, None))
+            with self.subTest(exchanged=exchanged, answer='half a frame'):
+                m, take = self.asked(exchanged)
+                self.groups(m, xid[:30])
+                self.assertIsNone(take())                                        # the rest may be on its way
+                self.groups(m, xid[30:])
+                self.assertIsNone(take())
+                self.assertEqual((m._v42_left_recovery, m._v42_establishment_request), (None, None))
+            with self.subTest(exchanged=exchanged, answer='half a frame, then marks'):
+                m, take = self.asked(exchanged)
+                self.groups(m, xid[:30])
+                self.assertIsNone(take())
+                self.groups(m, [1] * 56)
+                self.assertIsNotNone(take())
+
+    def test_marks_are_not_judged_in_the_middle_of_a_frame(self):
+        from v42_lapm import XID, _stuffed
+        xid = self.FLAG + _stuffed(bytes((3, XID, 0x82))) + self.FLAG
+        m = self.calling()
+        self.marks(m, until=lambda m: m._v42_est_window and m._v42_est_window['need'] - m._v42_est_window['bits'] <= 56)
+        self.assertIsNone(m._v42_left_recovery)
+        for i in range(0, len(xid), 20):
+            m.v42_rx_bits(xid[i:i + 20])
+            self.assertIsNone(m._v42_left_recovery)
+        self.assertEqual(m._v42.rx_frames_ok, 1)
+
+    def test_a_rate_exchange_under_way_comes_first(self):
+        """Codex on 5200e9fe: the retrain broke into an exchange that was sending the rest of our data."""
+        m, take = self.asked(True)
+        with patch.object(V34Modem, 'v42_rate_exchange_active', return_value=True):
+            self.assertIsNone(take())
+        self.assertTrue(m.v42_restart_establishment())                           # it has completed
+        self.assertIsNone(m._v42_establishment_request)
+        self.marks(m)
+        self.assertIsNotNone(take())                                             # and has not helped
+
+    def test_marks_during_a_rate_exchange_are_not_judged(self):
+        need = self.marks(self.calling())._v42_rx_total
+        m = self.calling()
+        with patch.object(V34Modem, 'v42_rate_exchange_active', return_value=True):
+            self.marks(m, until=lambda m: m._v42_left_recovery or m._v42_rx_total > 2 * need)
+        self.assertIsNone(m._v42_left_recovery)
+        self.assertEqual(m.v42_mode, 'detect')
+
+    def test_a_retrain_in_place_of_the_exchange_is_the_only_one(self):
+        m, _ = self.asked(False)
+        self.assertTrue(m.v42_recover_peer_left())                               # no core in data mode, no exchange
+        self.assertTrue(m._retraining)
+        m._retraining = False
+        self.assertTrue(m.v42_restart_establishment(trained=True))
+        self.marks(m)
+        self.assertEqual(m.v42_mode, 'failed')
+        self.assertEqual(m._retrain_budget.used, 1)
+
+    def test_an_adp_again_after_a_retrain_still_gets_its_rate_exchange(self):
+        """Codex on b046d5ee: it was taken for marks (KeyError). Only marks say that a peer has no LAPM."""
+        m = self.calling()
+        m.v42_tx_bits(2000)
+        self.assertTrue(m.v42_restart_establishment(trained=True))
+        for _ in range(600):
+            m.v42_tx_bits(560); m.v42_rx_bits(adp_bits(repeats=10) + self.FLAG)
+            if m._v42_left_recovery or m.v42_mode != 'detect':
+                break
+        self.assertEqual(m._v42_left_recovery['kind'], 'adp-again')
+        self.assertIsNotNone(m.v42_take_peer_left_recovery())
+
+    def text(self, data):
+        return [bit for c in data for bit in [0, *(c >> i & 1 for i in range(8)), 1]]
+
+    def test_one_false_character_is_not_text(self):
+        """Codex on 5c84f0a8: a few wrong bits at the start, nearly all zeros, scored as text for good."""
+        m = self.calling()
+        m.v42_tx_bits(56); m.v42_rx_bits([0] * 45 + [1] + [0] * 9 + [1])
+        self.assertFalse(m._v42_peer_text)
+        self.assertIsNotNone(self.marks(m)._v42_left_recovery)
+
+    def test_a_short_prompt_is_text(self):
+        """Codex on 6c04b303, d3f6583a and ff7cb646: a far end that has asked for a key and waits is not deaf, however
+        long it idled first, and whatever came before that."""
+        import random
+        noise = random.Random(1)
+        for before in ([1] * 4, [1] * 60, [1] * 3000, [1] * 45000, ([0] + [1] * 55) * 12, ([0] + [1] * 30) * 500,
+                       [noise.getrandbits(1) for _ in range(900)] + [1] * 20):
+            with self.subTest(before=len(before)):
+                m = self.calling()
+                bits = before + self.text(b'\r\nPRESS ENTER TO START')
+                for i in range(0, len(bits), 56):
+                    m.v42_tx_bits(56); m.v42_rx_bits(bits[i:i + 56])
+                self.assertTrue(m._v42_peer_text)
+                self.marks(m)
+                self.assertEqual(m.v42_mode, 'failed')                           # N400
+                self.assertGreater(m._v42_bits, m._v42_establish_deadline)
+
+    def test_wrong_bits_in_the_marks_are_not_text(self):
+        import random
+        rng = random.Random(2)
+        m = self.calling()
+        for _ in range(60 * 600):
+            bits = [1] * 56
+            if rng.random() < .1:                                                # one error, three wrong bits
+                for at in (0, 18, 23):
+                    bits[rng.randrange(30) + at] = 0
+            m.v42_tx_bits(56); m.v42_rx_bits(bits)
+            if m._v42_left_recovery or m.v42_mode != 'detect':
+                break
+        self.assertGreater(len(m._v42_rx_start_stop.run), 25)                         # text would need no more
+        self.assertFalse(m._v42_peer_text)
+        self.assertIsNotNone(m._v42_left_recovery)
+
+    def test_text_before_a_retrain_says_nothing_about_the_marks_after_it(self):
+        """Codex on 5c84f0a8: the call without error control came 11 s later than it could."""
+        ends = []
+        for before in (b'', self.BANNER):
+            m = self.calling()
+            m.v42_tx_bits(2000); m.v42_rx_bits(self.text(before))
+            self.assertEqual(m._v42_peer_text, bool(before))
+            self.assertTrue(m.v42_restart_establishment(trained=True))
+            begun = m._v42_bits
+            self.marks(m)
+            self.assertEqual(m.v42_mode, 'failed')
+            ends.append(m._v42_bits - begun)
+        self.assertLess(ends[1], ends[0] + 5000)
+        m = self.calling()                                                       # text after it: N400, as before
+        m.v42_tx_bits(2000)
+        self.assertTrue(m.v42_restart_establishment(trained=True))
+        m.v42_rx_bits(self.text(self.BANNER))
+        self.marks(m)
+        self.assertEqual(m.v42_mode, 'failed')
+        self.assertGreater(m._v42_bits, 2 * ends[0])
+
+    def test_no_retrain_left_leaves_it_to_the_retry_limit(self):
+        m = self.calling()
+        m._retrain_budget.used = m.RETRAIN_MAX
+        self.marks(m)
+        self.assertEqual(m.v42_mode, 'failed')
+        self.assertGreater(m._v42_bits, m._v42_establish_deadline)
+        self.assertEqual((m._v42_left_recovery, m._v42_establishment_request), (None, None))
+
+    def test_a_v42_far_end_that_goes_quiet_is_left_to_the_retry_limit(self):
+        from v42_lapm import N400
+        for sign, bits in (('flags', self.FLAG * 70), ('ADP', adp_bits(repeats=10))):
+            with self.subTest(sign=sign):
+                m = self.calling()
+                m.v42_tx_bits(ADP_ARM_BITS + 10); m.v42_rx_bits(bits)            # before our flags are due there
+                self.marks(m)
+                self.assertIsNone(m._v42_left_recovery)
+                self.assertGreater(m._v42_establishment_request['tries'], N400)  # it gets the retrain then
+
+    def test_the_answer_is_due_to_the_bit(self):
+        """Codex on 5200e9fe: one bit early with rates that differ."""
+        for rate, rx_rate in ((28800, 31200), (31200, 28800), (33600, 33600), (33600, 4800)):
+            m = self.calling(rate, rx_rate)
+            for bits in range(40000, 41000):
+                with patch.object(type(m._v42), '_t401_effective_bits', return_value=bits):
+                    self.assertEqual(m._v42_reply_due_rx_index(m._v42), bits * rx_rate // rate)
+
+
 class RestartAnchorTests(unittest.TestCase):
     def test_restart_anchor_follows_the_peers_first_new_data_bit_in_both_roles(self):
         """Codex 1264: the episode >= 1 receive anchor (_v42_restart_rx_index) is taken when the owner sees the new

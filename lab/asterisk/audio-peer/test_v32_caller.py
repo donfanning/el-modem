@@ -181,6 +181,40 @@ class SymbolStreamTests(unittest.TestCase):
         after = words[words.index(0xF000 | rate_word(4800)) + 1:]
         self.assertTrue(after and all(w == 0xFFFF for w in after[:5]), "ones follow E")
 
+    def ones_before_the_data(self, rate, waits_for_e=False, early=None, read_after=None):
+        """How many of the bits after E are ones, with data waiting (all zeros)."""
+        tx = V32CallerTx(my_rates=(rate,), trn_length=100)
+        tx.bit_source = lambda: 0
+        tx.waits_for_e = waits_for_e
+        tx.asks_early = early
+        tx.request_e()
+        tx._wanted = 0
+        gen = tx._rate_signal()
+        while tx.state != "e":
+            next(gen)
+        bits = []
+        for turn in range(100):
+            if turn == read_after:
+                tx.far_e_read()
+            bits += tx._next_data_bits(48)
+        ones = bits.index(0) if 0 in bits else len(bits)
+        self.assertNotIn(1, bits[ones:])
+        return ones
+
+    def test_data_waits_128_symbols_after_e(self):
+        for rate, bits in ((4800, 2), (7200, 3), (9600, 4), (12000, 5), (14400, 6)):
+            with self.subTest(rate=rate):
+                self.assertEqual(self.ones_before_the_data(rate), 128 * bits)
+                # The calling modem first waits for the answerer's E.
+                self.assertEqual(self.ones_before_the_data(rate, True), 4800)
+                self.assertEqual(self.ones_before_the_data(rate, True, read_after=20), 960 + 128 * bits)
+                self.assertEqual(self.ones_before_the_data(rate, True, read_after=0), 128 * bits)
+
+    def test_the_question_for_error_correction_does_not_wait(self):
+        self.assertEqual(self.ones_before_the_data(14400, True, early=lambda: True), 0)
+        self.assertEqual(self.ones_before_the_data(14400, early=lambda: True), 0)
+        self.assertEqual(self.ones_before_the_data(14400, True, early=lambda: False, read_after=1), 48 + 768)
+
 
 class AudioTests(unittest.TestCase):
     def test_audio_demodulates_to_the_intended_symbols(self):

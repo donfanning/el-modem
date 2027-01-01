@@ -15,14 +15,16 @@ good as before; otherwise they change nothing and the caller decides about a ret
 """
 from __future__ import annotations
 
+import cmath
 from collections import deque
 import math
 
 import numpy as np
 
+import dsp_native
 from v34_data import TABLE13
-from v34_rollback import StateHistory
-from v34_rx import interp
+from v34_rollback import StateHistory, median
+from v34_rx import _low_pass, _native_baseband, interp, native_interpolator
 
 FS = 8000
 BLOCK = 80                      # G.711 networks move audio in 10 ms blocks (RFC 3551: 10 ms multiples; G.711 itself 125 us)
@@ -74,6 +76,7 @@ class FrameSync:
         # what the checks give at each place of our own count, for a stream displaced by each of them
         self.expected = np.array([np.roll(self.pattern, at) for at in places], dtype=np.int8)
         self.keep = self.SUPERFRAMES * self.period
+        self.in_place = np.tile(self.pattern, self.SUPERFRAMES + 1).astype(np.int8)
         detector.heard = deque(maxlen=self.keep)
         self.checks = np.zeros(0, dtype=np.int8)        # the parity checks of consecutive intervals ...
         self.next = None                                # ... up to this one
@@ -85,6 +88,10 @@ class FrameSync:
 
     def _parity(self, rows):
         """The checks of ``rows`` (consecutive intervals); the first four only look back."""
+        native = dsp_native.module("V34_NATIVE", "v34_parity")
+        checks = native.v34_parity(rows) if native is not None else None
+        if checks is not None:
+            return checks
         y = np.array([row[1:] for row in rows])
         a, b = np.floor(y.real / 2).astype(np.int64), np.floor(y.imag / 2).astype(np.int64)     # point 2a+1, 2b+1
         f = lambda t: ((t + 1) >> 1) & 1
@@ -93,6 +100,23 @@ class FrameSync:
         nibble = self._NIBBLE[label[:, 0], label[:, 1]]
         y1, y2, u0 = nibble & 1, (nibble >> 1) & 1, odd[:, 0] ^ odd[:, 1]
         return (u0[4:] ^ u0[1:-3] ^ u0[:-4] ^ y1[3:-1] ^ y2[2:-2] ^ y2[1:-3]).astype(np.int8)
+
+    def _clear(self):
+        """Which displacement the newest checks speak for, and how many of them that takes; None: for none."""
+        native = dsp_native.module("V34_NATIVE", "v34_framing")
+        if native is not None and len(self.expected) > 1:
+            return native.v34_framing(self.expected, self.checks, (self.next - 1) % self.period, self.half,
+                                      self.ODDS * self.TOUCHED)
+        spans = self.half * np.arange(1, len(self.checks) // self.half + 1)    # over so many of the newest checks
+        back = np.arange(spans[-1])
+        wrong = self.expected[:, (self.next - 1 - back) % self.period] ^ self.checks[::-1][back]
+        counts = np.cumsum(wrong.reshape(len(wrong), len(spans), self.half).sum(axis=2), axis=1)
+        # the fewest checks that go against a displacement, the next fewest, and which has the fewest
+        (first, second), place = np.partition(counts, 1, axis=0)[:2], np.argmin(counts, axis=0)
+        noise = (first + 1) / (spans + 2)
+        odds = (second - first) * np.log(np.maximum(1 / noise - 1, 1.0))
+        clear = np.flatnonzero(odds >= self.ODDS * self.TOUCHED)
+        return (int(place[clear[0]]), int(spans[clear[0]])) if len(clear) else None
 
     def look(self) -> tuple | None:
         """(blocks the stream is displaced by, symbols that say so), or None: in place, or not known."""
@@ -105,23 +129,19 @@ class FrameSync:
             rows = rows[max(i for i in range(1, len(rows)) if rows[i][0] != rows[i - 1][0] + 1):]
             self.checks = self.checks[:0]
         if len(rows) > 4:
-            self.checks = np.r_[self.checks, self._parity(rows)][-self.keep:]
+            self.checks = np.concatenate([self.checks, self._parity(rows)])[-self.keep:]
         self._last, self.next = rows[-4:], rows[-1][0] + 1
         n = len(self.checks)
         if n < self.half:
             return None
-        spans = self.half * np.arange(1, n // self.half + 1)    # over so many of the newest checks
-        back = np.arange(spans[-1])
-        wrong = self.expected[:, (self.next - 1 - back) % self.period] ^ self.checks[::-1][back]
-        counts = np.cumsum(wrong.reshape(len(wrong), len(spans), self.half).sum(axis=2), axis=1)
-        first, second = np.partition(counts, 1, axis=0)[:2]
-        noise = (first + 1) / (spans + 2)
-        odds = (second - first) * np.log(np.maximum(1 / noise - 1, 1.0)) / self.TOUCHED
-        clear = np.flatnonzero(odds >= self.ODDS)
-        if not len(clear):
+        begin = (self.next - n) % self.period
+        if np.array_equal(self.checks, self.in_place[begin:begin + n]):
+            return None                                 # in place, and nothing is wrong anywhere
+        clear = self._clear()
+        if clear is None:
             return None
-        blocks = int(self.blocks[np.argmin(counts[:, clear[0]])])
-        return (blocks, 2 * int(spans[clear[0]])) if blocks else None
+        blocks = int(self.blocks[clear[0]])
+        return (blocks, 2 * clear[1]) if blocks else None
 
 
 class UpstreamSlip:
@@ -254,35 +274,51 @@ class UpstreamSlip:
         shift = np.asarray(blocks, dtype=float) * BLOCK
         k0, rate = state['k'], R.spl + vel
         last = np.floor((newest - base - state['dt'] - shift + vel * k0) / rate)
+        offsets = (np.arange(eq.L) - eq.span) * R.spl / 2
+        turn = self._turn(np.asarray(blocks, dtype=float))
+        fixes = None
+        if echo is not None:                                    # from the first tap of the first symbol to the last of the last
+            first, final = (base + k * R.spl + state['dt'] + vel * (k - k0) + shift for k in (last - symbols + 1, last))
+            fixes = []
+            for b, lo, hi in zip(echo, np.floor(first + offsets[0]) - 8, np.ceil(final + offsets[-1]) + 8):
+                fix = self._echo_fix(int(b), int(lo), int(hi))
+                fixes.append(None if fix is None else (int(lo), fix))
+        native = dsp_native.module("V34_NATIVE", "v34_displaced")
+        if native is not None and getattr(eq, '_rust_interp', None) is None:
+            return native.v34_displaced(np.ascontiguousarray(R._z, dtype=complex), offsets,
+                                        np.ascontiguousarray(state['h'], dtype=complex), (base, R.spl),
+                                        (k0, state['dt'], state['phase']), (vel, freq), newest, shift.tolist(),
+                                        turn.tolist(), symbols, fixes)
         k = last[:, None] - np.arange(symbols)[None, :]
         centre = base + k * R.spl + state['dt'] + vel * (k - k0) + shift[:, None]
-        offsets = (np.arange(eq.L) - eq.span) * R.spl / 2
-        where = centre[:, :, None] + offsets
         if echo is not None:
             # Each candidate reads its own corrected copy of the newest baseband; all go to the receiver's own
             # interpolator in one call, laid end to end.
             parts, at, missing = [], [], []
             start = 0
-            for i, b in enumerate(echo):
-                lo, hi = int(np.floor(where[i].min())) - 8, int(np.ceil(where[i].max())) + 8
-                fix = self._echo_fix(int(b), lo, hi)
-                if fix is None:                             # no history to judge this one by
+            for i, found in enumerate(fixes):
+                if found is None:                           # no history to judge this one by
                     missing.append(i)
-                    fix = np.zeros(hi - lo, dtype=complex)
+                    at.append(np.zeros(symbols))
+                    continue
+                lo, fix = found
+                hi = lo + len(fix)
                 z = R._z[max(lo, 0):hi]
                 local = np.zeros(hi - lo, dtype=complex)
                 local[max(lo, 0) - lo:max(lo, 0) - lo + len(z)] = z
                 parts.append(local + fix)
-                at.append(where[i] - lo + start)
+                at.append(centre[i] - lo + start)
                 start += hi - lo + 16                       # a gap wider than the interpolator's reach
                 parts.append(np.zeros(16, dtype=complex))
-            window = _interpolate_on(eq, np.concatenate(parts), np.concatenate(at).reshape(-1))
-            window = window.reshape(len(shift), symbols, eq.L)
-            window[missing] = math.nan
+            if not parts:
+                return np.full(len(shift), math.inf)
+            heard = _equalized(eq, np.concatenate(parts), np.concatenate(at), offsets, state['h'])
+            heard = heard.reshape(len(shift), symbols)
+            heard[missing] = math.nan
         else:
-            window = eq._interpolate(where.reshape(-1)).reshape(len(shift), symbols, eq.L)
-        phase = state['phase'] + freq * (k - k0) - self._turn(np.asarray(blocks, dtype=float))[:, None]
-        y = (window @ state['h']) * np.exp(-1j * phase)
+            heard = _equalized(eq, R._z, centre.reshape(-1), offsets, state['h']).reshape(len(shift), symbols)
+        phase = state['phase'] + freq * (k - k0) - turn[:, None]
+        y = heard * np.exp(-1j * phase)
         point = 2 * np.floor(y.real / 2) + 1 + 1j * (2 * np.floor(y.imag / 2) + 1)      # V.34 points: odd, odd
         error = np.abs(y - point) ** 2
         nmse = error.sum(axis=1) / np.maximum((np.abs(point) ** 2).sum(axis=1), 1e-30)
@@ -299,7 +335,7 @@ class UpstreamSlip:
         return kept[2][lo - kept[0]:hi - kept[0]]
 
     def _search(self, live) -> dict | None:
-        self._echo_cache = {}
+        self._echo_cache, self._echo_parts = {}, {}
         if not self.searchable:
             return None
         found = self._projected()
@@ -308,7 +344,7 @@ class UpstreamSlip:
         state, freq, vel = found
         self.searches += 1
         limit = self.history.limit(self.WINDOW)
-        level = float(np.median([row[0] for row in self.history.rows]))
+        level = median([row[0] for row in self.history.rows])
         echo = None
         blocks, _, nmse = self._shortlist(state, freq, vel, np.arange(-self.reach, self.reach + 1))
         if not blocks[0]:
@@ -332,6 +368,7 @@ class UpstreamSlip:
             rings = max(1, -(-self.echo_reach // ECHO_RING))
             lo, hi = self._ring * ECHO_RING, min(self.echo_reach, (self._ring + 1) * ECHO_RING)
             self._ring = (self._ring + 1) % rings
+            self._echo_parts['reach'] = hi * BLOCK
             places = [b for b in range(-hi, hi + 1) if lo < abs(b) <= hi]
             # Where the stream's own displacement would not show, the framing finds it afterwards.
             pairs = [(0, b) for b in places] + [(b, b) for b in places if b % self.alias_blocks]
@@ -370,14 +407,19 @@ class UpstreamSlip:
         return blocks[order], None if echo is None else echo[order], nmse[order]
 
 
+def _equalized(eq, z, centres, offsets, taps):
+    """What an equalizer with ``taps`` at ``offsets`` gives at these places of ``z``."""
+    window = _interpolate_on(eq, z, (centres[:, None] + offsets).reshape(-1))
+    return window.reshape(len(centres), len(offsets)) @ taps
+
+
 def _interpolate_on(eq, z, positions):
     """The equalizer's own interpolator (native where it has one) on another array."""
     native = getattr(eq, '_rust_interp', None)
     if native is not None:
         return native(z, positions)
     if getattr(eq, '_native_interp', False):
-        from v34_interp_native import interpolate
-        return interpolate(z, positions)
+        return native_interpolator()(z, positions)
     return interp(z, positions)
 
 
@@ -397,7 +439,7 @@ def watch_v34_data(engine, state: dict, eq) -> dict | None:
         if slip is not None:
             slip.displaced = lambda *step: _displace_kept(state, *step)
         if slip is not None and canceller is not None:
-            slip.echo = lambda shift, lo, hi: _echo_change(engine, canceller, eq.R, shift, lo, hi)
+            slip.echo = lambda shift, lo, hi: _echo_change(engine, canceller, eq.R, shift, lo, hi, slip._echo_parts)
             slip.echo_moved = lambda shift, stream: _follow(engine, canceller, state, eq, shift, stream)
             slip.echo_reach = UpstreamSlip.REACH
     if slip is None:
@@ -472,28 +514,44 @@ def _retained(engine, first, count):
 
 def _baseband(R, x, first):
     """``x`` (receive samples from ``first``) as update_baseband makes it: mixed from the source offset, low-passed."""
-    half = _BASEBAND_TAPS // 2
+    native = _native_baseband(x, first - R._pcm_source_offset, R.fc, R.bw, _BASEBAND_TAPS)
+    if native is not None:
+        return native
     n = np.arange(first, first + len(x)) - R._pcm_source_offset
-    k = np.arange(_BASEBAND_TAPS) - half
-    h = np.sinc(2 * R.bw / FS * k) * np.hamming(_BASEBAND_TAPS)
-    h /= h.sum()
+    h = _low_pass(R.bw, _BASEBAND_TAPS)
     return np.convolve(x * np.exp(-2j * math.pi * R.fc * n / FS), h, mode='same')
 
 
-def _echo_change(engine, canceller, R, shift, lo, hi):
+def _echo_change(engine, canceller, R, shift, lo, hi, kept=None):
     """What the receiver's baseband at indices lo..hi would gain if our echo were ``shift`` samples later than the
     canceller has it: the raw signal less the moved estimate, against what the receiver actually holds (the canceller
-    may have bypassed, held or adapted on the way). None where the histories do not cover it."""
+    may have bypassed, held or adapted on the way). None where the histories do not cover it.
+
+    ``kept``: a dictionary for the calls of one search, with the largest shift there will be as ``reach``. The raw signal
+    less what is held is the same for all of them, and the moved estimate is the same echo, read elsewhere and turned
+    with the carrier: each is brought to the baseband once."""
     if not canceller.enabled or canceller.bypass or getattr(R, '_pcm_source_offset', None) is None:
         return None
-    half = _BASEBAND_TAPS // 2
-    first = R._pcm_source_offset + getattr(R, '_bb_origin', 0) + lo - half          # absolute receive sample
-    count = hi - lo + 2 * half
-    held = _retained(engine, first, count)
-    if held is None or not _held(canceller, first, count, (canceller.d0 + shift,)):
+    half, zero = _BASEBAND_TAPS // 2, R._pcm_source_offset + getattr(R, '_bb_origin', 0)      # receive sample of index 0
+    if (_retained(engine, zero + lo - half, hi - lo + 2 * half) is None
+            or not _held(canceller, zero + lo - half, hi - lo + 2 * half, (canceller.d0 + shift,))):
         return None
-    moved = canceller.rx_segment(first, first + count) - canceller._regressors(first, count, canceller.d0 + shift) @ canceller.w
-    return _baseband(R, moved - held, first)[half:half + hi - lo]
+    kept = {} if kept is None else kept
+
+    def part(name, lo, hi, wave, more=0):
+        """Indices lo..hi of the baseband of ``wave(first, end)`` (receive samples), worked out for ``more`` around them."""
+        begin, z = kept.get(name, (hi, ()))
+        if lo < begin or hi > begin + len(z):
+            begin, end = lo - more, hi + more
+            z = _baseband(R, wave(zero + begin - half, zero + end + half), zero + begin - half)[half:half + end - begin]
+            kept[name] = begin, z
+        return z[lo - begin:hi - begin]
+
+    raw = part('raw', lo, hi, lambda first, end: canceller.rx_segment(first, end) - _retained(engine, first, end - first))
+    # the ends of what is asked for differ by a symbol
+    echo = part('echo', lo - shift, hi - shift, lambda first, end: canceller._modelled(first - canceller.d0, end - canceller.d0),
+                abs(shift) + max(abs(shift), kept.get('reach', 0)) + 8)
+    return raw - echo * cmath.exp(-2j * math.pi * R.fc * shift / FS)
 
 
 def _follow(engine, canceller, state, eq, shift, stream=True):
@@ -561,10 +619,35 @@ class FrameSlip:
             return
         if not self.hdlc:
             return
+        if type(bits) in (bytes, list) and self.clean(bytes(bits)):
+            return
         for bit in bits:
             self._ones = self._ones + 1 if bit else 0
             if self._ones == 7:
                 self.fault()
+
+    def clean(self, bits: bytes) -> bool:
+        """``bits`` where HDLC could have sent them. False, and nothing done: they are for ``bits``."""
+        if self.idle or not self.hdlc or self._ones >= 7:
+            return False
+        line = b"\1" * self._ones + bits
+        if b"\1" * 7 in line:
+            return False
+        self._ones = len(line) - len(line.rstrip(b"\1"))
+        return True
+
+    def run(self, data, bits: bytes, size: int, silent: int) -> None:
+        """``feed`` and ``bits`` for several frames in a row, too few to look at the boundary in between: what was cut, and
+        what it decoded to, ``size`` bits a frame. The first ``silent`` frames gave nothing yet, the last maybe neither."""
+        if not self.idle and (not self.hdlc or self._ones < 7 and b"\1" * 7 not in b"\1" * self._ones + bits):
+            self.feed(data)
+            self.bits(bits)
+            return
+        for at in range(len(data) // self.frame):
+            self.feed(data[at * self.frame:(at + 1) * self.frame])
+            decoded = bits[(at - silent) * size:(at - silent + 1) * size] if at >= silent else b""
+            if decoded:
+                self.bits(decoded)
 
     def _low(self, rows) -> bool:
         return sum(r[0] for r in rows) < self.IDLE_ONES * sum(r[1] for r in rows)
@@ -578,6 +661,11 @@ class FrameSlip:
 
     def _count(self, data, offset) -> int:
         receiver = self.make()
+        at_once = None if self.idle else getattr(receiver, 'faults', None)
+        if at_once is not None:
+            found = at_once(data[offset:], self.hdlc)
+            if found is not None:
+                return found
         faults = ones = 0
         settled = 0
         rows = []

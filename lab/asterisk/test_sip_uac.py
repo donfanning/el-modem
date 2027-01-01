@@ -617,6 +617,99 @@ class ByeTransactionTests(unittest.TestCase):
         thread.join(timeout=2)
         self.assertEqual(call.bye_result, "crossed")
 
+    MEDIA = ("v=0\r\no=uas 1 1 IN IP4 127.0.0.1\r\ns=uas\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+             "m=audio 17779 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\n")
+
+    def _ask(self, method, headers, client, cseq, body="", tag="uas", branch=None):
+        """One request from the far end inside the call."""
+        self.uas.sock.sendto("\r\n".join([
+            f"{method} sip:modem@test SIP/2.0",
+            f"Via: SIP/2.0/UDP {self.uas.host}:{self.uas.port};branch=z9hG4bK{branch or cseq}",
+            f"From: {headers['to']};tag={tag}", f"To: {headers['from']}", f"Call-ID: {headers['call-id']}",
+            f"CSeq: {cseq} {method}", f"Content-Length: {len(body)}", "", body]).encode(), client)
+
+    def _answer(self):
+        start, headers, body = parse_message(self.uas.sock.recvfrom(65535)[0])
+        return start.split()[1], headers, body
+
+    def test_a_session_timers_reinvite_is_accepted_until_its_ack(self) -> None:
+        # RFC 4028: it asks whether the call still stands. It used to get no answer at all.
+        import sip_uac
+        with patch.object(sip_uac, "SIP_T1", 0.05):
+            hung_up = []
+            call, thread, headers, client = self._answered_call(on_hangup=lambda: hung_up.append(1))
+            for cseq, offer in ((7, self.MEDIA), (8, self.MEDIA)):
+                self._ask("INVITE", headers, client, cseq, offer)
+                for _ in range(3):
+                    code, answer, body = self._answer()
+                    self.assertEqual((code, answer["cseq"]), ("200", f"{cseq} INVITE"))
+                    self.assertIn("m=audio 17500 RTP/AVP 0\r\n", body)
+                    self.assertIn("contact", answer)
+                self._ask("ACK", headers, client, cseq, branch="ack")
+                self.uas.sock.settimeout(0.3)
+                with self.assertRaises(socket.timeout):
+                    while True:
+                        self._answer()
+                self.uas.sock.settimeout(3)
+            self.uas.send_bye(headers, client)
+            self.assertEqual(self._answer()[0], "200")
+            thread.join(3)
+        self.assertEqual(hung_up, [1])
+
+    def test_our_bye_goes_to_the_contact_of_the_latest_refresh(self) -> None:
+        call, thread, headers, client = self._answered_call()
+        self.uas.sock.sendto("\r\n".join([
+            "INVITE sip:modem@test SIP/2.0", f"Via: SIP/2.0/UDP {self.uas.host}:{self.uas.port};branch=z9hG4bKr",
+            f"From: {headers['to']};tag=uas", f"To: {headers['from']}", f"Call-ID: {headers['call-id']}",
+            "Contact: <sip:moved@127.0.0.2:5099>", "CSeq: 3 INVITE", f"Content-Length: {len(self.MEDIA)}", "",
+            self.MEDIA]).encode(), client)
+        self.assertEqual(self._answer()[0], "200")
+        call.hangup()
+        bye, headers, client = self.uas.recv_any()
+        self.assertTrue(bye.startswith("BYE sip:moved@127.0.0.2:5099 "), bye)
+        self.uas.send("200 OK", headers, client)
+        thread.join(3)
+
+    def test_a_repeated_request_gets_the_same_answer(self) -> None:
+        call, thread, headers, client = self._answered_call()
+        for method, code in (("OPTIONS", "200"), ("INFO", "405")):
+            cseq = {"OPTIONS": 3, "INFO": 4}[method]
+            for _ in range(3):
+                self._ask(method, headers, client, cseq)
+                got, answer, _ = self._answer()
+                self.assertEqual((got, "allow" in answer), (code, True))
+        self._ask("OPTIONS", headers, client, 3)                         # even after a later one
+        self.assertEqual(self._answer()[0], "200")
+        self.uas.send_bye(headers, client)
+        thread.join(3)
+
+    def test_a_change_of_the_media_is_refused_and_the_call_goes_on(self) -> None:
+        call, thread, headers, client = self._answered_call()
+        fax = "m=image 17779 udptl t38\r\n"
+        for cseq, offer in enumerate((self.MEDIA + "a=sendonly\r\n", self.MEDIA.replace("17779", "17781"),
+                                      self.MEDIA.replace("127.0.0.1", "0.0.0.0"), self.MEDIA + fax,
+                                      self.MEDIA.split("m=")[0] + fax,
+                                      self.MEDIA.replace("AVP 0 101", "AVP 8"), ""), 2):
+            self._ask("INVITE", headers, client, cseq, offer)
+            self.assertEqual(self._answer()[0], "488", offer)
+        self._ask("INVITE", headers, client, cseq, offer)               # our answer was lost: the same one again
+        self.assertEqual(self._answer()[0], "488")
+        self.assertFalse(call.cleared.is_set())
+        self.uas.send_bye(headers, client)
+        thread.join(3)
+
+    def test_other_requests_inside_the_call_are_answered(self) -> None:
+        call, thread, headers, client = self._answered_call()
+        for method, cseq, tag, code in (("OPTIONS", 0, "uas", "200"), ("INFO", 1, "uas", "405"),
+                                        ("OPTIONS", 1, "uas", "500"), ("INVITE", 9, "other", "481"),
+                                        ("CANCEL", 5, "uas", "481")):
+            self._ask(method, headers, client, cseq, tag=tag)
+            got, answer, _ = self._answer()
+            self.assertEqual((got, "allow" in answer), (code, code in ("200", "405")), method)
+        self.assertFalse(call.cleared.is_set())
+        self.uas.send_bye(headers, client)
+        thread.join(3)
+
     def test_another_transactions_response_does_not_settle_our_bye(self) -> None:
         call, thread, _, _ = self._answered_call()
         call.hangup()

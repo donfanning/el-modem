@@ -44,6 +44,105 @@ def lose_info1c(seconds=0.5):
     return blank
 
 
+def marks(seconds, level=2000.0):
+    """INFOMARKSa of an answerer (10.1.2.3.6): ones on its DPSK modulator, with the guard tone."""
+    return v34_ans.vi.InfoModulator('answer', amplitude=level).modulate([1] * int(seconds * 600))
+
+
+class InfoMarksTests(unittest.TestCase):
+    """A far end can ask for a lost INFO1c with INFOMARKSa (11.2.2.2.4), and wait for it for ever."""
+
+    def test_info1c_is_sent_again_when_the_far_end_asks(self):
+        for delay in (25.0, 300.0):
+            for asks in (1, 2):
+                with self.subTest(one_way_ms=delay, asks=asks):
+                    ones, at = marks(40.0), [0]
+
+                    def deaf(call, chunk):                         # the answerer hears no INFO1c before the last one
+                        return np.zeros_like(chunk) if call._info1c_signal is not None and call._info1c_asked < asks \
+                            and call.stage == 'info1c_sent' else chunk
+
+                    def ask(call, chunk):
+                        n = at[0]
+                        if call._info1c_signal is None or call._info1c_asked >= asks or call.info1a is not None:
+                            return [chunk]
+                        at[0] += len(chunk)
+                        return [ones[n:n + len(chunk)] if n >= FS * (0.4 + 2 * delay / 1000) else chunk]
+                    with patch.object(v34_ans.V34Answerer, '_info1c_overdue', lambda self: False):   # it asks, no retrain
+                        call, ans, reached = loop(delay_ms=delay, seconds=24.0, blank_to_answerer=deaf, to_caller=ask)
+                    self.assertIsNotNone(reached, call.events[-5:])
+                    self.assertEqual(call._info1c_asked, asks)
+                    self.assertEqual(call._info1_retries, 0)
+
+    def test_marks_during_phase_3_get_info1c_and_then_a_retrain(self):
+        # Magnum asked for 6.5 s on 2026-12-26 and got nothing but our training signal.
+        call = v34_call.V34Caller()
+        call._info1c_signal = np.ones(1500)
+        call._rx = marks(1.0)[:FS]
+        call.rx_t = FS
+        stages = []
+        for _ in range(2):
+            call.stage = 'phase3'
+            self.assertTrue(call._phase_retrain_due())
+            stages.append(call.stage)
+        self.assertEqual(stages, ['info1c_sent', 'info0_ack'])
+
+    def test_info0a_after_info1c_starts_again(self):
+        # A far end that has just begun a retrain can take our second INFO1c for a lost INFO0c and repeat INFO0a.
+        info0a = v34_ans.vi.InfoModulator('answer', amplitude=2000.0).modulate(v34_ans.vi.build_info0(ack=0) * 4)
+        for at, expected in ((FS // 2, 'info0_ack'), (-FS, 'info1c_sent')):       # after our INFO1c, or before it
+            call = v34_call.V34Caller()
+            call.stage, call._info1c_signal = 'info1c_sent', np.ones(1500)
+            call.info1c_sent_t, call._info1c_end = 2 * FS, 2 * FS + 1500
+            call._rx = np.zeros(4 * FS)
+            i = call._info1c_end + at
+            call._rx[i:i + len(info0a)] = info0a[:4 * FS - i]
+            call.rx_t = call.t = 4 * FS
+            call._try_info1a()
+            self.assertEqual(call.stage, expected)
+
+    def test_the_tone_that_ends_l2_is_lost_either_way(self):
+        for name in ('answerer', 'caller'):
+            with self.subTest(lost_by=name):
+                left = [int(1.6 * FS)]
+
+                def drop(call, chunk, stage):
+                    if left[0] <= 0 or not stage():
+                        return chunk
+                    left[0] -= len(chunk)
+                    return np.zeros_like(chunk)
+                ends = []
+                init = v34_ans.V34Answerer.__init__
+
+                def keep(self, *a, **k):
+                    init(self, *a, **k)
+                    ends.append(self)
+                with patch.object(v34_ans.V34Answerer, '__init__', keep):
+                    call, ans, reached = loop(seconds=26.0, **(
+                        dict(blank_to_answerer=lambda c, x: drop(c, x, lambda: ends[0].stage == 'l_tx'))
+                        if name == 'answerer' else
+                        dict(to_caller=lambda c, x: [drop(c, x, lambda: c.stage == 'toneB2' and c.l_started)])))
+                self.assertLess(left[0], FS // 2)
+                self.assertIsNotNone(reached, (call.events[-3:], ans.events[-3:]))
+                self.assertTrue(any('11.2.2.2.3' in e[1] or '11.2.2.1.5' in e[1] for e in call.events + ans.events))
+
+    def test_only_marks_look_like_marks(self):
+        call = v34_call.V34Caller()
+        n = np.arange(FS)
+        rng = np.random.default_rng(1)
+        tone = lambda *fs: sum(1500 * np.cos(2 * np.pi * f / FS * n + f) for f in fs)
+        bits = rng.integers(0, 2, 600)
+        for name, x, expected in (
+                ('marks', marks(1.0), True), ('marks and noise', marks(1.0)[:FS] + rng.normal(0, 300, FS), True),
+                ('quiet marks', marks(1.0, 20.0), False), ('tone A and guard', tone(2400, 1800), False),
+                ('one line', tone(2100), False), ('line probe', tone(*range(150, 3800, 150)), False),
+                ('data', v34_ans.vi.InfoModulator('answer', amplitude=2000.0).modulate(list(bits)), False),
+                ('S at 3000 baud', tone(300, 1800, 3300), False), ('noise', rng.normal(0, 1500, FS), False)):
+            with self.subTest(name):
+                call._rx = np.asarray(x[:FS], dtype=float)
+                self.assertEqual(call._marks_on(), expected)
+
+
 class Info1RetryTests(unittest.TestCase):
     def test_healthy_call_never_retries(self):
         call, ans, reached = loop()
@@ -59,6 +158,25 @@ class Info1RetryTests(unittest.TestCase):
                 self.assertIsNotNone(reached)
                 self.assertEqual((call._info1c_repeats, call._info1_retries), (1, 0))
                 self.assertLess(reached - clean, 2 * delay / 1000 + 1.3)
+
+    def test_a_caller_that_can_use_no_symbol_rate_measures_again_and_then_the_call_ends(self):
+        publish, build = v34_call.V34Caller._publish_info1c, v34_ans.vi.build_info1a
+        for unusable, delay in ((1, 25.0), (1, 300.0), (99, 25.0), (99, 300.0)):
+            with self.subTest(unusable_info1cs=unusable, one_way_ms=delay):
+                measured, chosen = [], []
+
+                def hit(call, blocks):
+                    measured.append(blocks)
+                    publish(call, [dict(b, max_rate=0) for b in blocks] if len(measured) <= unusable else blocks)
+                with patch.object(v34_call.V34Caller, '_publish_info1c', hit), patch.object(
+                        v34_ans.vi, 'build_info1a', lambda **kw: (chosen.append(kw), build(**kw))[1]):
+                    call, ans, reached = loop(delay_ms=delay, seconds=26.0)
+                self.assertGreaterEqual(len(measured), 2)
+                if unusable == 1:
+                    self.assertIsNotNone(reached, ans.events[-4:])
+                    self.assertEqual(len(chosen), 1)
+                else:
+                    self.assertEqual((ans.stage, ans.failure_kind, chosen), ('failed', 'unsupported-symbol-rate', []))
 
     def test_a_packet_sent_meanwhile_can_make_the_repeat_too_late(self):
         call = v34_call.V34Caller()
@@ -112,6 +230,15 @@ class Info1RetryTests(unittest.TestCase):
                 ans._try_info1c = look
                 ans._step()
                 self.assertEqual(seen, [('look', True)] + ([] if arrived else ['retrain']))
+
+    def test_the_last_look_at_info1c_can_end_the_start_up(self):
+        ans = v34_ans.V34Answerer()
+        ans.stage, ans.info1c, ans.rtd_samples = 'wait_info1c', None, 0
+        ans._tone_b_626_rx, ans.rx_t, ans._info_checked, ans._no_symbol_rate_at = 100, 2 * FS + 200, 2 * FS, 50
+        ans._phase2_retrain = lambda: self.fail('trained again after the end')
+        ans._try_info1c = lambda now=False: ans._no_symbol_rate([dict(max_rate=0)] * 6)
+        ans._step()
+        self.assertEqual((ans.stage, ans.failure_kind), ('failed', 'unsupported-symbol-rate'))
 
     def test_a_slow_answerer_gets_no_repeat(self):
         """Ours looks for INFO1c every 200 ms; tone A goes on until it has."""

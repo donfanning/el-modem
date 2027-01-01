@@ -196,6 +196,14 @@ def set_tty_character_format(fd: int, format_code: int, parity_code: int) -> boo
 SERIAL_TCP_BUFFER = 8192
 
 
+def open_port_warning(host: str, port: int) -> str | None:
+    """What to tell the user about a serial port that other computers can reach, or None."""
+    if socket.inet_aton(host)[0] == 127:
+        return None
+    return (f"the serial port is open to the network ({host}:{port}) without a password: "
+            "anyone who can reach it can dial on your phone line")
+
+
 def small_buffers(sock: socket.socket) -> socket.socket:
     for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
         try:
@@ -226,6 +234,10 @@ class PtySerial:
         self._link = link
         if link:
             os.symlink(self.name, link)
+
+    def changes_wake(self):
+        """The main loop may wait on ``fds`` alone: nothing here has to be asked for."""
+        return True
 
     def fds(self):
         if self._open or time.monotonic() >= self._next_probe:
@@ -446,6 +458,9 @@ class TcpSerial:
                 self._baud_srv.close()
                 self._srv.close()
                 raise
+
+    def changes_wake(self):
+        return True
 
     def fds(self):
         result = [self._srv]

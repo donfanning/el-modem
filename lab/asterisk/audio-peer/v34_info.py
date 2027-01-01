@@ -9,8 +9,13 @@ call modem uses a 1200 Hz carrier, the answer modem 2400 Hz (1 dB down, plus a 1
 from __future__ import annotations
 
 import math
+from functools import lru_cache
+from itertools import groupby
+from operator import itemgetter
 
 import numpy as np
+
+import dsp_native
 
 FS = 8000
 BAUD = 600
@@ -132,13 +137,33 @@ FRAME_LENGTH = {"info0": 49, "info1c": 109, "info1a": 70}
 PARSERS = {"info0": parse_info0, "info1c": parse_info1c, "info1a": parse_info1a}
 
 
+@lru_cache(maxsize=256)
+def _parsed_once(kind: str, bits: bytes) -> dict | None:
+    return PARSERS[kind](bits)
+
+
+def _parsed(kind: str, bits) -> dict | None:
+    """``PARSERS[kind](bits)``. A sequence is found again at every place in a symbol and at every look, 2700 times a
+    second while the far end repeats it, so it is read only once."""
+    fields = _parsed_once(kind, bytes(bits))
+    return fields and {name: [dict(block) for block in value] if name == "blocks" else value
+                       for name, value in fields.items()}
+
+
 # -- modulation -----------------------------------------------------------------------------------------------
-def _pulse(rolloff: float = 0.5, span: int = 6, sps: int = 40) -> np.ndarray:
-    """Raised-cosine pulse for the 600 baud symbols, sampled at ``sps`` points per symbol."""
+def _pulse(rolloff: float = 0.75, span: int = 6, sps: int = 40) -> np.ndarray:
+    """Pulse for the 600 baud symbols, sampled at ``sps`` points per symbol: a square-root raised cosine.
+
+    Its spectrum lies within Figure 13 (3 dB down 300 Hz from the carrier). A raised cosine is 6 dB down there, and
+    a far end whose receive filter does the other half cannot read some INFO1c shaped like that, always the same ones."""
     t = np.arange(-span * sps, span * sps + 1) / sps
+    a = rolloff
     with np.errstate(divide="ignore", invalid="ignore"):
-        h = np.sinc(t) * np.cos(math.pi * rolloff * t) / (1 - (2 * rolloff * t) ** 2)
-    h[np.isclose(np.abs(2 * rolloff * t), 1)] = math.pi / 4 * np.sinc(1 / (2 * rolloff))
+        h = ((np.sin(math.pi * t * (1 - a)) + 4 * a * t * np.cos(math.pi * t * (1 + a)))
+             / (math.pi * t * (1 - (4 * a * t) ** 2)))
+    h[np.isclose(t, 0)] = 1 - a + 4 * a / math.pi
+    h[np.isclose(np.abs(4 * a * t), 1)] = a / math.sqrt(2) * (
+        (1 + 2 / math.pi) * math.sin(math.pi / (4 * a)) + (1 - 2 / math.pi) * math.cos(math.pi / (4 * a)))
     return h
 
 
@@ -215,6 +240,16 @@ class InfoModulator:
         return sig
 
 
+@lru_cache(maxsize=1)
+def _low_pass() -> np.ndarray:
+    """About +-420 Hz."""
+    k = np.arange(63) - 31
+    h = np.sinc(2 * 420.0 / FS * k) * np.hamming(63)
+    h /= h.sum()
+    h.setflags(write=False)
+    return h
+
+
 class InfoDemodulator:
     """Find INFO frames in a received signal by trying symbol-timing phases and checking sync + CRC."""
 
@@ -224,13 +259,12 @@ class InfoDemodulator:
         self.phases = phases
 
     def _baseband(self, x: np.ndarray) -> np.ndarray:
+        native = dsp_native.module("V34_NATIVE", "info_baseband")
+        if native is not None and len(x) >= len(_low_pass()):
+            return native.info_baseband(np.ascontiguousarray(x, dtype=float), 2 * math.pi * self.fc / FS, _low_pass())
         n = np.arange(len(x))
         z = x * np.exp(-2j * math.pi * self.fc * n / FS)
-        taps = 63                                          # low-pass, ~ +-420 Hz
-        k = np.arange(taps) - taps // 2
-        h = np.sinc(2 * 420.0 / FS * k) * np.hamming(taps)
-        h /= h.sum()
-        return np.convolve(z, h, mode="same")
+        return np.convolve(z, _low_pass(), mode="same")
 
     def decode(self, x: np.ndarray, kind: str) -> list[dict]:
         return self.decode_many(x, (kind,))[kind]
@@ -255,17 +289,10 @@ class InfoDemodulator:
         unknown = set(kinds) - FRAME_LENGTH.keys()
         if unknown:
             raise ValueError(f"unsupported INFO frame kinds: {sorted(unknown)}")
-        z = np.asarray(z, dtype=np.complex128).reshape(-1)
+        z = np.ascontiguousarray(z, dtype=np.complex128).reshape(-1)
         spb = FS / BAUD
         found = {kind: [] for kind in kinds}
-        n_sym = int((len(z) - 1) / spb) - 1
-        for ph in range(self.phases):
-            t0 = ph * spb / self.phases
-            pos = t0 + np.arange(n_sym) * spb
-            i = np.clip(pos.astype(int), 0, len(z) - 2)
-            s = z[i] * (1 - (pos - i)) + z[i + 1] * (pos - i)
-            d = s[1:] * np.conj(s[:-1])
-            bits = (d.real < 0).astype(int).tolist()        # 180 degree turn = 1
+        for ph, bits in self._phases(z, spb, kinds):
             for kind in kinds:
                 frames = self._scan(bits, kind, ph, self.evidence_sink)
                 for frame in frames:
@@ -275,25 +302,35 @@ class InfoDemodulator:
                 found[kind].extend(frames)
         return found
 
+    def _phases(self, z, spb: float, kinds):
+        """The bits read at each place in a symbol; with the compiled module only where something may begin, and as
+        what does: (bit, the bits from there on) for each."""
+        native = dsp_native.module("V34_NATIVE", "info_scan")
+        if native is not None:
+            lengths = [FRAME_LENGTH[kind] for kind in kinds]
+            for ph, starts in groupby(native.info_scan(z, spb, self.phases, FILL + SYNC, min(lengths), max(lengths)),
+                                      key=itemgetter(0)):
+                yield ph, [(at, bits) for _, at, bits in starts]
+            return
+        n_sym = int((len(z) - 1) / spb) - 1
+        for ph in range(self.phases):
+            t0 = ph * spb / self.phases
+            pos = t0 + np.arange(n_sym) * spb
+            i = np.clip(pos.astype(int), 0, len(z) - 2)
+            s = z[i] * (1 - (pos - i)) + z[i + 1] * (pos - i)
+            d = s[1:] * np.conj(s[:-1])
+            yield ph, (d.real < 0).astype(int).tolist()     # 180 degree turn = 1
+
     @staticmethod
-    def _scan(bits: list[int], kind: str, phase: int, evidence_sink=None) -> list[dict]:
+    def _scan(bits: list, kind: str, phase: int, evidence_sink=None) -> list[dict]:
         n = FRAME_LENGTH[kind]
-        pat = np.asarray(tuple(FILL) + tuple(SYNC), dtype=np.uint8)
-        bits = np.asarray(bits, dtype=np.uint8)
-        last_start = len(bits) - n
-        if last_start < 0:
-            return []
-        # Sync is only 12 bits, but the old per-position Python slice compare
-        # ran for every sample phase and every INFO kind on every startup scan.
-        # Move that candidate search into NumPy; parse/CRC-check only hits.
-        windows = np.lib.stride_tricks.sliding_window_view(bits, len(pat))
-        candidates = np.flatnonzero(
-            np.all(windows[:last_start + 1] == pat, axis=1))
+        if bits and isinstance(bits[0], tuple):
+            starts = [(at, list(frame[:n])) for at, frame in bits if len(frame) >= n]
+        else:
+            starts = InfoDemodulator._starts(bits, n)
         out = []
-        for candidate in candidates:
-            i = int(candidate)
-            frame_bits = bits[i:i + n].tolist()
-            parsed = PARSERS[kind](frame_bits)
+        for i, frame_bits in starts:
+            parsed = _parsed(kind, frame_bits)
             if evidence_sink is not None:
                 try:
                     evidence_sink(kind=kind, raw_bits=frame_bits, fields=parsed,
@@ -305,6 +342,22 @@ class InfoDemodulator:
                 parsed["_frame_bits"] = frame_bits
                 out.append(parsed)
         return out
+
+    @staticmethod
+    def _starts(bits: list[int], n: int) -> list[tuple[int, list[int]]]:
+        """Where fill and sync stand in these bits with ``n`` bits from there on, and those."""
+        pat = np.asarray(tuple(FILL) + tuple(SYNC), dtype=np.uint8)
+        bits = np.asarray(bits, dtype=np.uint8)
+        last_start = len(bits) - n
+        if last_start < 0:
+            return []
+        # Sync is only 12 bits, but the old per-position Python slice compare
+        # ran for every sample phase and every INFO kind on every startup scan.
+        # Move that candidate search into NumPy; parse/CRC-check only hits.
+        windows = np.lib.stride_tricks.sliding_window_view(bits, len(pat))
+        candidates = np.flatnonzero(
+            np.all(windows[:last_start + 1] == pat, axis=1))
+        return [(i, bits[i:i + n].tolist()) for i in candidates.tolist()]
 
 
 def _info1a_sync_groups(x, phases: int = 8):

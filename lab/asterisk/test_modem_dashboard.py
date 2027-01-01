@@ -294,6 +294,87 @@ class GridTests(unittest.TestCase):
         self.assertNotIn('26400', render_panel(n, [], NOW, 80, 25).plain.splitlines()[5], 'ATX0: a bare CONNECT')
 
 
+class ChangeTests(unittest.TestCase):
+    """The dashboard draws only when something it shows is different, and then only those rows."""
+    def test_every_field_of_a_modem_counts(self):
+        import dataclasses
+        other = dict(num=2, ident='x', name='x', port='x', running=False, state='busy', lights={'RD': True}, owner='x',
+                     registration='x', error='x', call={'number': '1'}, caller={'number': '1'}, line={'rtt_ms': 1},
+                     last_call=LAST, auto_answer=1, baud=300, badge='STALE', history=[LAST])
+        self.assertEqual(set(other), {f.name for f in dataclasses.fields(Node)})
+        for name, value in other.items():
+            with self.subTest(field=name):
+                self.assertNotEqual(dataclasses.replace(node(), **{name: value}).shown(), node().shown())
+
+    def test_the_length_of_a_call_counts_in_whole_seconds(self):
+        at = lambda elapsed: node(state='connected', call=dict(number='1', elapsed=elapsed)).shown()
+        self.assertEqual(at(5.1), at(5.9))
+        self.assertNotEqual(at(5.9), at(6.0))
+        self.assertEqual(node(call=dict(elapsed=None)).shown()['call']['elapsed'], 0)
+
+    def test_a_grid_knows_which_rows_look_different(self):
+        from modem_dashboard import DIM, Grid
+        def grid(w=10, h=4):
+            g = Grid(w, h)
+            for r in range(h):
+                g.put(r, 1, 'text')
+            return g
+        self.assertEqual(grid().changed(grid()), [])
+        self.assertEqual(grid().changed(None), [0, 1, 2, 3])
+        self.assertEqual(grid().changed(grid(w=11)), [0, 1, 2, 3])
+        g = grid()
+        g.put(1, 1, 'next')
+        g.put(3, 1, 'text', DIM)
+        self.assertEqual(g.changed(grid()), [1, 3])
+        g = grid()
+        g.select(2, '.')
+        self.assertEqual(g.changed(grid()), [2])
+
+    def test_a_name_is_read_again_only_when_its_file_changed(self):
+        for file in ('el-modem.toml', 'config.json'):
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as root:
+                s = Supervisor(root + '/' + file)
+                spec = s.add(serial='pty')
+                self.assertEqual(s.shown_name(spec), 'Modem 1')
+                with patch.object(s, 'effective', wraps=s.effective) as read:
+                    for _ in range(5):
+                        self.assertEqual(s.shown_name(spec), 'Modem 1')
+                    self.assertEqual(read.call_count, 0)
+                    if s.mode == 'toml':
+                        text = s.toml.read_text()
+                        self.assertIn('Modem 1', text)
+                        s.toml.write_text(text.replace('Modem 1', 'Attic'))
+                    else:
+                        profile = Path(root) / spec.id / 'profiles.json'
+                        profile.parent.mkdir(exist_ok=True)
+                        profile.write_text(json.dumps(
+                            {'profiles': {'0': {'extended_settings': {'instance.name': 'Attic'}}}}))
+                    self.assertEqual(s.shown_name(spec), 'Attic')
+                    self.assertEqual(s.shown_name(spec), s.effective(spec).name)
+                    broken = s.toml if s.mode == 'toml' else profile
+                    broken.write_text('{ [')
+                    self.assertEqual(s.shown_name(spec), spec.name, 'a file that cannot be read')
+                s.close()
+
+    @unittest.skipIf(os.name == 'nt', 'Windows keeps no time of the last change but the one programs can set')
+    def test_a_name_written_over_in_place_and_a_file_that_was_in_use(self):
+        with tempfile.TemporaryDirectory() as root:
+            s = Supervisor(root + '/el-modem.toml')
+            spec = s.add(serial='pty')
+            text = s.toml.read_text()
+            s.toml.write_text(text.replace('Modem 1', 'Attic'))
+            self.assertEqual(s.shown_name(spec), 'Attic')
+            before = s.toml.stat()
+            time.sleep(.02)
+            with open(s.toml, 'r+') as f:               # as long as before, and dated as before
+                f.write(text.replace('Modem 1', 'Study'))
+            os.utime(s.toml, ns=(before.st_atime_ns, before.st_mtime_ns))
+            with patch.object(s, 'effective', side_effect=PermissionError('in use')):
+                self.assertEqual(s.shown_name(spec), 'Modem 1')
+            self.assertEqual(s.shown_name(spec), 'Study')
+            s.close()
+
+
 class LampLayoutTests(unittest.TestCase):
     def test_lamp_layout_is_a_display_choice(self):
         n = node(lights={'MR': True})

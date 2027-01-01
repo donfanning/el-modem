@@ -125,6 +125,11 @@ class PartsTests(unittest.TestCase):
             self.assertEqual(find_echo_delay(tx, rx, 400)[0], lag)
         self.assertIsNone(find_echo_delay(tx, [0j] * 1800, 400))
         self.assertIsNone(find_echo_delay(tx, self.noise(rnd, 1800, 140), 400))
+        tx = [rnd.choice((-10, 10)) for _ in range(1000)]                # of steady power, and heard for 400 samples to the one
+        self.assertEqual(find_echo_delay(tx, [0] * 21 + tx[:400] + [0] * 579, 500)[0], 21)
+        self.assertIsNone(find_echo_delay(tx, [0] * 21 + tx[:399] + [0] * 580, 500))
+        tx = tx[:-2] + [10.005, 9.995]                                  # and those 400 a hair below 400 average ones
+        self.assertIsNone(find_echo_delay(tx, [0] * 21 + tx[:400] + [0] * 579, 500))
 
     def test_a_signal_after_digital_silence_is_no_echo(self):
         # nothing but zeros, then the far end begins: the median of the scores was nothing, and any score stood out

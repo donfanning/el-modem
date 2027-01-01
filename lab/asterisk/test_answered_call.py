@@ -14,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent / "audio-peer"))
 
 from modem_dce import OnlineAudioSession, run_pty
+from modem_serial_rfc2217 import Rfc2217Serial
 from sip_uas import parse_message
 
 
@@ -72,9 +73,10 @@ class Session(OnlineAudioSession):
     def link_lost(self):
         return self.lost
 
-    @property
-    def failed(self):
-        return False
+    failed = False
+
+    def failure_cause(self):
+        return "test"
 
     def request_v42_release(self):
         return self.released is not None
@@ -99,8 +101,10 @@ def free_port():
 
 
 class AnsweredCallTests(unittest.TestCase):
+    port = Serial
+
     def setUp(self):
-        self.serial, self.caller, self.sessions = Serial(), udp_socket(), []
+        self.serial, self.caller, self.sessions = self.port(), udp_socket(), []
         self.sip_port, self.tag, self.call_id = free_port(), "caller1", f"{uuid.uuid4()}@test"
         self.release, self.trains = None, True
 
@@ -206,6 +210,20 @@ class AnsweredCallTests(unittest.TestCase):
         self.receive("BYE ")
         self.assertEqual(self.settle(), b"OK")
 
+    def test_data_read_as_the_call_ends_is_not_a_command(self):
+        # The carrier went in the very pass that read it: the file's next line was run as a command.
+        self.connect()
+        service = self.serial.service
+
+        def last_pass(readable, writable=()):
+            self.serial.service = service
+            self.sessions[0].lost = True
+            return b"ATI3\r", False
+        self.serial.service = last_pass
+        self.until(lambda: b"NO CARRIER" in self.serial.out, "no NO CARRIER")
+        self.assertEqual(self.settle(), b"NO CARRIER")
+        self.command("AT", "OK")
+
     def training(self, answer=b"ATA\r"):
         """An answered call whose session is up and still training."""
         self.trains = False
@@ -250,6 +268,22 @@ class AnsweredCallTests(unittest.TestCase):
         self.serial.dte.sendall(b"ATH\r")                       # but this does
         self.receive("BYE ")
         self.assertEqual(self.settle(), b"OK")
+
+    def test_a_command_read_as_the_training_fails_is_still_answered(self):
+        # Before CONNECT what the terminal sends is no data yet.
+        self.command("ATS0=1", "OK")
+        self.training(answer=None)
+        self.settle()
+        self.serial.out.clear()
+        service = self.serial.service
+
+        def last_pass(readable, writable=()):
+            self.serial.service = service
+            self.sessions[0].failed = True
+            return b"ATS0?\r", False
+        self.serial.service = last_pass
+        self.until(lambda: b"NO CARRIER" in self.serial.out, "no NO CARRIER")
+        self.assertEqual(self.settle(), b"NO CARRIER 1 OK")
 
     def test_no_setting_can_hide_the_connect_of_a_call_that_s0_answered(self):
         # ATQ1 was taken as harmless. The call then went into data mode without a CONNECT.
@@ -360,6 +394,70 @@ class AnsweredCallTests(unittest.TestCase):
         self.sessions[0].released = True
         self.receive("BYE ")
         self.assertEqual(self.settle(), b"OK 061 OK" if b"061" in self.serial.out else b"OK 61 OK")
+
+
+class NetworkSerial(Rfc2217Serial):
+    """The RFC 2217 port with a client that answers timing marks as pyserial does, at once and whatever it is doing."""
+    MARK, NO_MARK = bytes((255, 253, 6)), bytes((255, 252, 6))
+
+    def __init__(self):
+        super().__init__(port=0)
+        self.out, self.told, self.stop, self.at_dcd_off = bytearray(), bytearray(), threading.Event(), b""
+        self.dte = socket.create_connection(self.address())
+        self.dte.sendall(bytes((255, 251, 44)))                     # WILL COM-PORT-OPTION
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        with contextlib.suppress(OSError):
+            while piece := self.dte.recv(4096):
+                self.told += piece
+                self.dte.sendall(self.NO_MARK * piece.count(self.MARK))
+                states = piece.split(bytes((255, 250, 44, 107)))[1:]
+                if self.at_dcd_off and states and not states[-1][0] & 0x80:
+                    self.dte.sendall(self.at_dcd_off)
+                    self.at_dcd_off = b""
+
+    def write(self, data):
+        self.out += data
+        super().write(data)
+
+    def service(self, readable, writable=()):
+        if self.stop.is_set():
+            raise KeyboardInterrupt
+        return super().service(readable, writable)
+
+
+class NetworkPortTests(AnsweredCallTests):
+    """The same calls through the RFC 2217 port."""
+    port = NetworkSerial
+
+    def test_a_program_that_acts_on_dcd_alone_is_heard(self):
+        to = self.connect()
+        self.settle()
+        self.serial.at_dcd_off = b"ATS0?\r"
+        self.serial.dte.sendall(b"\rATI3\r" * 100)
+        self.send("BYE sip:modem@127.0.0.1", "2 BYE", to)
+        self.until(lambda: b"OK" in self.serial.out, "no answer to the command")
+        self.assertEqual(self.settle(), b"NO CARRIER 0 OK")
+
+    def test_a_file_goes_on_until_no_carrier_can_be_heard(self):
+        # The far end hangs up while RTS holds NO CARRIER: the client cannot know yet.
+        self.command("AT&K3", "OK")
+        to = self.connect()
+        self.serial.dte.sendall(bytes((255, 250, 44, 5, 12, 255, 240)))         # RTS off
+        self.settle()
+        self.serial.told.clear()
+        self.send("BYE sip:modem@127.0.0.1", "2 BYE", to)
+        self.until(lambda: b"NO CARRIER" in self.serial.out, "no NO CARRIER")
+        for _ in range(5):
+            self.serial.dte.sendall(b"\rATI3\r")
+            time.sleep(0.1)
+        self.assertEqual(self.settle(), b"NO CARRIER")
+        self.serial.dte.sendall(b"\rATI3\r" + bytes((255, 250, 44, 5, 11, 255, 240)) + b"\rATI3\r")
+        self.until(lambda: b"NO CARRIER" in self.serial.told, "RTS on brings nothing")
+        self.assertLess(self.serial.told.index(self.serial.MARK), self.serial.told.index(b"NO CARRIER"))
+        self.assertEqual(self.settle(), b"NO CARRIER")
+        self.command("AT", "OK")
 
 
 if __name__ == "__main__":

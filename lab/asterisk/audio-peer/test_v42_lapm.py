@@ -170,7 +170,7 @@ class HdlcFrameBoundaryTests(unittest.TestCase):
         for bit in [0] * (rx.max_unflagged_bits + 1):
             rx.push(bit)
         self.assertFalse(rx.active)
-        self.assertEqual(rx.bits, [])
+        self.assertEqual(list(rx.bits), [])
         self.assertEqual(rx.overlong, 1)
 
         frame = bytes((0x03, 0x00, 0x00)) + b"after abort"
@@ -548,6 +548,19 @@ class BreakTransferTests(unittest.TestCase):
             b.rx_bit(ba)
         self.assertEqual(b.read(), b"after")
         self.assertEqual(a.stats["i_tx"], 2)
+
+    def test_what_came_behind_a_break_waits_for_it(self):
+        """Both can come in one step of the modem: the terminal gets the BREAK first."""
+        a, b = self.connected_pair()
+        brk = bytes((a.cmd_addr, v42_lapm.UI)) + v42_lapm.encode_brk(0, destructive=False, expedited=False)
+        for released in (b.read_break_events, b.acknowledge_break):
+            b._out += b"before"
+            b._on_frame(brk)
+            b._out += b"after"
+            self.assertEqual((b.read(), b.read()), (b"before", b""))
+            self.assertTrue(released())
+            self.assertEqual(b.read(), b"after")
+            brk = bytes((a.cmd_addr, v42_lapm.UI)) + v42_lapm.encode_brk(1, destructive=False, expedited=False)
 
     def test_non_destructive_expedited_break_precedes_and_preserves_queued_data(self):
         a, b = self.connected_pair()
@@ -1641,6 +1654,37 @@ class LinkRemainingTests(unittest.TestCase):
         self.assertEqual(link.stats["t401_expiries"], v42_lapm.N400 + 1)
         self.assertEqual(link.stats["disc_tx"], v42_lapm.N400 + 1)
 
+    def _hang_up_on(self, traffic, damage=0.0, ending=True):
+        """T401 rounds until a call we end is over, at a peer that goes on polling but never answers a DISC."""
+        import random
+        rnd = random.Random(3)
+        a, b = pair(detect=False)
+        pump(a, b, 9600 * 3)
+        a.write(bytes(traffic))
+        _, got = pump(a, b, 9600 * 2 + traffic * 10)
+        self.assertEqual(bytes(got), bytes(traffic))
+        answer = b._on_frame
+        b._on_frame = lambda frame: None if frame[1] & 0xEF == v42_lapm.DISC else answer(frame)
+        self.assertTrue(a.release(ending=ending))
+        for n in range(9600 * 60):
+            b.rx_bit(a.tx_bit())
+            bit = b.tx_bit()
+            a.rx_bit(bit ^ (rnd.random() < damage))
+            if n % 9600 == 0:
+                b._send_status_poll()
+            if a.state == "released":
+                break
+        self.assertEqual(a.state, "released")
+        return a.stats["disc_tx"]
+
+    def test_a_call_ends_soon_at_a_peer_that_never_answers_a_disc(self):
+        # Level 29, 8 of 8 calls to 2026-12-27: it goes on polling us, and the line stayed up 17 s after ATH.
+        self.assertEqual(self._hang_up_on(3000), 2)                 # a line that lost nothing in 3000 octets
+        self.assertLess(self._hang_up_on(60), v42_lapm.N400 // 2)   # little known of it: asked more often
+        self.assertEqual(self._hang_up_on(0), v42_lapm.N400 + 1)    # nothing known: as V.42 has it
+        self.assertEqual(self._hang_up_on(3000, ending=False), v42_lapm.N400 + 1)   # LAPM starts again after this one
+        self.assertGreater(self._hang_up_on(3000, damage=0.05), 4)  # we could not have read an answer
+
     def test_release_snapshot_counts_retransmission_copy_once(self):
         link = v42_lapm.V42Link(True, detect=False)
         link._txq.extend(b"raw queued")
@@ -1761,6 +1805,14 @@ class LinkRemainingTests(unittest.TestCase):
         self.assertTrue(any(ok and frame[0] == answerer.rsp_addr
                             and frame[1] & 0xEF == v42_lapm.XID
                             for frame, ok in frames))
+
+    def test_the_xid_answer_has_the_far_ends_functions_length(self):     # some leave V.42 when 3 octets get 4 back
+        for octets in (3, 4):
+            _, answerer = pair(detect=False)
+            request = v42_lapm.build_xid(128, 15, None, function_octets=octets)
+            with mock.patch.object(v42_lapm, "build_xid", wraps=v42_lapm.build_xid) as built:
+                answerer._on_frame(bytes((answerer.rsp_addr, v42_lapm.XID)) + request)
+            self.assertEqual(built.call_args.kwargs["function_octets"], octets)
 
     def test_unnumbered_information_above_n401_is_rejected(self):
         a, b = pair(detect=False)
@@ -1904,7 +1956,7 @@ class LinkRemainingTests(unittest.TestCase):
 
     def test_xid_round_trip(self):
         info = v42_lapm.build_xid(64, 8, (3, 1024, 8))
-        self.assertEqual(v42_lapm.parse_xid(info), {"functions": 0x898A,
+        self.assertEqual(v42_lapm.parse_xid(info), {"function_octets": 4, "functions": 0x898A,
                                                     "tx_n401": 64, "rx_n401": 64, "tx_k": 8, "rx_k": 8,
                                                     "p0": 3, "p1": 1024, "p2": 8})
 
@@ -1915,7 +1967,7 @@ class LinkRemainingTests(unittest.TestCase):
         self.assertIn(bytes((5, 1, 128, 6, 1, 128)), compact)
         self.assertEqual(
             v42_lapm.parse_xid(compact),
-            {"functions": 0x898A, "tx_n401": 16, "rx_n401": 16, "tx_k": 8, "rx_k": 8,
+            {"function_octets": 4, "functions": 0x898A, "tx_n401": 16, "rx_n401": 16, "tx_k": 8, "rx_k": 8,
              "p0": 0, "p1": 1024, "p2": 32},
         )
         default = v42_lapm.build_xid(128, 15, None)
@@ -2879,6 +2931,107 @@ class XidFallbackTests(unittest.TestCase):
         self.assertEqual(a.stats["xid_tx"], 2)
         self.assertFalse(any("default parameters" in e for e in a.events))
 
+
+class XidFirstAnswerer(v42_lapm.V42Link):
+    """An answerer that ignores a SABME before which it has seen no XID. There are such modems (offline, 2026-12-30)."""
+
+    def _on_u(self, f, is_command):
+        if (f[1] & 0xEF) == v42_lapm.SABME and not self._window_agreed:
+            return None
+        return super()._on_u(f, is_command)
+
+
+class RestartBeginsAgainTests(unittest.TestCase):
+    """The physical stream started again and no XID had been answered. The next command was a SABME with the default
+    parameters, since two XIDs had gone unanswered; but the far end had not read them (offline, 2026-12-30)."""
+
+    RATE = 9600
+    T401 = 3.6                                                                   # seconds, with this round trip
+
+    def links(self, answerer=v42_lapm.V42Link):
+        return [cls(calling, detect=False, bit_rate=self.RATE, t403=None, rtt_hint=1.2)
+                for cls, calling in ((v42_lapm.V42Link, True), (answerer, False))]
+
+    def unheard(self, a, seconds, b=None):
+        """``a`` hears marks for so long; ``b`` hears ``a`` all the while, if given."""
+        for _ in range(int(seconds * self.RATE)):
+            bit = a.tx_bit()
+            a.rx_bit(1)
+            if b is not None:
+                b.tx_bit(); b.rx_bit(bit)
+
+    def same_window(self, a, b):
+        self.assertEqual((a.state, b.state), ("lapm", "lapm"), (a.events, b.events))
+        self.assertEqual((a.tx_k, a.rx_k), (b.rx_k, b.tx_k))
+
+    def test_a_far_end_that_read_nothing_gets_the_xid_first(self):
+        for seconds in (1, 5, 12):
+            for answerer in (v42_lapm.V42Link, XidFirstAnswerer):
+                with self.subTest(seconds=seconds, answerer=answerer.__name__):
+                    a, b = self.links(answerer)
+                    offered = a.tx_k, a.rx_k
+                    self.assertGreater(min(offered), v42_lapm.DEFAULT_K)
+                    self.unheard(a, seconds)
+                    self.assertTrue(a.restart_establishment(physical_recovery=True))
+                    a.write(b"hello"); b.write(b"login: ")
+                    self.assertEqual(pump(a, b, 2 * self.RATE), (b"login: ", b"hello"))
+                    self.same_window(a, b)
+                    self.assertEqual((a.tx_k, a.rx_k), offered)
+
+    def test_two_restarts_in_a_row(self):
+        a, b = self.links(XidFirstAnswerer)
+        self.unheard(a, 5)
+        for _ in range(2):
+            self.assertTrue(a.restart_establishment(physical_recovery=True))
+        pump(a, b, self.RATE)
+        self.same_window(a, b)
+
+    def test_flags_come_before_the_xid(self):
+        a, b = self.links()
+        self.unheard(a, 5)
+        self.assertTrue(a.restart_establishment(physical_recovery=True))
+        self.assertEqual([a.tx_bit() for _ in range(160)], v42_lapm.FLAG_BITS * 20)
+        pump(a, b, 400)
+        self.assertTrue(any("XID command received" in e for e in b.events))
+
+    def test_a_far_end_without_xid_still_gets_its_sabme(self):
+        a, b = self.links(XidIgnoringAnswerer)
+        self.unheard(a, 5)
+        self.assertTrue(a.restart_establishment(physical_recovery=True))
+        before = a.stats["xid_tx"]
+        pump(a, b, int((2 * self.T401 + 1) * self.RATE))
+        self.same_window(a, b)
+        self.assertEqual(a.tx_k, v42_lapm.DEFAULT_K)
+        self.assertEqual(a.stats["xid_tx"] - before, v42_lapm.XID_ATTEMPTS)
+
+    def test_an_answered_xid_is_not_sent_again(self):
+        a, b = self.links()
+        while not a._xid_done:
+            pump(a, b, 1)
+        agreed, sent = (a.tx_k, a.rx_k), a.stats["xid_tx"]
+        self.assertTrue(a.restart_establishment(physical_recovery=True))         # its SABME was lost
+        b._hdlc = v42_lapm._Hdlc()
+        pump(a, b, self.RATE)
+        self.same_window(a, b)
+        self.assertEqual(((a.tx_k, a.rx_k), a.stats["xid_tx"]), (agreed, sent))
+
+    def test_a_far_end_that_is_connected_already_answers_again(self):
+        """We heard none of its answers. It took our SABME, sent its greeting, and hears the XID again."""
+        for seconds in (2, 8, 12):
+            with self.subTest(seconds=seconds):
+                a, b = self.links()
+                self.unheard(a, 1, b)
+                b.write(b"Welcome\r\nlogin: ")
+                self.unheard(a, seconds - 1, b)
+                self.assertEqual(b.state, "lapm" if seconds > 2 * self.T401 else "idle")
+                self.assertTrue(a.restart_establishment(physical_recovery=True))
+                a.write(b"guest")
+                ga, gb = pump(a, b, self.RATE)
+                self.same_window(a, b)                                           # within a second
+                more = pump(a, b, 60 * self.RATE)
+                self.assertEqual((ga + more[0], gb + more[1]), (b"Welcome\r\nlogin: ", b"guest"))
+
+
 class TailLossWithAChattyPeerTests(unittest.TestCase):
     """A sender whose whole window is lost must still recover while the peer keeps sending I frames with an unchanged N(R).
 
@@ -3028,6 +3181,225 @@ class LossAdaptedFrameTests(unittest.TestCase):
 
 
 
+class AskAgainTests(unittest.TestCase):
+    """REJ only for a frame that is missing, and once more when it is lost again (V.42 8.5.1).
+
+    Recorded calls, 2026-12-28: 32 of 45 REJs asked for frames we already had; on two calls the frame sent again was
+    lost too and the far end's timer ended the wait after 2.7 and 5.9 s."""
+
+    def link(self, window=15):
+        far, b = pair(detect=False, window=window)
+        pump(far, b, 9600 * 3)
+        self.assertEqual((b.state, b.rx_k), ("lapm", window))
+        self.b, self.said = b, []
+        send = b._send
+        b._send = lambda frame: (self.said.append((frame[1], frame[2] >> 1, frame[2] & 1)), send(frame))
+        return b
+
+    def gets(self, ns, poll=0):
+        """The peer's I frame N(S) arrives; what the receiver says before anything else comes."""
+        self.said.clear()
+        self.b._on_frame(bytes((self.b.rsp_addr, (ns & 127) << 1, poll)) + bytes((ns & 127,)))
+        for _ in range(200):
+            self.b.tx_bit()
+        return list(self.said)
+
+    def test_a_copy_is_acknowledged_not_rejected(self):
+        self.link()
+        for ns in range(4):
+            self.assertEqual(self.gets(ns), [(v42_lapm.RR, ns + 1, 0)])
+        for ns in range(4):
+            self.assertEqual(self.gets(ns), [(v42_lapm.RR, 4, 0)])
+        self.assertEqual(self.gets(2, poll=1), [(v42_lapm.RR, 4, 1)])
+        self.assertEqual(self.b.read(), bytes(range(4)))
+        self.assertEqual((self.b.stats["rej_tx"], self.b.stats["i_copies"]), (0, 5))
+
+    def test_a_frame_lost_after_a_copy_is_asked_for(self):
+        self.link()
+        self.gets(0), self.gets(1), self.gets(1)
+        self.assertEqual(self.gets(3), [(v42_lapm.REJ, 2, 0)])
+
+    def test_a_copy_inside_a_gap_leaves_the_request_standing(self):
+        self.link()
+        self.gets(0), self.gets(1)
+        self.assertEqual(self.gets(3), [(v42_lapm.REJ, 2, 0)])
+        self.assertEqual(self.gets(1), [(v42_lapm.RR, 2, 0)])
+        self.assertEqual(self.gets(4), [])
+        self.assertEqual(self.b.stats["rej_tx"], 1)
+
+    def test_the_frame_lost_again_is_asked_for_each_time_the_peer_went_back(self):
+        self.link()
+        self.assertEqual(self.gets(0), [(v42_lapm.RR, 1, 0)])
+        self.assertEqual(self.gets(2), [(v42_lapm.REJ, 1, 0)])
+        for ns in (3, 4, 6):                                       # under way when the REJ left, one of them lost
+            self.assertEqual(self.gets(ns), [])
+        for _ in range(3):
+            self.assertEqual(self.gets(3), [(v42_lapm.REJ, 1, 0)])  # round again: 1 and 2 lost
+            self.assertEqual(self.gets(4), [])
+        self.assertEqual(self.b.stats["rej_again"], 3)
+        for ns in range(1, 5):
+            self.assertEqual(self.gets(ns), [(v42_lapm.RR, ns + 1, 0)])
+        self.assertEqual(self.gets(9), [(v42_lapm.REJ, 5, 0)])      # a new gap starts afresh
+        self.assertEqual(self.gets(10), [])
+        self.assertEqual(self.b.read(), bytes(range(5)))
+
+    def test_longer_frames_are_taken_when_no_length_was_agreed(self):        # after our XID went unanswered
+        for fallback in (True, False):
+            self.link()
+            self.b._rx_n401_open = fallback
+            self.b._on_frame(bytes((self.b.rsp_addr, 0, 0)) + b"x" * 256)
+            self.assertEqual((self.b.state, len(self.b.read())), ("lapm", 256) if fallback else ("down", 0))
+
+    def test_a_length_agreed_after_all_is_kept(self):
+        for who_asks in ("peer", "we", "nobody"):
+            with self.subTest(who_asks):
+                a, b, _ = XidFallbackTests().run_pair(XidIgnoringAnswerer)
+                if who_asks == "peer":
+                    self.assertTrue(b.renegotiate_parameters(tx_n401=24, rx_n401=32, tx_k=3, rx_k=4))
+                elif who_asks == "we":
+                    b._answer_xid = v42_lapm.V42Link._answer_xid.__get__(b)      # it does now
+                    self.assertTrue(a.renegotiate_parameters(tx_n401=32, rx_n401=24, tx_k=4, rx_k=3))
+                pump(a, b, 19200)
+                agreed = who_asks != "nobody"
+                limit = a.rx_n401
+                self.assertEqual(limit == v42_lapm.DEFAULT_N401, not agreed)
+                a.read()
+                a._on_frame(bytes((a.rsp_addr, 2 * a.vr, 2 * a.va)) + b"x" * (limit + 1))
+                self.assertEqual((a.state, a.rx_n401, len(a.read())),
+                                 ("down", limit, 0) if agreed else ("lapm", limit + 1, limit + 1))
+
+    def test_a_length_agreed_before_the_fallback_is_kept(self):
+        a = v42_lapm.V42Link(True, detect=False, bit_rate=9600, xid_fallback=True)
+        a._answer_xid(v42_lapm.parse_xid(v42_lapm.build_xid(128, 15, None)))      # the peer's own XID; ours stays unanswered
+        for _ in range(9600 * 10):
+            a.tx_bit()
+            if a._xid_fallback:
+                break
+        self.assertTrue(a._xid_fallback)
+        a._on_frame(bytes((a.cmd_addr, v42_lapm.UA | 0x10)))
+        self.assertEqual(a.state, "lapm")
+        a._on_frame(bytes((a.rsp_addr, 0, 0)) + b"x" * 129)
+        self.assertEqual((a.state, a.rx_n401, len(a.read())), ("down", 128, 0))
+
+    def test_a_break_that_clears_the_data_starts_the_asking_afresh(self):
+        self.link()
+        self.gets(0), self.gets(2)
+        self.b._gap_asked = v42_lapm.N400
+        self.b._reset_data_state_for_break()
+        self.assertEqual(self.gets(1), [(v42_lapm.REJ, 0, 0)])
+        self.said.clear()
+        for _ in range(int(1.2 * self.b._t401_effective_bits())):
+            self.b.tx_bit()
+        self.assertIn((v42_lapm.REJ, 0, 0), self.said)
+
+    def test_a_peer_that_falls_silent_over_a_gap_is_asked_again(self):       # with our REJ lost
+        def asked_after(seconds):
+            self.said.clear()
+            for _ in range(int(seconds * self.b.rate)):
+                self.b.tx_bit()
+            return [f for f in self.said if f[0] == v42_lapm.REJ]
+        self.link()
+        self.gets(0)
+        self.assertEqual(self.gets(2), [(v42_lapm.REJ, 1, 0)])
+        t401 = self.b._t401_effective_bits() / self.b.rate
+        self.assertEqual(asked_after(.8 * t401), [])
+        self.assertEqual(asked_after(.4 * t401), [(v42_lapm.REJ, 1, 0)])
+        self.assertEqual(asked_after(1.5 * t401), [])                        # the next time after twice as long
+        self.assertEqual(asked_after(.7 * t401), [(v42_lapm.REJ, 1, 0)])
+        self.assertEqual(self.gets(1), [(v42_lapm.RR, 2, 0)])
+        self.assertEqual(asked_after(10 * t401), [])
+        self.assertEqual(self.b.stats["rej_again"], 2)
+
+    def asked_after(self, t401s):
+        self.said.clear()
+        for _ in range(int(t401s * self.b._t401_effective_bits())):
+            self.b.tx_bit()
+        return sum(f[0] == v42_lapm.REJ for f in self.said)
+
+    def damaged(self, ns, bit=40):
+        """The peer's I frame N(S) arrives with a wrong bit in its data, or in its number (bit 9 the lowest)."""
+        errors = self.b.stats["fcs_errors"]
+        bad = v42_lapm._stuffed(bytes((self.b.rsp_addr, ns << 1, 0)) + b"hello")
+        bad[bit] ^= 1
+        for bit in v42_lapm.FLAG_BITS + bad + v42_lapm.FLAG_BITS * 2:
+            self.b.rx_bit(bit)
+        self.assertEqual(self.b.stats["fcs_errors"], errors + 1)
+
+    def test_a_damaged_copy_does_not_use_up_the_requests_for_a_real_gap(self):
+        for wrong in (40, 9):                                      # with bit 9 it looks like frame 1
+            with self.subTest(wrong=wrong):
+                self.link()
+                self.gets(0)
+                self.damaged(0, wrong)                             # nothing is missing
+                self.assertEqual(self.asked_after(8), 1)
+                self.damaged(1)                                    # now 1 is
+                self.assertEqual(self.asked_after(.1), 1)
+                self.damaged(1)
+                self.assertEqual(self.asked_after(.1), 0)          # the REJ is on its way
+                self.assertEqual(self.asked_after(2), 0)
+                self.assertEqual(self.gets(2), [(v42_lapm.REJ, 1, 0)])
+                self.assertEqual(self.asked_after(.8), 0)
+                self.assertEqual(self.asked_after(.4), 1)
+                self.assertEqual(self.gets(1), [(v42_lapm.RR, 2, 0)])
+
+    def test_a_rate_change_does_not_move_the_time_of_a_request(self):
+        for rate in (7200, 14400):
+            with self.subTest(rate=rate):
+                self.link()
+                self.gets(0)
+                self.damaged(1)
+                self.assertEqual(self.asked_after(.85), 1)
+                due = (self.b._rej_until - self.b.bits_sent) / self.b.rate
+                self.b.set_bit_rate(rate)
+                self.assertAlmostEqual((self.b._rej_until - self.b.bits_sent) / rate, due, delta=.01)
+                self.b._on_frame(bytes((self.b.rsp_addr, 4, 0)) + b"x")
+                self.assertTrue(self.b._rej_sent)                  # it still counts for the gap
+                self.assertAlmostEqual((self.b._gap_ask_at - self.b.bits_sent) / rate, due, delta=.01)
+
+    def test_a_request_that_counts_for_a_gap_keeps_its_time(self):
+        self.link()
+        self.gets(0)
+        self.damaged(1)
+        self.assertEqual(self.asked_after(.7), 1)
+        self.assertEqual(self.gets(2), [])
+        self.assertEqual(self.asked_after(.4), 1)
+
+    def test_a_damaged_frame_and_the_next_are_one_request(self):
+        self.link()
+        self.gets(0)
+        self.damaged(1)
+        self.assertEqual(self.asked_after(.1), 1)
+        self.assertEqual(self.gets(2), [])                         # was under way when the REJ left
+        self.assertEqual(self.gets(3), [])
+        self.assertEqual(self.gets(1), [(v42_lapm.RR, 2, 0)])
+
+    def test_the_wait_begins_when_the_request_leaves(self):
+        asked_after = self.asked_after
+        self.link()                                                # we get busy just after the gap is seen
+        self.b._on_frame(bytes((self.b.rsp_addr, 2, 0)) + b"x")
+        self.b.set_local_busy(True)
+        self.assertEqual(asked_after(2), 0)
+        self.b.set_local_busy(False)
+        self.assertEqual(asked_after(.8), 1)
+        self.assertEqual(asked_after(.4), 1)
+
+    def test_one_frame_after_the_gap_coming_again_is_enough(self):
+        self.link()                                                # as on a recorded call: 4, then 4 again, 3 never
+        for ns in range(3):
+            self.gets(ns)
+        self.assertEqual(self.gets(4), [(v42_lapm.REJ, 3, 0)])
+        self.assertEqual(self.gets(4), [(v42_lapm.REJ, 3, 0)])
+        self.assertEqual(self.gets(4, poll=1), [(v42_lapm.REJ, 3, 1)])
+
+    def test_copies_are_the_last_window_across_the_wrap(self):
+        for k in (1, 15, 64, 100, 127):
+            b = self.link(window=k)
+            for vr in (0, 5, 120):
+                b.vr = vr
+                copies = {behind for behind in range(1, 128) if b._received_before((vr - behind) & 127)}
+                self.assertEqual(copies, set(range(1, min(k, 128 - k) + 1)), (k, vr))
+
+
 class EarlyRejTests(unittest.TestCase):
     """The optional REJ on a bad FCS (V.42 8.5.4) only for a damaged frame that can be a missing I frame.
 
@@ -3092,6 +3464,7 @@ class LongDelayWindowTests(unittest.TestCase):
     def test_the_window_covers_a_round_trip_and_never_drops_below_the_default(self):
         self.assertEqual(v42_lapm.window_for(56000, 0.6), 52)
         self.assertEqual(v42_lapm.window_for(2400, 0.6), 15)
+        self.assertEqual(v42_lapm.window_for(56000, 0.05, 80), 24)       # the modems' own 0.2 s, not half the line's
         self.assertEqual(v42_lapm.window_for(56000, None), 15)
         self.assertEqual(v42_lapm.window_for(56000, 30.0), 127)
 
@@ -3179,6 +3552,22 @@ class WindowOfferIsOnlyAnOfferTests(unittest.TestCase):
                 self.assertEqual(got_b, data[:len(got_b)])
                 self.assertEqual(got_a, data[::-1][:len(got_a)])
                 self.assertTrue(any("established without XID" in e for e in b.events))
+
+    def test_queued_bits_come_out_the_same_however_many_wait(self):
+        rng = random.Random(3)
+        for waiting in (1, 9, 100, 1000, 5000):
+            link = v42_lapm.V42Link(True, detect=False)
+            link._started, link.state = True, "lapm"
+            bits = [rng.randrange(2) for _ in range(waiting)]
+            link._tx.extend(bits)
+            out, before = [], link.bits_sent
+            while link._tx:
+                count = rng.choice((1, 7, 300, 1344))
+                got = link.take_queued_tx(count)
+                self.assertEqual(len(got), min(count, waiting - len(out)))
+                out += got
+            self.assertEqual((out, link.bits_sent), (bits, before + waiting))
+            self.assertEqual(link.take_queued_tx(9), [])
 
     def test_lost_xid_replies_fall_back_only_from_a_window_no_smaller_than_the_default(self):
         for k, falls_back in ((4, False), (14, False), (15, True), (36, True), (127, True)):

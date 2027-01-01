@@ -8,6 +8,7 @@ authentication, retransmission timers, or multi-dialog support, matching the
 single-line modem this project is building.
 """
 
+import collections
 import logging
 import math
 import os
@@ -20,8 +21,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
-from sip_uas import (contact_uri, header_tag, in_dialog_request, parse_cseq, parse_message, parse_remote_audio,
-                     record_routes, top_via)
+from sip_uas import (ALLOWED_METHODS, contact_uri, header_tag, in_dialog_request, keeps_media, parse_cseq,
+                     parse_message, parse_remote_audio, record_routes, top_via)
 from udp_reset import no_udp_reset
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,9 @@ class _Dialog:
     routes: tuple[str, ...] = ()                        # the answer's proxies, ours first (12.1.2)
     ack_branch: str = ""                                # the ACK of the 2xx: a transaction of its own (13.2.2.4)
 
+    remote_cseq: int = -1                               # the highest CSeq of the far end's requests (12.2.2)
+    remote_media: tuple[str, int] | None = None         # where the answer said its audio is
+
     def answered_by(self, headers: dict[str, str]) -> None:
         """Take the far end's side of the dialog from its 2xx."""
         self.to_header = headers.get("to", "")
@@ -55,11 +59,26 @@ class _Dialog:
         self.routes = tuple(reversed(record_routes(headers)))
         self.ack_branch = "z9hG4bK" + uuid.uuid4().hex
 
-    def ended_by(self, headers: dict[str, str]) -> bool:
-        """Whether a BYE belongs to this dialog: the Call-ID and both tags (12.2.2)."""
+    def owns(self, headers: dict[str, str]) -> bool:
+        """Whether a request belongs to this dialog: the Call-ID and both tags (12.2.2)."""
         return (headers.get("call-id") == self.call_id
                 and header_tag(headers.get("to", "")) == self.from_tag
                 and header_tag(headers.get("from", "")) == header_tag(self.to_header))
+
+
+@dataclass
+class _Reinvite:
+    """An INVITE the far end sent inside the call, and our final response: sent again when the INVITE is, and an
+    acceptance also until its ACK (RFC 3261 13.3.1.4)."""
+    transaction: tuple
+    source: tuple[str, int]
+    headers: dict[str, str]
+    status: str
+    extra: tuple[str, ...]
+    body: str
+    interval: float
+    resend_at: float                                    # inf: nothing to resend
+    deadline: float
 
 
 # RFC 3261 17.1.2.2: a non-INVITE client transaction (our BYE) retransmits at T1, doubling up to T2, and gives up
@@ -132,6 +151,8 @@ class SipOriginateCall:
         self.cleared = threading.Event()
         self._bye: tuple[bytes, tuple, float] | None = None      # (request, transaction, sent at) awaiting a response
         self._cancel: tuple[bytes, float] | None = None    # (request, sent at): the INVITE's final response is due
+        self._reinvite: _Reinvite | None = None            # the latest one; only the signalling thread uses it
+        self._answers: collections.deque = collections.deque(maxlen=16)     # (transaction, status, extra) to the others
         self.bye_result: str | None = None                 # final status of our BYE, or "timeout"
 
     def _invite_sdp(self) -> str:
@@ -290,6 +311,7 @@ class SipOriginateCall:
                             unread = data
                             return
                         dialog.answered_by(headers)
+                        dialog.remote_media = remote_addr
                         # Publish answer state before ACK becomes visible to a
                         # peer/control thread; hangup must then choose BYE.
                         self._answered = True
@@ -367,13 +389,14 @@ class SipOriginateCall:
             with self._lock:
                 if self._finished:
                     return
+            self._repeat_reinvite_answer(sock)
             try:
                 data, source = sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
                 return
-            request_line, headers, _ = parse_message(data)
+            request_line, headers, body = parse_message(data)
             if headers.get("call-id") != dialog.call_id:
                 continue
             if self._bye_final(request_line, headers):
@@ -395,9 +418,14 @@ class SipOriginateCall:
                     _sip_trace("ack_resent")
                 continue
             method = request_line.split(" ", 1)[0].upper()
-            if method == "BYE" and not dialog.ended_by(headers):
+            if method != "BYE":
+                try:
+                    self._handle_request(sock, source, method, headers, body, dialog)
+                except OSError as exc:                       # the far end asks again; the call is not affected
+                    logger.warning("SIP answer to %s not sent: %s", method, exc)
+            elif not dialog.owns(headers):
                 self._send_stateless(sock, source, headers, "481 Call/Transaction Does Not Exist")
-            elif method == "BYE":
+            else:
                 self._send_stateless(sock, source, headers)
                 with self._lock:
                     if self._finished:
@@ -407,6 +435,73 @@ class SipOriginateCall:
                     self._finished = True
                 self.on_hangup()
                 return
+
+    def _handle_request(self, sock: socket.socket, source: tuple[str, int], method: str, headers: dict[str, str],
+                        body: str, dialog: _Dialog) -> None:
+        """Answer what the far end asks inside the call, other than BYE. Without an answer it may take the call for
+        dead: a session timer that gets none ends it (RFC 4028 10)."""
+        if method.startswith("SIP/") or not method:
+            return
+        number = int(parse_cseq(headers.get("cseq", ""))[0] or 0)
+        transaction = (*top_via(headers), number)
+        last = self._reinvite
+        if method == "ACK":
+            if last is not None and number == last.transaction[-1] and dialog.owns(headers):
+                last.resend_at = math.inf
+            return
+        if method == "INVITE" and last is not None and last.transaction == transaction:
+            self._send_stateless(sock, source, headers, last.status, last.extra, last.body)
+            return
+        if method == "CANCEL":                           # an INVITE of theirs already has its final response (9.2)
+            known = last is not None and last.transaction == transaction
+            self._send_stateless(sock, source, headers,
+                                 "200 OK" if known else "481 Call/Transaction Does Not Exist")
+            return
+        for known, status, extra in self._answers:
+            if known == (method, transaction):           # our answer was lost: the same one again (17.2.2)
+                self._send_stateless(sock, source, headers, status, extra)
+                return
+        extra, answer = (), ""
+        if not dialog.owns(headers):
+            status = "481 Call/Transaction Does Not Exist"
+        elif number <= dialog.remote_cseq:
+            status = "500 Server Internal Error"         # 12.2.2: older than what this dialog has seen
+        else:
+            dialog.remote_cseq = number
+            if method == "OPTIONS":
+                status, extra = "200 OK", (ALLOWED_METHODS, "Accept: application/sdp")
+            elif method != "INVITE":
+                status, extra = "405 Method Not Allowed", (ALLOWED_METHODS,)
+            elif keeps_media(body, dialog.remote_media, self.audio_codec):
+                status, answer = "200 OK", self._invite_sdp()
+                dialog.remote_target = contact_uri(headers) or dialog.remote_target     # 12.2.2
+                contact = f"Contact: <sip:modem@{self.media_host}:{sock.getsockname()[1]}>"
+                extra = (contact, ALLOWED_METHODS, "Content-Type: application/sdp")
+            else:
+                # A hold, another address or a switch to fax: refused, and the call stays as it is (14.2).
+                status = "488 Not Acceptable Here"
+        _sip_trace("request_answered", method=method, status=status.split(" ", 1)[0])
+        if method == "INVITE":
+            now = time.monotonic()
+            self._reinvite = _Reinvite(transaction, source, headers, status, extra, answer, SIP_T1,
+                                       now + SIP_T1 if answer else math.inf, now + SIP_TIMER_F)
+        else:
+            self._answers.append(((method, transaction), status, extra))
+        self._send_stateless(sock, source, headers, status, extra, answer)
+
+    def _repeat_reinvite_answer(self, sock: socket.socket) -> None:
+        """Send our 200 OK to their INVITE again while its ACK is missing, and set how long to wait for a message."""
+        last, now = self._reinvite, time.monotonic()
+        if last is not None and now >= last.deadline:
+            last.resend_at = math.inf                    # no ACK came; nothing in the call depends on it
+        if last is not None and now >= last.resend_at:
+            last.interval = min(last.interval * 2, SIP_T2)
+            last.resend_at = now + last.interval
+            try:
+                self._send_stateless(sock, last.source, last.headers, last.status, last.extra, last.body)
+            except OSError as exc:
+                logger.warning("SIP 200 OK not sent again: %s", exc)
+        sock.settimeout(max(0.01, min(0.5, last.resend_at - now)) if last is not None else 0.5)
 
     @staticmethod
     def _repeated_answer(first: str, headers: dict[str, str], dialog: _Dialog) -> bool:
@@ -544,7 +639,7 @@ class SipOriginateCall:
             if first.upper().startswith("SIP/2.0"):
                 continue
             if first.split(" ", 1)[0].upper() == "BYE":          # the far end hung up as well: the dialog is over
-                if not dialog.ended_by(headers):
+                if not dialog.owns(headers):
                     self._send_stateless(sock, source, headers, "481 Call/Transaction Does Not Exist")
                     continue
                 self._send_stateless(sock, source, headers)
@@ -553,7 +648,7 @@ class SipOriginateCall:
 
     @staticmethod
     def _send_stateless(sock: socket.socket, source: tuple[str, int], headers: dict[str, str],
-                        status: str = "200 OK") -> None:
+                        status: str = "200 OK", extra: tuple[str, ...] = (), body: str = "") -> None:
         lines = [
             f"SIP/2.0 {status}",
             f"Via: {headers.get('via', '')}",
@@ -561,9 +656,10 @@ class SipOriginateCall:
             f"To: {headers.get('to', '')}",
             f"Call-ID: {headers.get('call-id', '')}",
             f"CSeq: {headers.get('cseq', '')}",
-            "Content-Length: 0",
+            *extra,
+            f"Content-Length: {len(body.encode())}",
             "",
-            "",
+            body,
         ]
         sock.sendto("\r\n".join(lines).encode(), source)
 

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import numpy as np
+import v34_tx
 from v34_trn_clock import TrnClock, MAX_ROWS, fit_validation_ranges
 from v34_receive_dsp import ReceiveDsp, configured
 
@@ -201,12 +202,104 @@ class TrnClockTests(unittest.TestCase):
 
     def test_missing_trn_rejects_and_releases_rows(self):
         clock = TrnClock(); clock.rows.append(dict(index=1))
-        eq = SimpleNamespace(_clock_capture=True, _clock_grid_source=np.ones(100))
+        eq = self._gate_eq(0.)
+        eq._clock_capture, eq._clock_grid_source = True, np.ones(100)
         clock.after_feed(SimpleNamespace(trn_end=6000, eq=eq, role='answer', c16=True))
         self.assertFalse(clock.model['accepted'])
         self.assertEqual(len(clock.rows), 0)
         self.assertFalse(eq._clock_capture)
         self.assertFalse(hasattr(eq, '_clock_grid_source'))
+
+    def _captured(self, end=1300):
+        """A clock with a TRN of ``end`` symbols captured, and its receiver."""
+        from v34_trn_clock import windows
+        rng = np.random.default_rng(1300)
+        clock, eq = TrnClock(), self._gate_eq(-4.9e-4)
+        positions, taps = 12.37+np.arange(24)*7/6, rng.normal(size=24)+0j
+        for index in range(end):
+            source = rng.normal(size=60)+1j*rng.normal(size=60)
+            window = windows(source[None], positions[None], np.ones(1), np.zeros(1))[0]
+            clock.rows.append(dict(index=index, source=source, positions=positions, origin=int(index*7/3),
+                                   rotation=1+0j, dt=0., taps=taps, window=window))
+        return clock, SimpleNamespace(trn_end=end, eq=eq, role='answer', c16=True,
+                                      known_trn=lambda count: v34_tx.trn_symbols(count, 'answer', 16)[0])
+
+    @staticmethod
+    def _found(clock):
+        return {k: v for k, v in clock.model.items() if k != 'fit_seconds'}, clock.taps, clock.carrier_taps
+
+    def test_the_fit_is_spread_over_packets_and_finds_the_same(self):
+        clock, receiver = self._captured()
+        clock.after_feed(receiver)
+        whole = self._found(clock)
+        paced, receiver = self._captured()
+        packets = 0
+        while paced.model is None:
+            paced.after_feed(receiver, .02, .1)         # the receiver took longer than the packet: one step at a time
+            self.assertEqual(len(paced.rows), 0)
+            receiver.eq.freq = 1.                       # the carrier loop goes on meanwhile
+            packets += 1
+        self.assertGreater(packets, 15)
+        np.testing.assert_equal(self._found(paced), whole)
+
+    def test_the_first_data_block_gets_the_whole_fit(self):
+        clock, receiver = self._captured()
+        clock.after_feed(receiver)
+        paced, receiver = self._captured()
+        paced.after_feed(receiver, .02, .1)
+        self.assertIsNone(paced.model)
+        paced.finish()                                  # apply() begins with it
+        np.testing.assert_equal(self._found(paced), self._found(clock))
+
+    def test_a_fit_that_does_not_read_the_training_is_none(self):
+        # with sound lost in TRN: 1 % better than nothing, and taken for a slope
+        for case in ('heard', 'lost its place', 'only the equalizer reads it'):
+            with self.subTest(case), patch('v34_trn_clock.decide', return_value=(True, 'slope')):
+                clock, receiver = self._captured()
+                known = receiver.known_trn(1300)
+                for i, row in enumerate(clock.rows):
+                    wanted = known[i]*(1 if i % 2 else 1.1)                    # the equalizer has some noise too
+                    if case == 'heard':
+                        size = wanted/(row['window']@row['taps'])
+                        row['source'], row['window'] = row['source']*size, row['window']*size
+                    elif case != 'lost its place':
+                        row['taps'] = row['window'].conj()*wanted/np.vdot(row['window'], row['window'])
+                clock.after_feed(receiver)
+                self.assertEqual((clock.model.get('reason'), clock.model['accepted']), (None, case == 'heard'))
+                # The carrier loop agrees with its slope. That saves a fit that is only little better than none (above),
+                # and not one that did not read the training: its offset means nothing.
+                eq = receiver.eq
+                clock.model['samples_per_symbol_correction'] = clock.carrier_derived_velocity(eq)
+                with patch.dict('os.environ', {'V34_CLOCK_FIT_GATE': '1'}):
+                    clock.apply(eq, 16)
+                self.assertEqual((clock.applied, eq.dt != 2.), (case == 'heard',)*2)
+
+    def test_a_short_trn_is_fitted_with_the_mp_after_it(self):
+        # a phase 4 TRN can be as short as 768 symbols
+        for noise, fitted in ((.05, True), (.6, False)):
+            with self.subTest(noise=noise), patch('v34_trn_clock.decide', return_value=(True, 'slope')):
+                clock, receiver = self._captured(3000)
+                rng = np.random.default_rng(5)
+                sent = np.array([complex(*v34_tx.C16[a])*v34_tx.ROT_CW[b] for a, b in rng.integers(0, 4, (3000, 2))])
+                sent[:768] = receiver.known_trn(768)
+                for row, wanted in zip(clock.rows, sent):
+                    size = (wanted+noise*complex(*rng.normal(size=2)))/(row['window']@row['taps'])
+                    row['source'], row['window'] = row['source']*size, row['window']*size
+                receiver.trn_end = 768
+                clock.after_feed(receiver)
+                self.assertEqual(clock.model['accepted'], fitted)
+                if fitted:
+                    self.assertTrue(clock.model['uses_mp'])
+                    self.assertEqual(clock.model['validation_symbols'], [2400, 2900])
+                    self.assertLess(clock.model['running_mse'], .01)
+                else:
+                    self.assertIn('too noisy', clock.model['reason'])
+
+    def test_a_fit_given_up_with_the_call_leaves_quietly(self):
+        clock, receiver = self._captured()
+        clock.after_feed(receiver, .02, .1)
+        clock._work.steps.close()
+        self.assertIsNone(clock.model)
 
     def test_old_domain_predictor_cannot_be_combined_with_clock(self):
         with self.assertRaisesRegex(ValueError, 'ordinary detection'):

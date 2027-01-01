@@ -110,8 +110,9 @@ class TerminalTests(unittest.TestCase):
 
     FRAMES = [bytes(65 + (7 * n + k) % 26 for k in range(32)) for n in range(6)]
 
-    def call(self, commands=b'AT\r', on_frame=None, on_write=None, pause=.13, frames=None):
-        frames, log, shared = frames or self.FRAMES, [], dict(sent=0, end=False, session=None)
+    def call(self, commands=b'AT\r', on_frame=None, on_write=None, pause=.13, frames=None, wakes=False):
+        frames, log, shared = frames or self.FRAMES, [], dict(sent=0, end=False, session=None, passes=0)
+        self.shared = shared
 
         class Terminal:
             name, supports_modem_control = 'paced-test', False
@@ -121,6 +122,10 @@ class TerminalTests(unittest.TestCase):
                 self.modem.setblocking(False)
                 self.dte.sendall(commands)
                 self.answered = False
+
+            if wakes:
+                def changes_wake(self):
+                    return True
 
             def fds(self):
                 return [self.modem.fileno()]
@@ -207,9 +212,10 @@ class TerminalTests(unittest.TestCase):
                 return signal
 
             def poll(self, now): pass
-            def poll_automatic_rate(self, **kwargs): return None
-            def rtp_deadline_delay(self, now): return None
-            def drain_rtp_deadline(self, now): return b''
+            def poll_automatic_rate(self, **kwargs): shared['passes'] += 1
+            _rtp_buffer, _plain_engine, _carrier_down_at, _v22 = (1,), None, None, None
+            def rtp_deadline_delay(self, now): return shared.get('due')
+            def drain_rtp_deadline(self, now): return shared.pop('held', b'')
             def set_dte_receive_busy(self, busy): pass
             def read_v42_break_events(self): return []
             def request_v42_break(self, **options): return False
@@ -220,7 +226,7 @@ class TerminalTests(unittest.TestCase):
             shared['server'] = Server(*args, **kwargs)
             return shared['server']
 
-        terminal = Terminal()
+        terminal = self.terminal = Terminal()
         with tempfile.TemporaryDirectory(prefix='modem-pace-') as folder, \
                 mock.patch('modem_dce.SipIncomingCallServer', side_effect=make_server), \
                 mock.patch('modem_dce.OnlineAudioSession', Session):
@@ -282,6 +288,61 @@ class TerminalTests(unittest.TestCase):
         self.assertTrue(b''.join(self.FRAMES).startswith(said))
         self.assertLess(len(said), 3 * 32)          # XOFF came with the second frame
         self.assertIn(b'NO CARRIER', text)
+
+
+class QuietPassTests(unittest.TestCase):
+    """Packets that carry nothing for the terminal do not each take the whole main loop; what does comes through at
+    once all the same."""
+
+    call = TerminalTests.call
+
+    def quiet(self, wakes, on_frame=None, on_write=None, count=100, **frames):
+        rows = [b''] * count
+        for number, data in frames.items():
+            rows[int(number[1:])] = data
+        came = []
+
+        def note(session, number):
+            came.append((time.monotonic(), self.shared['passes']))
+            session.link_lost = number == count - 1
+            if on_frame:
+                on_frame(session, number)
+        text, times = self.call(commands=b'ATE0\r', frames=rows, pause=.01, wakes=wakes, on_frame=note, on_write=on_write)
+        return text, times, came, came[-1][1] - came[0][1]
+
+    def test_a_whole_pass_twice_a_second(self):
+        text, _, came, passes = self.quiet(True)
+        self.assertLess(passes, 3 * (came[-1][0] - came[0][0]) + 3)
+        self.assertEqual(text.strip(), b'NO CARRIER')
+        _, _, _, passes = self.quiet(False)                     # this terminal's DTR has to be asked for
+        self.assertGreater(passes, 90)
+
+    def test_what_is_for_the_terminal_gets_there_at_once(self):
+        text, times, came, _ = self.quiet(True, f20=b'a', f33=b'b', f34=b'c', f71=b'd')
+        self.assertEqual(text[:4], b'abcd')
+        for number, at in zip((20, 33, 34, 71), times):
+            self.assertLess(at - came[number][0], .03)
+
+    def test_what_the_terminal_sends_is_taken_at_once(self):
+        sent, taken = [], []
+
+        def on_frame(session, number):
+            if number in (25, 52):
+                sent.append(time.monotonic())
+                self.terminal.dte.sendall(b'x')
+            session.feed_terminal_bytes = lambda data: taken.append((time.monotonic(), bytes(data)))
+        self.quiet(True, on_frame=on_frame)
+        self.assertEqual([data for _, data in taken], [b'x', b'x'])
+        for (at, _), was in zip(taken, sent):
+            self.assertLess(at - was, .03)
+
+    def test_a_held_packet_goes_out_when_it_is_due(self):
+        def on_frame(session, number):
+            self.shared['due'] = None
+            if number == 40:
+                self.shared.update(due=.004, held=b'held')
+        text, _, _, _ = self.quiet(True, on_frame=on_frame)
+        self.assertEqual(text[:4], b'held')
 
 
 if __name__ == '__main__':

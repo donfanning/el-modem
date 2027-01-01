@@ -403,7 +403,7 @@ class StepDownCapTests(unittest.TestCase):
             result = v32_loop.run(rate=None, delay_ms=40, use_v8=False, seconds=60)
         c = result[0]
         self.assertEqual(injected, [14400])
-        self.assertTrue(any("above the 4800 bps an earlier training's step-down set" in e for _, e in c.events),
+        self.assertTrue(any("above the 4800 bps left by an earlier step-down to 4800" in e for _, e in c.events),
                         [e for _, e in c.events if "retrain" in e])
         self.assertIsNone(c._rate_cap)
         self.assertEqual(_clean(result)[:4], (14400, 14400, True, True))

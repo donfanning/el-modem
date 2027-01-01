@@ -8,7 +8,7 @@ import v34_info
 import v90_info_reference as v90
 from v34_call import probing_signal
 from v90_digital_phase2 import project_info1d_rates_from_probe
-from v90_digital_phase2_rx import V90DigitalPhase2FrameRx
+from v90_digital_phase2_rx import V90DigitalPhase2FrameRx, _Heard
 from v90_digital_phase2_rx import (V90DigitalPhase2SignalRx,
                                    estimate_probe_frequency_offset_units,
                                    measure_probe_quality)
@@ -272,6 +272,37 @@ class DigitalPhase2SignalRxTests(unittest.TestCase):
         self.assertIsNotNone(fitted)
         self.assertLessEqual(abs(fitted[0] - start - split), 1)
         self.assertLess(fitted[1], 0.02)
+
+    def test_heard_samples_are_found_by_their_place(self):
+        rng = np.random.default_rng(11)
+        for keep, longest in ((50, 20), (50, 700), (1, 3)):
+            heard, x, before = _Heard(keep), rng.normal(size=20000), 0
+            while heard.end + longest < len(x):
+                before, end = heard.end, heard.end + int(rng.integers(0, longest + 1))
+                heard.add(x[before:end])
+                self.assertEqual(heard.end, end)
+                held = max(0, before - keep)
+                a, b = sorted(rng.integers(max(0, held - 5), end + 1, 2).tolist())
+                np.testing.assert_array_equal(heard[a:b], x[max(a, held):max(b, held)])
+                np.testing.assert_array_equal(heard[held:end], x[held:end])
+
+    def test_same_events_whatever_the_size_of_the_pieces(self):
+        rng = np.random.default_rng(12)
+        t = np.arange(24000)
+        turned = np.where((t // 1777) % 2, -1, 1)
+        x = np.concatenate((900 * turned * np.cos(2 * np.pi * 2400 * t / 8000), np.zeros(400),
+                            probing_signal(1.0, 300))) + rng.normal(0, 20, 32400)
+        events = []
+        for longest in (1, 20, 160, 9000):
+            rx, found, at = V90DigitalPhase2SignalRx(), [], 0
+            while at < len(x):
+                size = longest if longest in (1, 160) else int(rng.integers(1, longest + 1))
+                found += rx.feed(x[at:at + size])
+                at += size
+            events.append([(event.kind, event.at) for event in found])
+        self.assertGreater(len(events[0]), 8)
+        for other in events[1:]:
+            self.assertEqual(sorted(events[0]), sorted(other))
 
     def test_comb_probe_reports_160ms_l1_and_bounded_500ms_l2(self):
         fs = 8000

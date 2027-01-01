@@ -74,6 +74,7 @@ class RetrainPreamble:
         self.phase2_start_at: int | None = None     # tx sample at which fresh Phase 2 begins
         self.events: list[tuple[int, str]] = []
         self._tone_a_reversal_rx = V90DigitalPhase2SignalRx()
+        self._tone = np.exp(-2j * np.pi * TONE_HZ[self.peer] * np.arange(_WINDOW) / FS)
 
     @property
     def ready(self) -> bool:
@@ -162,10 +163,8 @@ class RetrainPreamble:
         if len(self._history) < _WINDOW:
             return
         window = self._history
-        n = np.arange(_WINDOW)
-        k = 2 * np.pi * TONE_HZ[self.peer] * n / FS
-        tone_power = 2.0 * abs(np.sum(window * np.exp(-1j * k))) ** 2 / _WINDOW ** 2
-        total = float(np.mean(window ** 2)) + 1e-12
+        tone_power = 2.0 * abs(complex(window @ self._tone)) ** 2 / _WINDOW ** 2
+        total = float(window @ window) / _WINDOW + 1e-12
         rms = np.sqrt(total)
         ratio = tone_power / total
         strong = rms >= _MIN_RMS and ratio >= _MIN_RATIO

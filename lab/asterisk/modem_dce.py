@@ -21,7 +21,7 @@ import time
 import textwrap
 from collections import deque
 from collections.abc import Callable
-from queue import Empty, SimpleQueue
+from queue import SimpleQueue
 
 # ``bell103.py`` lives alongside this file in the Docker image (everything is
 # flattened into /app/) but lives in the audio-peer/ subdirectory in the
@@ -36,12 +36,7 @@ from bell103 import Bell103Receiver, Bell103StreamTransmitter  # noqa: E402
 from bell212 import Bell212Receiver, Bell212StreamTransmitter  # noqa: E402
 from call_progress import AnsweredCallVoiceWatch, OutgoingCallProgressMonitor  # noqa: E402
 from pcm_slip import delay_steps  # noqa: E402
-from g711 import (  # noqa: E402
-    alaw_to_linear,
-    linear_to_alaw,
-    linear_to_ulaw,
-    ulaw_to_linear,
-)
+from g711 import LAWS as G711_LAWS, linear_to_ulaw, ulaw_to_linear  # noqa: E402,F401  (tests take the last two here)
 from lapm_lite import ArqSession  # noqa: E402
 from negotiation import (  # noqa: E402
     MODE_BELL103,
@@ -198,8 +193,8 @@ def _metrics_json_default(value):
         return item()
     raise TypeError(f"metrics value {type(value).__name__} is not JSON serializable")
 PRODUCT = "EL-MODEM"
-VERSION = "1.1.0"
-PRODUCT_CODE = "0110"          # four digits: major, minor, patch (V1.1.0)
+VERSION = "1.2.0"
+PRODUCT_CODE = "0120"          # four digits: major, minor, patch (V1.2.0)
 STORED_NUMBER_SLOTS = 4        # phone-number slots 0-3 (AT&Zn=, ATDSn)
 PNP_ID = "ELM0001"            # three-letter vendor tag + number; not registered with any PnP authority
 PROJECT_URL = "https://github.com/donfanning/el-modem"
@@ -216,7 +211,7 @@ _RUNTIME_CLOCK_INFO = {
 DTE_BACKLOG_BITS = 40960
 
 
-def dte_read_fds(ser, *, online, flow_control, backlog_bits):
+def dte_read_fds(ser, *, online, flow_control, backlog_bits, data_mode=True, dtr_ends_it=True, break_ends_it=False):
     """The DTE descriptors to read on this pass of the main loop.
 
     A backend with a CTS line (driver, pipe, COM, device) makes the terminal wait by dropping CTS. A PTY or a
@@ -226,7 +221,11 @@ def dte_read_fds(ser, *, online, flow_control, backlog_bits):
     seconds and gave up waiting for the far end's acknowledgement while minutes of it were still queued.
     ``backlog_bits`` is a callable, asked only when the gate can apply.
     """
-    if (online and flow_control and not getattr(ser, "supports_modem_control", False)
+    hold_input = getattr(ser, "hold_input", None)
+    if hold_input is not None:              # holds the data back itself, and still hears DTR and BREAK
+        hold_input(bool(online and flow_control and backlog_bits() >= DTE_BACKLOG_BITS), data_mode,
+                   dtr_ends_it=dtr_ends_it, break_ends_it=break_ends_it, call_up=online)
+    elif (online and flow_control and not getattr(ser, "supports_modem_control", False)
             and backlog_bits() >= DTE_BACKLOG_BITS):
         return []
     return list(ser.fds())
@@ -365,8 +364,24 @@ NET_DEFAULTS = {101: "5060", 111: "4569", 115: "0", 120: "0"}
 CALL_RESULTS = {"RING", "BUSY", "VOICE", "NO ANSWER", "NO CARRIER", "CONNECT", "NO DIALTONE"}
 FINAL_CALL_RESULTS = {"BUSY", "VOICE", "NO ANSWER", "NO CARRIER", "CONNECT", "NO DIALTONE"}
 RTP_FRAME_SECONDS = 0.02
+# A held packet is due just when the packet that takes its place should come. One that waits this much longer for it is
+# one wake-up and one look at the buffer for both; a packet that has not come by then goes missing as before.
+DEADLINE_SLACK_SECONDS = 0.004
+IFC_HOLD_LOW = 16384                    # octets held for the terminal: at twice this the far end is asked to wait
+TIMESTAMP_SPACE = socket.CMSG_SPACE(16) if hasattr(socket, "CMSG_SPACE") else 0       # the kernel's time of arrival
+# How often the main loop looks at everything while packets bring nothing for the terminal and nothing waits. What comes
+# in the meantime wakes it, and the speed a V.34 line carries is looked at more often. The front panel is told as often.
+CALM_LOOK_SECONDS, RATE_LOOK_SECONDS = 0.5, 0.2
+# With error control and data coming in, the received packets are taken two at a time: that saves every second wake-up,
+# and the time a processor takes to find its way back into the work. None waits longer than one of them takes. The
+# second one has a little time to come.
+PAIR_SECONDS = 2 * RTP_FRAME_SECONDS + 0.0015
+# Waiting for the next frame: a sleep costs less than waiting on an Event. Not on Windows, where the sender's timer
+# settings (TimerResolutionRequest) were measured with the Event.
+PAUSE = None if sys.platform == "win32" else time.sleep
 RTP_SAMPLES_PER_FRAME = 160
 RTP_CLOCK_RATE = 8000
+RTP_HEADER = struct.Struct("!BBHII")          # version and flags, marker and payload type, sequence, timestamp, SSRC
 V23_RTP_SAMPLES_PER_FRAME = 80  # 10 ms cadence for V.23 circuit-109 timing
 XON = 0x11
 XOFF = 0x13
@@ -649,6 +664,10 @@ class EscapeSequenceDetector:
         self._last_byte_time = 0.0
 
     def feed(self, data: bytes, now: float) -> bytes:
+        if (data and self.guard_time > 0 and not self._candidate                # a sequence starts after a silence:
+                and (data[0] != self.plus_char or now - self._last_byte_time < self.guard_time)):       # not within ``data``
+            self._last_byte_time = now
+            return bytes(data)
         passthrough = bytearray()
         for byte in data:
             gap = now - self._last_byte_time
@@ -942,8 +961,8 @@ class _DynamicEngineRawG711Receiver:
 
     @property
     def active(self) -> bool:
-        return all(callable(getattr(self._engine, name, None))
-                   for name in ("feed_g711", "feed_gap"))
+        return (callable(getattr(self._engine, "feed_g711", None))
+                and callable(getattr(self._engine, "feed_gap", None)))
 
     def feed_g711(self, payload: bytes, codec: str, context: dict) -> bytes:
         receiver = getattr(self._engine, "feed_g711", None)
@@ -969,8 +988,9 @@ class _DynamicEngineRawG711Receiver:
         return bytes(output)
 
     def observe_g711(self, payload: bytes, codec: str, context: dict) -> None:
+        """``context`` is kept: the caller's own copy."""
         with self._lock:
-            self._pre_roll.append(("payload", bytes(payload), codec, dict(context)))
+            self._pre_roll.append(("payload", bytes(payload), codec, context))
 
     def observe_gap(self, samples: int, codec: str, context: dict) -> None:
         with self._lock:
@@ -1011,6 +1031,11 @@ class OnlineAudioSession:
 
     # An outgoing call's AnsweredCallVoiceWatch, set by the DCE from the answer (None otherwise).
     answered_voice_watch = None
+    _rtp_follows = None                 # how the next packet begins, see _expect_next
+    _plain_engine = None                # the engine of a call past its start, see _only_a_modem
+    _plain_ahead = b""                  # the next frame to send, made together with the last one
+    _plain_waits = b""                  # a received packet's samples that the engine gets with the next packet's
+    _plain_raw = None                   # what takes its codewords, for V.90 and V.92: (feed_g711, tx_g711)
 
     def __init__(
         self,
@@ -1061,6 +1086,7 @@ class OnlineAudioSession:
         self._rtp_peer = None
         self._rtp_candidate = []
         self._rtp_source_last = None
+        self._rtp_endpoints = None
         self._tx_role = tx_role
         self._rx_role = rx_role
         self._line_mode = line_mode
@@ -1153,6 +1179,7 @@ class OnlineAudioSession:
         # What this call has measured (dynamic adaptation step 2): one object for the whole call, shared by its engines.
         from call_measurements import CallMeasurements  # noqa: PLC0415
         self.call_measurements = CallMeasurements()
+        media_time.CLOCK.new_call()
         if line_mode == "chain":
             # V.8 first, then the best common modulation, else legacy V.22 (autochain.py).
             from autochain import V8Chain  # noqa: PLC0415
@@ -1397,7 +1424,7 @@ class OnlineAudioSession:
             return 0
         # Those engines' floor is two frames; above it, the measured lateness of this call decides.
         hold = getattr(self, "_rtp_hold", None)
-        return max(2 * RTP_SAMPLES_PER_FRAME, 0 if hold is None else hold.hold)
+        return hold.hold if hold is not None and hold.hold > 2 * RTP_SAMPLES_PER_FRAME else 2 * RTP_SAMPLES_PER_FRAME
 
     @_rtp_jitter_samples.setter
     def _rtp_jitter_samples(self, samples: int) -> None:
@@ -1578,7 +1605,7 @@ class OnlineAudioSession:
         the terminal has not taken yet may hold up the end of the call."""
         if self._v22 is not None and self._v22.v42_lost:
             return True
-        if self.negotiation_complete and time.monotonic() - (self._last_rtp_at or self._created) > self._carrier_loss_seconds:
+        if time.monotonic() - (self._last_rtp_at or self._created) > self._carrier_loss_seconds and self.negotiation_complete:
             return True  # the far end's media stopped (a dead leg): a modem that hears nothing has lost carrier.
             # This applies to the Bell 103 / V.21 path too (its engine is None): a V.21 call whose peer
             # hangs up after CONNECT used to hold the dead call forever, because the engine-based
@@ -1644,13 +1671,19 @@ class OnlineAudioSession:
         menu = int(result.get("modulations", 0)) & int(getattr(chain, "allow", 0)) & ~V8_MOD_V34
         return menu or None
 
+    def peer_ended_start_up(self) -> bool:
+        """The far end ended the call itself during the V.34 start-up (11.7): the line did train."""
+        engine = getattr(self._v22, "engine", None) or self._v22            # automode, or V.34 alone
+        engine = getattr(engine, "_v34_fallback_engine", None) or engine    # in a V.90 call
+        return getattr(engine, "failure_kind", None) == "startup-cleardown"
+
     def failure_cause(self) -> str:
         """Which rule made ``failed`` true, for the call metrics (2026-11-21: metrics never said)."""
         if self._v22 is not None and getattr(self._v22, "state", "") == "failed":
             return f"engine failed: {getattr(self._v22, 'failed_reason', None) or 'state failed'}"
         if (self._v22 is not None and getattr(self._v22, "kind", None) == "v90"
                 and getattr(self._v22, "failed_reason", None)):
-            return f"V.90/V.92 caller failed: {self._v22.failed_reason}"
+            return f"V.90/V.92 failed: {self._v22.failed_reason}"
         if self._strict_xid_failed():
             return "strict V.42: raw fallback after XID refused"
         v25_caller = getattr(self, "_v25_caller", None)
@@ -2487,9 +2520,10 @@ class OnlineAudioSession:
     def _dynamic_v42_frame_size(self) -> int:
         """N401 to offer: LAPM keeps at most k frames unacknowledged, so k x N401 must cover what the line carries
         in one round trip, or the window, not the line, sets the throughput (live 2026-11-25: N401 32 held a 33600
-        link at 6.9 kbit/s over a 366 ms round trip). 1.5x that for acknowledgement delay; never below the 32
-        bytes that keep a frame short on a lossy path, never above V.42's 128 default."""
-        from v42_lapm import DEFAULT_K  # noqa: PLC0415
+        link at 6.9 kbit/s over a 366 ms round trip; between two modems on one computer, 2026-12-30: N401 34 held one
+        at 16 kbit/s over 76 ms). The round trip is that of an acknowledgement (``acknowledged_after``); never below
+        the 32 bytes that keep a frame short on a lossy path, never above V.42's 128 default."""
+        from v42_lapm import DEFAULT_K, acknowledged_after  # noqa: PLC0415
         try:
             rate = int(max(getattr(self._v22, "bit_rate", 0) or self.line_speed,
                            getattr(self._v22, "v42_top_rate", None) or 0))
@@ -2498,7 +2532,7 @@ class OnlineAudioSession:
         measured = getattr(self, "call_measurements", None)
         rtt = measured.rtt_upper() if measured is not None else None
         rtt = rtt if rtt else self.V42_RTT_UNMEASURED_S
-        need = math.ceil(1.5 * rate * rtt / 8 / DEFAULT_K) if rate > 0 else self.V42_N401_MIN
+        need = math.ceil(rate * acknowledged_after(rtt) / 8 / DEFAULT_K) if rate > 0 else self.V42_N401_MIN
         size = max(self.V42_N401_MIN, min(self.V42_N401_MAX, need))
         if self.debug:
             print(f"[v42] N401 {size}: {rate} bit/s x {rtt * 1000:.0f} ms round trip over a window of {DEFAULT_K}",
@@ -2520,7 +2554,8 @@ class OnlineAudioSession:
         self._auto_traffic=(received_chars,link,acknowledged)
         if received_chars>previous_rx or outbound_progress:
             self._auto_loaded_until=now+.5
-        continuity=tuple(self._rtp_counts.get(k,0) for k in ('concealed_samples','late_or_duplicate_packets'))
+        counts=self._rtp_counts
+        continuity=(counts.get('concealed_samples',0),counts.get('late_or_duplicate_packets',0))
         if continuity!=self._auto_transport:
             self._auto_transport=continuity
             self._auto_transport_until=now+2.
@@ -2585,7 +2620,7 @@ class OnlineAudioSession:
             self._rle_logged = True
             print(f"[v42] detection failed; rx bits during detection (RLE): "
                   f"{self._v22.detect_bits_rle()}", file=sys.stderr, flush=True)
-        if self._v42_active() and not self._v42_started and self._line_up():
+        if not self._v42_started and self._v42_active() and self._line_up():
             v8_protocols = self._negotiated_v8_protocols()
             # V.8's mutually agreed LAPM protocol category permits skipping
             # V.42 ODP/ADP detection. LAPM's XID exchange still negotiates
@@ -2755,6 +2790,7 @@ class OnlineAudioSession:
             if getattr(self.transmitter, "tx_g711", None) is None:
                 self._pre_raw_g711_transmitter = self.transmitter
             self.transmitter = transmitter
+            self._plain_engine = None
         elif self._pre_raw_g711_transmitter is not None:
             self.transmitter = self._pre_raw_g711_transmitter
             self._pre_raw_g711_transmitter = None
@@ -2776,6 +2812,7 @@ class OnlineAudioSession:
                 if not callable(getattr(receiver, method, None)):
                     raise TypeError(f"raw G.711 receiver must provide {method}()")
         self._raw_g711_receiver = receiver
+        self._plain_engine = None
 
     def _endpoint_name(self) -> str:
         role = getattr(self, "_tx_role", None)
@@ -3130,9 +3167,14 @@ class OnlineAudioSession:
         fallback on the transmit-side media clock. Check around receive blocks
         and register a creation callback so the handoff cannot be missed.
         """
-        if not getattr(self, '_dsp_capture_pending', False):
-            return getattr(self, '_dsp_capture', None)
         chain = getattr(self, '_v22', None)
+        if not getattr(self, '_dsp_capture_pending', False):
+            diagnostic = getattr(self, '_dsp_capture', None)
+            selected = getattr(chain, 'engine', None)
+            if (diagnostic is not None and selected is not None and getattr(chain, 'kind', None) == 'v34'
+                    and getattr(diagnostic, 'engine', selected) is not selected):
+                diagnostic.engine = selected            # V.8 was done again for a lost CJ: its V.34 is a new one
+            return diagnostic
         if chain is None:
             state = getattr(self, '_dsp_capture_attach_state', None)
             if state is not None:
@@ -3247,12 +3289,10 @@ class OnlineAudioSession:
                               and rx_thread_started is None else None)
         codec = getattr(self, "_g711_codec", "pcmu")
         raw_output = self._feed_raw_g711(payload)
-        decoder = ulaw_to_linear if codec == "pcmu" else alaw_to_linear
-        pcm = struct.pack(f"<{len(payload)}h", *(decoder(sample) for sample in payload))
+        pcm, energy = G711_LAWS["pcmu" if codec == "pcmu" else "pcma"].decode_measured(payload)
         # Decoded PCMU input to the modem engine, before DSP-specific
         # filtering; an audio-interface level, not analog loop dBm0.
-        for (sample,) in struct.iter_unpack("<h", pcm):
-            self._rx_pcm_sum_squares += sample * sample
+        self._rx_pcm_sum_squares += energy
         self._rx_pcm_samples += len(payload)
         self._last_pcm = pcm
         watch = self.answered_voice_watch
@@ -3425,13 +3465,11 @@ class OnlineAudioSession:
         if (len(packet) < 12 or packet[0] >> 6 != 2
                 or packet[1] & 0x7F != self._rtp_payload_type):
             return b""
-        timestamp = struct.unpack_from("!I", packet, 4)[0]
+        _, _, sequence, timestamp, ssrc = RTP_HEADER.unpack_from(packet)
         self._rtp_counts['received_packets']+=1
         self._last_rtp_at = time.monotonic()
-        ssrc = struct.unpack_from("!I", packet, 8)[0]
-        context = dict(clock_context or {})
-        context.update(sequence=struct.unpack_from('!H', packet, 2)[0],
-                       timestamp=timestamp, ssrc=ssrc,
+        context = dict(clock_context or ())
+        context.update(sequence=sequence, timestamp=timestamp, ssrc=ssrc,
                        payload_samples=len(packet)-12, received_at=received_at)
         if self.timing_trace is not None:
             context["dequeued"] = time.monotonic()
@@ -3451,7 +3489,8 @@ class OnlineAudioSession:
             self._last_rx_payload_samples = None
         measured = getattr(self, "call_measurements", None)
         if measured is not None:
-            measured.note_packet(received_at if received_at is not None else media_time.CLOCK.now(), timestamp, ssrc)
+            measured.note_packet(received_at if received_at is not None else media_time.CLOCK.now(), timestamp, ssrc,
+                                 len(packet) - 12)
         if self._rtp_jitter_fixed is None and getattr(self, "_rtp_hold", None) is not None:
             self._rtp_hold.note(received_at if received_at is not None else media_time.CLOCK.now(), timestamp, ssrc)
         if self._last_rx_timestamp is not None:
@@ -3493,7 +3532,9 @@ class OnlineAudioSession:
         """Time until the oldest held packet is due; None keeps legacy polling."""
         if not self._rtp_deadline_drain or not self._rtp_buffer:
             return None
-        oldest=max(self._rtp_buffer,key=lambda ts:(self._rtp_latest-ts)&0xFFFFFFFF)
+        latest = self._rtp_latest
+        oldest = min(self._rtp_buffer) if len(self._rtp_buffer) == 1 else max(
+            self._rtp_buffer, key=lambda ts: (latest - ts) & 0xFFFFFFFF)
         return max(0.,self._rtp_arrivals[oldest]+self._rtp_jitter_samples/8000-now)
 
     def drain_rtp_deadline(self, now):
@@ -3501,30 +3542,37 @@ class OnlineAudioSession:
             return b""
         return self._drain_rtp(now)
 
+    def _oldest_held(self):
+        """The packet to play out next and how many samples it is behind the latest; (None, -1) with none held."""
+        latest, oldest, behind = self._rtp_latest, None, -1
+        for ts in self._rtp_buffer:
+            age = (latest - ts) & 0xFFFFFFFF
+            if behind < age < 0x80000000:
+                oldest, behind = ts, age
+        return oldest, behind
+
     def _drain_rtp(self, now=None):
-        ordered = sorted(
-            ((self._rtp_latest - ts) & 0xFFFFFFFF, ts)
-            for ts in self._rtp_buffer
-            if ((self._rtp_latest - ts) & 0xFFFFFFFF) < 0x80000000
-        )
-        out = bytearray()
-        for age, ts in reversed(ordered):
-            if age < self._rtp_jitter_samples and (now is None or
-                    now-self._rtp_arrivals[ts] < self._rtp_jitter_samples/8000):
-                break  # never skip an older held packet to drain a newer one
-            if age < self._rtp_jitter_samples:
+        out = b""
+        while True:
+            ts, age = self._oldest_held()
+            if ts is None:
+                return out
+            hold = self._rtp_jitter_samples             # read again for each: a packet can change the engine
+            if age < hold:
+                if now is None or now - self._rtp_arrivals[ts] < hold / 8000:
+                    return out                          # never skip an older held packet to drain a newer one
                 self._rtp_counts['deadline_released_packets']+=1
-            self._rx_arrival=self._rtp_arrivals.pop(ts)
-            self._rx_context = self._rtp_trace_context.pop(ts, {})
+            self._rx_arrival = arrival = self._rtp_arrivals.pop(ts)
+            packet, context = self._rtp_buffer.pop(ts), self._rtp_trace_context.pop(ts, None)
+            if context is None:                     # _next_packet took it in
+                context = self._packet_context(packet, arrival)
+            self._rx_context = context
             self._rx_context.update(
                 packet_release_monotonic=media_time.CLOCK.now(),
-                packet_playout_deadline_monotonic=(
-                    self._rx_arrival + self._rtp_jitter_samples / 8000
-                ),
-                jitter_buffer_samples=self._rtp_jitter_samples,
+                packet_playout_deadline_monotonic=arrival + hold / 8000,
+                jitter_buffer_samples=hold,
             )
-            out.extend(self._decode_rtp_packet(self._rtp_buffer.pop(ts)))
-        return bytes(out)
+            out += self._decode_rtp_packet(packet)
 
     def _decode_rtp_packet(self, packet: bytes) -> bytes:
         """Parses a raw RTP packet and feeds its audio to the Bell 103
@@ -3543,7 +3591,7 @@ class OnlineAudioSession:
         if (len(packet) < 12 or packet[0] >> 6 != 2
                 or packet[1] & 0x7F != self._rtp_payload_type):
             return b""
-        _, _, _, timestamp, _ = struct.unpack("!BBHII", packet[:12])
+        timestamp = RTP_HEADER.unpack_from(packet)[3]
         if self._capture is not None:
             self._capture.rtp("rx", packet, self._rx_context)
         filled = b""
@@ -3567,28 +3615,27 @@ class OnlineAudioSession:
                 # their own gaps, so the legacy PCM concealment counter alone
                 # understated media loss on those calls.
                 self._rtp_counts["timestamp_gap_samples"] += missing
-            # Cap how much silence we will manufacture for one gap (1
-            # second) so a dropped call/huge reorder doesn't stall the
-            # loop computing a multi-minute silence buffer.
-            raw_receiver = getattr(self, "_raw_g711_receiver", None)
-            raw_active = (raw_receiver is not None
-                          and getattr(raw_receiver, "active", True))
-            gap_context = dict(self._rx_context, pcm_source='packet_gap',
-                               missing_samples=missing)
-            if raw_receiver is not None and missing > 0:
-                # Preserve the exact gap ordering for a raw engine that is
-                # selected on the next V.8 packet. Before selection, also
-                # continue the legacy PCM concealment path below.
-                raw_gap_output = self._feed_raw_g711_gap(missing, gap_context)
-            if not raw_active and 0 < missing <= 8000:
-                self._rtp_counts['concealed_samples']+=missing
-                # Keep what the modem decodes from the filled gap. With
-                # concealment the modem keeps running through it, so a whole
-                # error-controlled frame can complete -- and be acknowledged --
-                # inside the gap; discarding the result silently dropped
-                # that frame's payload (32 bytes at a time).
-                self._rx_context['pcm_source'] = 'concealment'
-                filled = self._receive_pcm(self._gap_fill(missing))
+                raw_receiver = getattr(self, "_raw_g711_receiver", None)
+                raw_active = (raw_receiver is not None
+                              and getattr(raw_receiver, "active", True))
+                if raw_receiver is not None:
+                    # Preserve the exact gap ordering for a raw engine that is
+                    # selected on the next V.8 packet. Before selection, also
+                    # continue the legacy PCM concealment path below.
+                    raw_gap_output = self._feed_raw_g711_gap(
+                        missing, dict(self._rx_context, pcm_source='packet_gap', missing_samples=missing))
+                # Cap how much silence we will manufacture for one gap (1
+                # second) so a dropped call/huge reorder doesn't stall the
+                # loop computing a multi-minute silence buffer.
+                if not raw_active and missing <= 8000:
+                    self._rtp_counts['concealed_samples']+=missing
+                    # Keep what the modem decodes from the filled gap. With
+                    # concealment the modem keeps running through it, so a whole
+                    # error-controlled frame can complete -- and be acknowledged --
+                    # inside the gap; discarding the result silently dropped
+                    # that frame's payload (32 bytes at a time).
+                    self._rx_context['pcm_source'] = 'concealment'
+                    filled = self._receive_pcm(self._gap_fill(missing))
         self._last_rx_timestamp = timestamp
         self._last_rx_payload_samples = len(packet) - 12
         self._rtp_counts['decoded_packets']+=1
@@ -3609,6 +3656,10 @@ class OnlineAudioSession:
         deployments must still restrict reachable RTP ports.
         Each returned tuple retains its original arrival time/clock metadata.
         """
+        established = self._rtp_peer
+        if (established is not None and addr == established[0] and len(packet) > 12 and packet[0] == 0x80
+                and packet[1] & 0x7f == self._rtp_payload_type and packet[8:12] == established[1]):
+            return [self._established_packet(addr, packet, received_at, clock_context)]
         try:
             host, port = addr[0], int(addr[1])
             numeric = socket.inet_pton(socket.AF_INET, host)
@@ -3624,27 +3675,10 @@ class OnlineAudioSession:
         seq, timestamp = struct.unpack_from('!H', packet, 2)[0], struct.unpack_from('!I', packet, 4)[0]
         ssrc = packet[8:12]
         peer = ((host, port), ssrc)
-        admitted_context = dict(clock_context or {})
-        admitted_context.update(source_address=host, source_port=port)
-        try:
-            local_addr = self._sock.getsockname()
-            if isinstance(local_addr, tuple) and len(local_addr) >= 2:
-                admitted_context.update(local_address=local_addr[0],
-                                        local_port=int(local_addr[1]))
-        except (OSError, AttributeError):
-            pass
-        row = (packet, received_at, admitted_context)
-        now = media_time.CLOCK.now() if received_at is None else received_at
-
         if self._rtp_peer is not None and peer == self._rtp_peer:
-            # A packet from the established stream cancels any incomplete SSRC
-            # candidate. Track only forward sequence progress so reordering or
-            # duplicates do not move the continuity anchor backward.
-            self._rtp_candidate.clear()
-            previous = self._rtp_source_last
-            if previous is None or 0 < ((seq - previous[0]) & 0xffff) < 0x8000:
-                self._rtp_source_last = (seq, timestamp, len(packet) - 12)
-            return [row]
+            return [self._established_packet(peer[0], packet, received_at, clock_context)]
+        row = (packet, received_at, {**(clock_context or {}), **self._endpoints(peer[0])})
+        now = media_time.CLOCK.now() if received_at is None else received_at
 
         if self._rtp_peer is not None:
             # The network endpoint is pinned for the call. An SSRC change from
@@ -3702,12 +3736,225 @@ class OnlineAudioSession:
         self._rtp_candidate.clear()
         return accepted
 
+    def _established_packet(self, addr, packet, received_at, clock_context):
+        """A packet from the established stream cancels any incomplete SSRC candidate. Track only forward sequence
+        progress so reordering or duplicates do not move the continuity anchor backward."""
+        if self._rtp_candidate:
+            self._rtp_candidate.clear()
+        _, _, seq, timestamp, _ = RTP_HEADER.unpack_from(packet)
+        previous = self._rtp_source_last
+        if previous is None or 0 < ((seq - previous[0]) & 0xffff) < 0x8000:
+            self._rtp_source_last = (seq, timestamp, len(packet) - 12)
+            self._expect_next(seq, timestamp, packet[8:12], len(packet))
+        return packet, received_at, {**(clock_context or {}), **self._endpoints(addr)}
+
+    def _endpoints(self, addr) -> dict:
+        """Where a packet from ``addr`` came from and where it arrived, as its record names them. Kept once our socket
+        has its port: asking for that is a call to the kernel."""
+        known = self._rtp_endpoints
+        if known is not None and known[0] == addr:
+            return known[1]
+        ends = dict(source_address=addr[0], source_port=addr[1])
+        try:
+            local_addr = self._sock.getsockname()
+            if isinstance(local_addr, tuple) and len(local_addr) >= 2:
+                ends.update(local_address=local_addr[0], local_port=int(local_addr[1]))
+        except (OSError, AttributeError):
+            pass
+        if ends.get("local_port"):
+            self._rtp_endpoints = addr, ends
+        return ends
+
+    def _expect_next(self, sequence, timestamp, ssrc, size):
+        """Note how the packet after this one begins when none is lost, late or double: almost every packet of a call."""
+        sequence, timestamp = (sequence + 1) & 0xffff, (timestamp + size - 12) & 0xffffffff
+        number = int.from_bytes(ssrc, "big")
+        self._rtp_follows = (RTP_HEADER.pack(0x80, self._rtp_payload_type, sequence, timestamp, number), size,
+                             ssrc, number, sequence, timestamp)
+
+    def _only_a_modem(self) -> bool:
+        """The call is past its start: an engine is chosen, and nothing else listens or records. Then a packet can go
+        straight through (_next_packet, _plain_frame). What does not change with the engine is looked at once for
+        each."""
+        chain = self._v22
+        engine = self.receiver if chain is None else getattr(chain, "engine", chain)
+        if engine is None or self._capture is not None:
+            return False
+        watch = self.answered_voice_watch
+        if watch is not None:
+            if not watch.stopped:
+                return False
+            self.answered_voice_watch = None                    # it has heard a modem, or the call has its result
+        if engine is self._plain_engine:                            # a V.90 that went on as V.34 takes the general way
+            return self._plain_raw is None or getattr(engine, "_v34_fallback_engine", None) is None
+        raw = self._raw_g711_receiver
+        if (raw is not None and getattr(raw, "active", True) or getattr(chain, "kind", None) in ("v90", "v92")
+                or type(engine).__name__.startswith("V90")):
+            if (type(raw) is not _DynamicEngineRawG711Receiver or not raw.active or raw._pre_roll
+                    or getattr(self.transmitter, "tx_g711", None) is None or chain is None
+                    or getattr(engine, "_v34_fallback_engine", None) is not None):
+                return False
+            self._plain_raw = raw._engine.feed_g711, self.transmitter.tx_g711
+        else:
+            self._plain_raw = None
+        v25 = self._v25_caller
+        if (not (chain is None or getattr(chain, "connected", False)) or self.timing_trace is not None
+                or self._tx_watchdog is not None or self.realtime.thread_timing or self._rtp_frame_samples != 160
+                or getattr(self, "_dsp_capture_pending", False) or getattr(self, "_dsp_capture", None) is not None
+                or self._rx_deaf_samples or self._negotiator is not None or self._v42_probe
+                or v25 is not None and v25.state not in ("complete", "failed")
+                or self._bell212_char_bits == 9 or type(chain).__name__ == "V23Modem"
+                or self._plain_raw is None and (self._raw_g711_receiver is not None and chain is None
+                                                or getattr(self.transmitter, "tx_g711", None) is not None)
+                or self._pending_tx_mode is not None or self._guard_frames):
+            return False
+        self._plain_law = G711_LAWS[self._g711_codec]
+        self._plain_holds = self._rtp_jitter_fixed is not None or getattr(chain, "kind", None) in ("v32", "v34", "v90")
+        self._plain_measure, self._plain_alaw = self._plain_law.measurer(), self._g711_codec == "pcma"
+        hears, sends = getattr(self.receiver, "_modem", self.receiver), getattr(self.transmitter, "_modem", None)
+        self._plain_feed = hears.feed_pcm                   # without _V22Receiver and _V22Transmitter between
+        self._plain_samples = self.transmitter.samples if sends is None else sends.tx_samples
+        unheard = lambda deadline: None                     # noqa: E731
+        self._plain_rx_deadline = getattr(hears, "set_rx_media_deadline", unheard)
+        self._plain_tx_deadline = getattr(sends or self.transmitter, "set_tx_media_deadline", unheard)
+        self._plain_deadlines = self._plain_raw is None and any(
+            callable(getattr(engine, f"set_{way}_media_deadline", None)) for way in ("rx", "tx"))
+        self._plain_reference = getattr(engine, "receive_dsp", None)
+        # An engine that makes codewords in one step: a list of samples takes longer to make and read than V.22bis itself.
+        can = callable(getattr(engine if chain is not None else self.transmitter, "tx_coded", None))
+        self._plain_coded = (chain or self.transmitter).tx_coded if can and callable(
+            getattr(chain or self.transmitter, "tx_coded", None)) else None
+        # An engine that says when two packets may go through it in one step.
+        self._plain_sends_two = getattr(engine, "sends_in_pairs", None) if self._plain_coded is not None else None
+        self._plain_hears_two = getattr(engine, "hears_in_pairs", None) if self._plain_raw is None else None
+        self._plain_carrier = engine if hasattr(engine, "connected") else chain
+        self._plain_engine = engine                 # last: the sending thread goes by it, and needs all of the above
+        return True
+
+    @staticmethod
+    def _packet_context(packet, arrival, **more):
+        return dict(sequence=packet[2] << 8 | packet[3], timestamp=int.from_bytes(packet[4:8], "big"),
+                    ssrc=int.from_bytes(packet[8:12], "big"), payload_samples=len(packet) - 12, received_at=arrival, **more)
+
+    def next_two(self, first, second) -> bytes | None:
+        """_next_packet for two that came one after the other, with their arrival times and where they came from; the
+        engine gets both in one step. None, and nothing done: take them one at a time."""
+        follows = self._rtp_follows
+        if (follows is None or not self._only_a_modem() or self._plain_hears_two is None or self._rtp_buffer
+                or self._plain_holds and self._rtp_jitter_samples or not self._plain_hears_two()):
+            return None
+        (packet, at, peer), (later, later_at, later_peer) = first, second
+        _, size, ssrc, number, sequence, timestamp = follows
+        after = (sequence + 1) & 0xffff, (timestamp + size - 12) & 0xffffffff
+        if (size != 172 or not packet.startswith(follows[0]) or len(packet) != size or (peer, ssrc) != self._rtp_peer
+                or not later.startswith(RTP_HEADER.pack(0x80, self._rtp_payload_type, *after, number))
+                or len(later) != size or later_peer != peer):
+            return None
+        clock = media_time.CLOCK
+        clock.observe(at, timestamp, number)
+        out = self._next_packet(packet, clock.to_media(at), ssrc, number, sequence, timestamp, two=True)
+        clock.observe(later_at, after[1], number)
+        return out + self._next_packet(later, clock.to_media(later_at), ssrc, number, *after)
+
+    def _next_packet(self, packet, arrival, ssrc, number, sequence, timestamp, two=False) -> bytes:
+        """handle_rtp_packet for the packet that follows the last one, in a call that is past its start. The same work in
+        one place: the steps of the general way took longer than the slow modulations themselves. ``two``: what it says
+        can wait for the next packet, which is there (next_two)."""
+        counts, size = self._rtp_counts, len(packet)
+        samples = size - 12
+        if self._rtp_candidate:
+            self._rtp_candidate.clear()
+        self._rtp_source_last = (sequence, timestamp, samples)
+        after = (sequence + 1) & 0xffff, (timestamp + samples) & 0xffffffff          # as _expect_next
+        self._rtp_follows = (RTP_HEADER.pack(0x80, self._rtp_payload_type, *after, number), size, ssrc, number, *after)
+        now = media_time.CLOCK.now()
+        if arrival is None:
+            arrival = now
+        previous = self._last_rx_timestamp
+        if self._rtp_ssrc != number or previous is None or not 0 < (timestamp - previous) & 0xffffffff < 0x80000000:
+            return self.handle_rtp_packet(packet, received_at=arrival)
+        counts['received_packets'] += 1
+        self._last_rtp_at = time.monotonic()
+        self.call_measurements.note_packet(arrival, timestamp, number, samples)
+        if self._rtp_jitter_fixed is None:
+            self._rtp_hold.note(arrival, timestamp, number)
+        hold, held, more = self._rtp_jitter_samples if self._plain_holds else 0, self._rtp_buffer, False
+        if hold or held:
+            self._rtp_latest = timestamp
+            held[timestamp] = packet
+            arrivals = self._rtp_arrivals
+            arrivals[timestamp] = arrival
+            if len(held) > counts['maximum_buffered_packets']:
+                counts['maximum_buffered_packets'] = len(held)
+            latest, timestamp = timestamp, (timestamp - hold) & 0xffffffff
+            row = [(latest - back) & 0xffffffff for back in range(0, hold + 1, samples)] if len(held) > 1 else (timestamp,)
+            if len(held) != len(row) or row[-1] != timestamp or not all(map(held.__contains__, row)):  # a loss, other sizes
+                return self._drain_rtp(now if self._rtp_deadline_drain else None)
+            packet, arrival = held.pop(timestamp), arrivals.pop(timestamp)
+            self._rtp_trace_context.pop(timestamp, None)
+            more = self._rtp_deadline_drain and now - arrivals[(timestamp + samples) & 0xffffffff] >= hold / 8000
+        self._rx_arrival, deadline = arrival, arrival + hold / 8000
+        if (timestamp - previous) & 0xffffffff != self._last_rx_payload_samples or len(packet) != size:
+            self._rx_context = self._packet_context(packet, arrival, packet_release_monotonic=now,
+                                                    packet_playout_deadline_monotonic=deadline, jitter_buffer_samples=hold)
+            out = self._decode_rtp_packet(packet)
+        else:
+            self._rx_context = {}
+            self._last_rx_timestamp, self._last_rx_payload_samples = timestamp, samples
+            counts['decoded_packets'] += 1
+            pcm, energy = self._plain_measure(packet[12:], self._plain_alaw)
+            deadlines = [deadline]
+            if more and samples == 160 and self._plain_hears_two is not None and self._plain_hears_two():
+                second = held[(timestamp + samples) & 0xffffffff]
+                if len(second) == size and not any(p.count(p[-1]) == samples for p in (packet[12:], second[12:])):
+                    # Both are due, and neither is silence: the engine gets them in one step.
+                    timestamp = (timestamp + samples) & 0xffffffff
+                    del held[timestamp]
+                    deadlines.append(arrivals.pop(timestamp) + hold / 8000)
+                    later = arrivals.get((timestamp + samples) & 0xffffffff)
+                    more = later is not None and now - later >= hold / 8000
+                    self._rtp_trace_context.pop(timestamp, None)
+                    self._last_rx_timestamp, both = timestamp, self._plain_measure(second[12:], self._plain_alaw)
+                    counts['decoded_packets'] += 1
+                    counts['deadline_released_packets'] += 1
+                    self._rx_pcm_samples += samples
+                    pcm, energy = pcm + both[0], energy + both[1]
+            self._rx_pcm_sum_squares += energy
+            self._rx_pcm_samples += samples
+            self._last_pcm = pcm[-2 * samples:]
+            if self._plain_deadlines and not self._plain_waits:         # it is for the first sample the engine gets
+                self._plain_rx_deadline(deadline)
+            data = self._v22 is not None and bool(self._plain_carrier.connected)
+            if self._plain_raw is not None:
+                with self._online_control.lock:
+                    out = self._plain_raw[0](packet[12:], self._g711_codec, self._packet_context(
+                        packet, arrival, packet_release_monotonic=now, packet_playout_deadline_monotonic=deadline,
+                        jitter_buffer_samples=hold, pcm_source="packet"))
+            elif two:
+                self._plain_waits, out = pcm, b""
+            else:
+                if not data:
+                    self._track_carrier()
+                if self._plain_waits:
+                    pcm, self._plain_waits = self._plain_waits + pcm, b""
+                out = self._plain_feed(pcm)
+            took = (media_time.CLOCK.now() - now) / len(deadlines)
+            for deadline in deadlines:
+                late = now - deadline
+                self.realtime.add_all(self.realtime.RECEIVED, (
+                    None if self._plain_raw is not None else late if late > 0. else 0., took), data)
+        return out + self._drain_rtp(media_time.CLOCK.now()) if more else out
+
     def handle_rtp_datagram(self, addr, packet, received_at=None, clock_context=None):
         """Apply source admission before PCM/capture/decoder state is touched."""
-        output = bytearray()
+        follows = self._rtp_follows
+        if (follows is not None and packet.startswith(follows[0]) and len(packet) == follows[1]
+                and (addr, follows[2]) == self._rtp_peer and self._only_a_modem()):
+            return self._next_packet(packet, received_at, *follows[2:])
+        output = b""
         for admitted, arrival, context in self.note_rtp_source(addr, packet, received_at, clock_context):
-            output.extend(self.handle_rtp_packet(admitted, received_at=arrival, clock_context=context))
-        return bytes(output)
+            output += self.handle_rtp_packet(admitted, received_at=arrival, clock_context=context)
+        return output
 
     def _next_frame_samples(self, media_deadline: float | None = None) -> list[int]:
         self._last_raw_g711_payload = None
@@ -3751,8 +3998,7 @@ class OnlineAudioSession:
             if len(payload) != self._rtp_frame_samples:
                 raise ValueError("tx_g711() must return one codeword per RTP sample")
             self._last_raw_g711_payload = payload
-            decoder = ulaw_to_linear if self._g711_codec == "pcmu" else alaw_to_linear
-            samples = [decoder(codeword) for codeword in payload]
+            samples = G711_LAWS[self._g711_codec].decode(payload)
         elif getattr(self, '_online_control', None) is not None:
             with self._online_control.lock:
                 samples = self.transmitter.samples(self._rtp_frame_samples)
@@ -3761,10 +4007,55 @@ class OnlineAudioSession:
         self._flush_held_terminal_bytes()
         return samples
 
+    def _plain_frame(self, next_frame, last_packet_sent_at):
+        """One frame of _send_loop in a call that is past its start (_only_a_modem). When it was sent; None: it could
+        not be."""
+        started = media_time.CLOCK.now()
+        data = self._v22 is not None and bool(self._plain_carrier.connected)
+        if self._plain_deadlines and not self._plain_ahead:        # it is for the next sample that is made
+            self._plain_tx_deadline(next_frame)
+        with self._online_control.lock:
+            if self._plain_ahead:
+                payload, self._plain_ahead = self._plain_ahead, b""
+            elif self._plain_raw is not None:
+                payload = self._plain_raw[1](160, self._g711_codec)
+            elif self._plain_sends_two is not None and self._plain_sends_two():
+                payload = self._plain_coded(320, self._plain_alaw)
+                if payload is not None:
+                    payload, self._plain_ahead = payload[:160], payload[160:]
+            else:
+                payload = None if self._plain_coded is None else self._plain_coded(160, self._plain_alaw)
+            samples = self._plain_samples(160) if payload is None else None
+        if self._held:
+            self._flush_held_terminal_bytes()
+        if payload is None:
+            payload = self._plain_law.encode(samples)
+        try:
+            self._sock.sendto(RTP_HEADER.pack(0x80, self._rtp_payload_type, self._sequence, self._timestamp, self._ssrc)
+                              + payload, self._send_addr)
+        except OSError:
+            return None
+        sent_at = media_time.CLOCK.now()
+        reference = self._plain_reference
+        if reference is not None and reference.keeps_tx:
+            reference.commit_tx(self._plain_law.decode(payload))
+        late, age = started - next_frame, sent_at - next_frame
+        self.realtime.add_all(self.realtime.SENT, (
+            late if late > 0. else 0., age if age > 0. else 0.,
+            None if last_packet_sent_at is None else sent_at - last_packet_sent_at if sent_at > last_packet_sent_at else 0.,
+            (sent_at if reference is None else media_time.CLOCK.now()) - started), data)
+        return sent_at
+
     def _send_loop(self) -> None:
         next_frame = media_time.CLOCK.now()
         last_packet_sent_at = None
         while not self._stop.is_set():
+            if self._plain_ahead or self._plain_engine is not None and self._only_a_modem():
+                last_packet_sent_at = self._plain_frame(next_frame, last_packet_sent_at)
+                if last_packet_sent_at is None:
+                    return
+                next_frame = self._frame_sent(next_frame, PAUSE or self._stop.wait)
+                continue
             started=media_time.CLOCK.now()
             tx_thread_started=(time.thread_time()
                                if getattr(getattr(self, 'realtime', None),
@@ -3780,8 +4071,7 @@ class OnlineAudioSession:
             if self._tx_watchdog is not None:self._tx_active = (started,self._sequence,data_phase,'g711')
             raw_payload = self._last_raw_g711_payload
             payload = (raw_payload if raw_payload is not None else
-                       bytes((linear_to_ulaw if self._g711_codec == "pcmu"
-                              else linear_to_alaw)(sample) for sample in linear))
+                       G711_LAWS[self._g711_codec].encode(linear))
             if stamps is not None:stamps.append((media_time.CLOCK.now(),time.thread_time()))
             if self._tx_watchdog is not None:self._tx_active = (started,self._sequence,data_phase,'recording')
             capture = self._capture
@@ -3793,10 +4083,7 @@ class OnlineAudioSession:
                                      if raw_payload is not None else 'before_g711')))
             if stamps is not None:stamps.append((media_time.CLOCK.now(),time.thread_time()))
             if self._tx_watchdog is not None:self._tx_active = (started,self._sequence,data_phase,'send')
-            header = struct.pack(
-                "!BBHII", 0x80, self._rtp_payload_type, self._sequence,
-                self._timestamp, self._ssrc
-            )
+            header = RTP_HEADER.pack(0x80, self._rtp_payload_type, self._sequence, self._timestamp, self._ssrc)
             try:
                 self._sock.sendto(header + payload, self._send_addr)
             except OSError:
@@ -3842,9 +4129,8 @@ class OnlineAudioSession:
             if self._tx_watchdog is not None:self._tx_active = (started,self._sequence,data_phase,'reference')
             engine=getattr(self._v22,'engine',None) or self._v22
             dsp=getattr(engine,'receive_dsp',None)
-            if dsp is not None:
-                decoder = ulaw_to_linear if self._g711_codec == "pcmu" else alaw_to_linear
-                dsp.commit_tx([decoder(sample) for sample in payload])
+            if dsp is not None and dsp.keeps_tx:
+                dsp.commit_tx(G711_LAWS[self._g711_codec].decode(payload))
             ended = media_time.CLOCK.now()
             self._tx_active = None
             self.realtime.add('tx_seconds',ended-started,data=data_phase)
@@ -3868,19 +4154,24 @@ class OnlineAudioSession:
                 self.timing_trace.record('tx', row)
                 self.timing_trace.threshold('tx_processing', ended-started, row)
                 self.timing_trace.threshold('sender_late', send_lateness, row)
-            self._sequence = (self._sequence + 1) & 0xFFFF
-            self._timestamp = (self._timestamp + self._rtp_frame_samples) & 0xFFFFFFFF
-            next_frame += self._rtp_frame_seconds
-            delay = next_frame - media_time.CLOCK.now()
-            if delay > 0:
-                self._stop.wait(media_time.CLOCK.raw_delay(delay))
-            elif -delay > TX_CATCH_UP_SECONDS:
-                next_frame = media_time.CLOCK.now()       # a stall too long to make up: start the schedule afresh
-            # else behind by less: send the next frame now and keep the schedule, so a frame that ran past the next
-            # deadline (a long DSP step, the receive thread holding the interpreter) costs no time. Restarting the
-            # schedule on every such frame lost that time for good: a lab host 2026-12-02, V.32 training sent 20.218 ms
-            # per 20 ms frame on Windows, the far end padded the 1.1 % it was short, and our far echo moved 40 ms
-            # every few seconds, out of the canceller.
+            next_frame = self._frame_sent(next_frame, self._stop.wait)
+
+    def _frame_sent(self, next_frame, wait):
+        """Wait until the next frame is due; when that is."""
+        self._sequence = (self._sequence + 1) & 0xFFFF
+        self._timestamp = (self._timestamp + self._rtp_frame_samples) & 0xFFFFFFFF
+        next_frame += self._rtp_frame_seconds
+        delay = next_frame - media_time.CLOCK.now()
+        if delay > 0:
+            wait(media_time.CLOCK.raw_delay(delay))
+        elif -delay > TX_CATCH_UP_SECONDS:
+            next_frame = media_time.CLOCK.now()           # a stall too long to make up: start the schedule afresh
+        # else behind by less: send the next frame now and keep the schedule, so a frame that ran past the next
+        # deadline (a long DSP step, the receive thread holding the interpreter) costs no time. Restarting the
+        # schedule on every such frame lost that time for good: a lab host 2026-12-02, V.32 training sent 20.218 ms
+        # per 20 ms frame on Windows, the far end padded the 1.1 % it was short, and our far echo moved 40 ms
+        # every few seconds, out of the canceller.
+        return next_frame
 
 
 class AtDce:
@@ -3908,7 +4199,7 @@ class AtDce:
         self._set_dte_character_format = set_dte_character_format
         self._dte_character_formats = tuple(sorted(set(dte_character_formats)))
         self._dte_parity_values = tuple(sorted(set(dte_parity_values)))
-        self._pending_dte_character_format: tuple[int, int] | None = None
+        self._port_character_format: tuple[int, int] | None = None      # what the port was last told
         self._resume_online: Callable[[], None] | None = None
         self._online_action = None
         self._v42_break_action: Callable[..., bool] | None = None
@@ -3921,6 +4212,7 @@ class AtDce:
         self._input = bytearray()
         self._overflow = False
         self._notifications: SimpleQueue[bytes] = SimpleQueue()
+        self._hung_up_here = False       # ATH ended the call, and its OK is all the terminal hears of that
         self._lock = threading.RLock()
         self._answering = False
         self._auto_answer_pending = False
@@ -3935,7 +4227,11 @@ class AtDce:
         # (raw) so no lab ARQ frames are sent to, and no real data is
         # discarded from, a real peer. See default_error_control_for().
         self.default_error_control = 3 if os.environ.get("EL_MODEM_FACTORY_NATIVE") == "1" else 1
-        self.default_auto_rate = 0
+        # What %E resets to. Every AtDce has to know it, not only the one main() makes: the settings file is read into
+        # a fresh one (config_file.profile_snapshot), and what the file does not name comes from there. In the product
+        # it is one value for every process and modem: dsp.auto_rate (V34_AUTO_RATE) is a setting of one modem.
+        self.default_auto_rate = 2 if "1" in (os.environ.get("EL_MODEM_FACTORY_NATIVE"),
+                                              os.environ.get("V34_AUTO_RATE")) else 0
         self.profile_path: str | None = None        # where &W keeps the stored profiles (JSON); None = in memory only
         self.profiles: dict[int, dict] = {}
         # Non-volatile memory. Without a backend, --profile-file's JSON (the old layout); with one (el-modem.toml,
@@ -3964,6 +4260,17 @@ class AtDce:
         self._number = ""
         self.extended_settings = {}
         self._factory_reset()
+
+    def at_factory(self) -> "AtDce":
+        """Another modem object at the factory settings of this one. Some depend on the port (+IFC, and which stored
+        +ICF is one), so what reads or saves settings for a modem has to ask that modem."""
+        other = AtDce(supports_hardware_flow_control=self.supports_hardware_flow_control,
+                      dte_baud_rates=self._dte_baud_rates, dte_character_formats=self._dte_character_formats,
+                      dte_parity_values=self._dte_parity_values)
+        other.default_error_control = self.default_error_control
+        other.default_auto_rate = self.default_auto_rate
+        other._factory_reset()
+        return other
 
     def _factory_reset(self) -> None:
         # ATZ without a saved profile and AT&F restore the same modulation
@@ -4272,11 +4579,9 @@ class AtDce:
 
     def take_notifications(self) -> bytes:
         output = bytearray()
-        while True:
-            try:
-                output.extend(self._notifications.get_nowait())
-            except Empty:
-                return bytes(output)
+        while not self._notifications.empty():
+            output.extend(self._notifications.get_nowait())
+        return bytes(output)
 
     def take_pending_dte_baud(self) -> int | None:
         """Return a requested +IPR change after its result is sent at old speed."""
@@ -4285,10 +4590,12 @@ class AtDce:
         return rate
 
     def take_pending_dte_character_format(self) -> tuple[int, int] | None:
-        """Return a +ICF change after its result is queued with old framing."""
-        value = self._pending_dte_character_format
-        self._pending_dte_character_format = None
-        return value
+        """The framing the port has to change to, once the result is queued with the old one; None if it has it.
+        +ICF changes by the command, but also by ATZ, AT&F and a change of the settings file."""
+        if self._set_dte_character_format is None or self.icf == self._port_character_format:
+            return None
+        self._port_character_format = self.icf
+        return self.icf
 
     RING_BURST_S = 2.0
 
@@ -4307,6 +4614,7 @@ class AtDce:
     def notify_incoming_ring(self) -> None:
         with self._lock:
             self._ri_until = time.monotonic() + self.RING_BURST_S
+            self._hung_up_here = False
             self.incoming_ringing = True
             self.ring_count = min(255, self.ring_count + 1)
             self.registers[1] = self.ring_count
@@ -4396,6 +4704,7 @@ class AtDce:
             if restricted:
                 identity.update(number="", name="", presentation="restricted")
             self.caller_id = dict(identity, wall=time.time())
+            self._hung_up_here = False
             self.incoming_ringing = True
             self.ring_count = 0
             self.registers[1] = 0
@@ -4461,6 +4770,21 @@ class AtDce:
                 self._call.update(speed=speed, suffix=suffix)
             self._notifications.put(self._result('CONNECT'))
 
+    def _drop_no_carrier(self) -> None:
+        """A NO CARRIER the terminal has not been sent yet: the OK of its ATH takes its place."""
+        for _ in range(self._notifications.qsize()):
+            waiting = self._notifications.get_nowait()
+            if waiting != self._result("NO CARRIER"):
+                self._notifications.put(waiting)
+
+    def hang_up_for_terminal(self) -> None:
+        """The dashboard hangs up: the terminal typed no ATH and gets NO CARRIER, once."""
+        with self._lock:
+            self._execute("ATH0")
+            ended_here, self._hung_up_here = self._hung_up_here, False
+            self.notify_call_progress("NO CARRIER")
+            self._hung_up_here = ended_here
+
     def notify_call_progress(self, result: str) -> None:
         result = result.upper()
         if result not in CALL_RESULTS:
@@ -4478,7 +4802,10 @@ class AtDce:
                         print("[modem] the far end answered with a voice, no modem answer signal: VOICE",
                               file=sys.stderr, flush=True)
                         result = "VOICE"
-            self._notifications.put(self._result(result))
+            if result in ("RING", "CONNECT"):
+                self._hung_up_here = False
+            if not self._hung_up_here:                  # else the far end hung up while LAPM's release went on
+                self._notifications.put(self._result(result))
             if result == "RING":
                 return
             self.outgoing_pending = False
@@ -4598,6 +4925,7 @@ class AtDce:
     def attach_nvram(self, nvram) -> None:
         """Use a non-volatile memory backend (load(), save(profiles, numbers, power_up, changed)) and power up."""
         self.nvram = nvram
+        nvram.factory = self.at_factory
         self.profiles, self.stored_numbers, self.power_up_profile = nvram.load()
         self._load_profile(self.power_up_profile)
 
@@ -4775,7 +5103,7 @@ class AtDce:
                 f"+XID={int(get('v42_xid_fallback'))} +V23BC={int(get('v23_backward_channel'))} "
                 f"+V23DIR={get('v23_software_loop_role')} "
                 f"+CLIP={int(get('clip_enabled'))} #CID={get('cid_mode')} "
-                f"\\N{get('error_control')} %C{get('compression')}")
+                f"\\N{get('error_control')} %C{get('compression')} %E{get('auto_rate_mode')}")
 
     def _regs_text(self, regs: dict) -> str:
         return " ".join(f"S{int(k):02d}:{v:03d}" for k, v in sorted((int(k), v) for k, v in regs.items()))
@@ -4799,7 +5127,8 @@ class AtDce:
                 f"  +V23DIR={get('v23_software_loop_role')}  (software-loop role: 0 caller, 1 answerer)",
                 f"  +CLIP={int(get('clip_enabled'))}  (unsolicited incoming SIP caller identity)",
                 f"  #CID={get('cid_mode')}  (USR caller ID: 0 off, 1 formatted, 2 hex, 3 without name)",
-                f"  %C{get('compression')}  \\N{get('error_control')}"]
+                f"  %C{get('compression')}  \\N{get('error_control')}",
+                f"  %E{get('auto_rate_mode')}  (speed changes during a call: 0 off, 1 retrain only, 2 down and up)"]
 
     def _number_slots(self) -> list[str]:
         return [f"  {k}= {self.stored_numbers.get(k, '')}".rstrip() if k in self.stored_numbers else f"  {k}= "
@@ -4816,7 +5145,8 @@ class AtDce:
                           "BUSY": "Busy", "NO ANSWER": "No Answer", "NO DIALTONE": "No Dial Tone"}
 
     def _last_call_lines(self) -> list[str]:
-        c = self.last_call
+        """ATI6: the call that is up, if there is one, else the last one."""
+        c, stats = self._live_or_last()
         if c is None:
             return [f"{PRODUCT.title()} Link Diagnostics...", "", "  No call yet", ""]
         lines = [f"{PRODUCT.title()} Link Diagnostics...", ""]
@@ -4824,7 +5154,6 @@ class AtDce:
         lines.append(f"  {c['direction'].title() or 'Call'} {c.get('number', '')}  started {when}".rstrip())
         if not c["connected"]:
             return lines + ["", f"  Not connected: {self.DISCONNECT_REASONS.get(c['result'], c['result'])}", ""]
-        stats = c.get("stats", {})
         b = stats.get("blocks") or {}
         lines.append("")
         lines.append(self._columns(("Chars sent", c.get("chars_sent", 0)), ("Chars received", c.get("chars_received", 0))))
@@ -4865,9 +5194,12 @@ class AtDce:
                                     if isinstance(fallback_events, list) else 'N/A')))
         if isinstance(fallback_events, list):
             lines.append("  Logged transitions only; startup rate selection is not counted.")
-        lines.append(self._columns(("Disconnect Reason", self.DISCONNECT_REASONS.get(c["result"], c["result"]))))
+        if c["result"] == "ACTIVE":
+            lines.append("  Call in progress")
+        else:
+            lines.append(self._columns(("Disconnect Reason", self.DISCONNECT_REASONS.get(c["result"], c["result"]))))
 
-        mins, secs = divmod(int(c["duration"]), 60)
+        mins, secs = divmod(int(c["duration"] if "duration" in c else time.monotonic() - c["start"]), 60)
         lines.append(self._columns(("Duration", f"{mins:02d}:{secs:02d}")))
         return lines + [""]
 
@@ -5048,9 +5380,7 @@ class AtDce:
             # recall, _load_profile() first restores factory defaults and then
             # overlays the stored values, so AT&V must display that same
             # effective profile rather than borrowing the live modem state.
-            factory = AtDce()
-            factory.default_error_control = self.default_error_control
-            factory.default_auto_rate = self.default_auto_rate
+            factory = self.at_factory()
             factory.net_defaults = dict(self.net_defaults)
             factory._factory_reset()
             for k in sorted(self.profiles):
@@ -5388,6 +5718,7 @@ class AtDce:
                     result = "ERROR"
                 elif self._dial is not None:
                     _sip_setup_trace("atd_dispatch", callback="attached", digits=len(self._number))
+                    self._hung_up_here = False
                     call_result = self._dial(dial_string)
                     if call_result is None:
                         _sip_setup_trace("atd_pending", result="async")
@@ -5418,6 +5749,10 @@ class AtDce:
                 off_hook = index < len(command) and command[index] == "1"
                 if index < len(command) and command[index] in "01":
                     index += 1
+                second_call = self.incoming_ringing and not self._answering     # its end is still to be told
+                if (self.online or self.outgoing_pending or self._answering) and not second_call:
+                    self._hung_up_here = True
+                self._drop_no_carrier()
                 if self._hangup is not None:
                     self._hangup()
                 self.online = False
@@ -5457,12 +5792,12 @@ class AtDce:
                 for text in lines:
                     output.extend(self._line(text))
             elif current == "+":
-                rest = command[index:]
+                rest = command[index:].partition(";")[0]               # V.250 5.4.1: ";" ends an extended command
                 m = re.match(r"(MS|GMI|GMM|GMR|GCAP|IPR|IFC|ICF|BDF|BPAR|XID|V23BC|V23DIR|CLIP)(\?|=\?|=.*)?$", rest)
                 if not m:
                     return self._result("ERROR")
                 name, arg = m.group(1), m.group(2) or ""
-                index = len(command)
+                index += len(rest)
                 if name == "GMI":
                     output.extend(self._line(PRODUCT))
                 elif name == "GMM":
@@ -5470,7 +5805,7 @@ class AtDce:
                 elif name == "GMR":
                     output.extend(self._line(VERSION))
                 elif name == "GCAP":
-                    output.extend(self._line("+GCAP: +MS +FCLASS +CLIP"))
+                    output.extend(self._line("+GCAP: +MS +CLIP"))
                 elif name == "CLIP":
                     if arg == "?":
                         output.extend(self._line(f"+CLIP: {int(self.clip_enabled)}"))
@@ -5533,8 +5868,6 @@ class AtDce:
                         if (format_code not in formats or parity_code not in (0, 1, 2, 3)
                                 or (format_code in (2, 5) and parity_code not in parities)):
                             return self._result("ERROR")
-                        if (format_code, parity_code) != self.icf:
-                            self._pending_dte_character_format = (format_code, parity_code)
                         self.icf = (format_code, parity_code)
                     else:
                         return self._result("ERROR")
@@ -6142,6 +6475,7 @@ def run_pty(
     tcp_baud_control: bool = False,
     serial_tcp: str | None = None,
     serial_tcp_baud_control: bool = False,
+    serial_rfc2217: str | None = None,
     sip_user: str | None = None,
     caller_number: str | None = None,
     sip_register: str | None = None,
@@ -6172,10 +6506,18 @@ def run_pty(
         raise ValueError("V.90 analogue caller profile requires --line-mode chain")
     negotiate = negotiate and line_mode == "bell103"
     arq_default = 3 if os.environ.get("EL_MODEM_FACTORY_NATIVE") == "1" else default_error_control_for(line_mode, negotiate)
-    from serial_port import PtySerial, TcpSerial  # noqa: PLC0415
+    from serial_port import PtySerial, TcpSerial, open_port_warning  # noqa: PLC0415
 
     if serial_backend is not None:
         ser = serial_backend() if callable(serial_backend) else serial_backend
+    elif serial_rfc2217:
+        from modem_serial_rfc2217 import Rfc2217Serial  # noqa: PLC0415
+
+        rfc_host, rfc_port = serial_rfc2217.rsplit(":", 1)
+        ser = Rfc2217Serial(rfc_host, int(rfc_port))
+        warning = open_port_warning(*ser.address())
+        if warning:
+            print(f"[dce] {warning}", file=sys.stderr, flush=True)
     elif serial_tcp:
         tcp_h, tcp_p = serial_tcp.rsplit(":", 1)
         ser = TcpSerial(tcp_h, int(tcp_p),
@@ -6191,8 +6533,11 @@ def run_pty(
 
     def serial_write(data):
         """Hand the serial port what its queue has room for, behind what already waits. Returns the octets it took."""
-        del waiting_output[:port_takes(waiting_output)]
         if waiting_output:
+            del waiting_output[:port_takes(waiting_output)]
+            if waiting_output:
+                return 0
+        if not data:
             return 0
         if control is not None and data: control.rd_until = time.monotonic()+.15
         return port_takes(data)
@@ -6230,9 +6575,22 @@ def run_pty(
             return True
         event = remote_break_waiting[0] if remote_break_waiting else {}
         if (not event or event.get("dte_action_applied") or event.get("dte_action_failed")
-                or getattr(ser, "send_break", None) is None):
+                or event.get("dte_action_refused") or getattr(ser, "send_break", None) is None):
             return False
         return bool(event.get("destructive") or event.get("expedited") or getattr(ser, "output_pending", None))
+
+    def break_goes_first():
+        """A BREAK waits for the characters that came before it, so what came after it waits for the BREAK. Not for one
+        that this terminal cannot be given."""
+        event = remote_break_waiting[0] if remote_break_waiting else None
+        if (event is None or event.get("dte_action_applied") or event.get("dte_action_failed")
+                or event.get("dte_action_refused") or getattr(ser, "send_break", None) is None):
+            return False
+        pending = getattr(ser, "output_pending", None)
+        try:
+            return pending is not None and pending() is not None
+        except OSError:
+            return False
 
     def let_terminal_send():
         """What a call had stopped the terminal for goes with the call: no later one would send this XON."""
@@ -6270,6 +6628,12 @@ def run_pty(
             dte_character_formats=tuple(formats),
             dte_parity_values=tuple(parities),
         )
+
+    def apply_character_format():
+        wanted = dce.take_pending_dte_character_format()
+        if wanted is not None and not ser.set_dte_character_format(*wanted):
+            print(f"[dce] failed to apply DTE framing {wanted}", file=sys.stderr, flush=True)
+
     media_socket: socket.socket | None = None
     sip_server: SipIncomingCallServer | None = None
     iax_transport: IaxTransport | None = None
@@ -6320,7 +6684,6 @@ def run_pty(
             except OSError:pass
         dce = new_dce()
         dce.default_error_control = dce.error_control = arq_default
-        dce.default_auto_rate = dce.auto_rate_mode = (2 if os.environ.get('V34_AUTO_RATE') == '1' else 0)
         dce.net_defaults = {
             100: dial_host or "", 101: str(dial_port), 102: sip_user or "",
             103: (os.environ.get("EL_MODEM_SIP_PASSWORD") or os.environ.get("SOFTMODEM_SIP_PASSWORD") or "") if sip_user else "",
@@ -6353,10 +6716,7 @@ def run_pty(
             selected = dce.ms.get("mod", "") if line_mode == "ms" else line_mode
             return 10 if selected.upper() == "V23" else 20
 
-        if dce._set_dte_character_format is not None:
-            if not dce._set_dte_character_format(*dce.icf):
-                print(f"[dce] failed to apply saved DTE framing {dce.icf}",
-                      file=sys.stderr, flush=True)
+        apply_character_format()
         dce.terminal_kind = getattr(ser, "terminal_kind", "PTY")
         dce.config_lines = [
             f"SERIAL: {ser.name}",
@@ -6497,6 +6857,8 @@ def run_pty(
             ifc_output_hold.clear()
             local_break_requests.reset()
             remote_break_waiting.clear()
+            if getattr(ser, "forget_prepared_breaks", None) is not None:
+                ser.forget_prepared_breaks()
             remote_break_deadline = 0.0
             remote_break_post_data.clear()
             break_transport_warning = False
@@ -6534,6 +6896,8 @@ def run_pty(
             ifc_output_hold.clear()
             local_break_requests.reset()
             remote_break_waiting.clear()
+            if getattr(ser, "forget_prepared_breaks", None) is not None:
+                ser.forget_prepared_breaks()
             remote_break_deadline = 0.0
             remote_break_post_data.clear()
             break_transport_warning = False
@@ -7009,9 +7373,14 @@ def run_pty(
         del ifc_output_hold[:serial_write(chunk)]
 
     def update_ifc_dte_backpressure():
-        if not data_mode or online_session is None:
+        if online_session is None:
             return
         mode = dce.ifc[0]
+        if not data_mode:                                           # behind a BREAK that waits for ATO
+            if mode in (1, 2, 3) and len(remote_break_post_data) >= 2 * IFC_HOLD_LOW:
+                online_session._dte_receive_busy = True
+                online_session.set_dte_receive_busy(True)
+            return
         paused = dce.ifc_dte_paused
         if mode == 2:
             try:
@@ -7021,8 +7390,9 @@ def run_pty(
         if mode not in (1, 2, 3):
             online_session.set_dte_receive_busy(False)
             return
-        busy = paused or len(ifc_output_hold) >= 32768
-        if not busy and len(ifc_output_hold) > 16384:
+        held = len(ifc_output_hold) + len(remote_break_post_data)
+        busy = paused or held >= 2 * IFC_HOLD_LOW
+        if not busy and held > IFC_HOLD_LOW:
             busy = getattr(online_session, "_dte_receive_busy", False)
         online_session._dte_receive_busy = busy
         online_session.set_dte_receive_busy(busy)
@@ -7031,8 +7401,8 @@ def run_pty(
         # Timer and packet drains use the same DTE/ARQ delivery and prompt ACK.
         if not decoded:
             return
-        if v42_release_blocks_dte_data(online_session):
-            # V.42 may have returned its receive function to the raw async
+        if from_line and v42_release_blocks_dte_data(online_session):
+            # Not for what was held here since before the release. V.42 may have returned its receive function to the raw async
             # demodulator after a post-connect DISC/failure. Once LAPM has
             # ever carried this call, never turn that undecoded tail into
             # terminal characters before NO CARRIER.
@@ -7044,13 +7414,16 @@ def run_pty(
             # CONNECT through its whole step-down; the answerer's login banner, decoded on the pass that the final
             # training completed, was acknowledged and then dropped, and the call sat silent until the terminal gave
             # up (live circuit, linesim 9a/11a, 2026-12-02: 3 of 32 calls, banner sent during the last retrain).
-            if (getattr(getattr(online_session, "_v22", None), "v42_mode", None) == "lapm"
+            # Once the wait for V.42 has ended without it, CONNECT comes in this pass and these characters are what
+            # ended the wait: a board's prompt.
+            v42_mode = getattr(getattr(online_session, "_v22", None), "v42_mode", None)
+            if ((v42_mode == "lapm" or v42_mode == "failed" and online_session.negotiation_complete)
                     and len(pre_connect_rx) + len(decoded) <= ifc_output_hold_limit):
                 pre_connect_rx.extend(decoded)
             else:
                 dce.count_dte_rx_dropped(len(decoded))
             return
-        if remote_break_deadline > time.monotonic():
+        if remote_break_deadline > time.monotonic() or from_line and (remote_break_post_data or break_goes_first()):
             if len(remote_break_post_data) + len(decoded) > ifc_output_hold_limit:
                 print("[v42] post-BREAK DTE queue exhausted; dropping call", file=sys.stderr, flush=True)
                 _note_call_end(online_session, "dte-buffer-exhausted", where="post-break")
@@ -7109,12 +7482,10 @@ def run_pty(
         """Bridge serial BREAK sideband and deferred V.42 L-SIGNAL actions."""
         nonlocal data_mode
         nonlocal remote_break_deadline, break_transport_warning
-        mode = (getattr(online_session._v22, "v42_mode", None)
-                if online_session is not None else None)
-        engine = getattr(online_session, "_v22", None) if online_session is not None else None
-        bell_raw = (getattr(engine, "profile", None) == "bell212a"
-                    and not getattr(engine, "_bell103_fallback", False)
-                    and mode not in ("detect", "lapm"))
+        engine = getattr(online_session, "_v22", None)
+        mode = getattr(engine, "v42_mode", None)
+        bell_raw = (mode not in ("detect", "lapm") and getattr(engine, "profile", None) == "bell212a"
+                    and not getattr(engine, "_bell103_fallback", False))
         take_breaks = getattr(ser, "take_break_events", None)
         if take_breaks is not None:
             try:
@@ -7127,6 +7498,8 @@ def run_pty(
                     if options is None:
                         if data_mode and dce.enter_online_command_mode():
                             data_mode = False
+                            if getattr(ser, "expect_commands", None) is not None:
+                                ser.expect_commands()
                             print(f"[v42] DTE BREAK \\K{dce.break_control}: online command mode; no remote BREAK",
                                   file=sys.stderr, flush=True)
                         else:
@@ -7166,6 +7539,8 @@ def run_pty(
         for event in online_session.read_v42_break_events():
             kind = event.get("type")
             if kind == "break_indication":
+                # All that is held by now came before this BREAK.
+                event["held_before"] = 0 if event.get("expedited") else len(remote_break_post_data)
                 remote_break_waiting.append(event)
                 # D/S data handling happens before BRKACK is allowed. For S=1
                 # this requeues any OS-held bytes after BREAK; for D=1 it
@@ -7175,6 +7550,10 @@ def run_pty(
                     print(f"[v42] {action} BREAK ordering unavailable; leaving BRK unacknowledged",
                           file=sys.stderr, flush=True)
                     event["dte_action_failed"] = True
+                elif event.get("destructive"):
+                    escaped.clear()
+                    remote_break_post_data.clear()
+                    event["held_before"] = 0
             elif kind in ("break_confirmed", "break_failed"):
                 local_break_requests.complete()
                 if kind == "break_failed":
@@ -7205,9 +7584,21 @@ def run_pty(
         elif local_break_requests.pending or local_break_requests.in_flight:
             local_break_requests.reset()
 
+        if remote_break_deadline and time.monotonic() >= remote_break_deadline:
+            remote_break_deadline = 0.0
+        if remote_break_post_data and not remote_break_deadline:
+            # The BREAK before them is over. Those before the next BREAK go now, all of them where none is to come.
+            count = remote_break_waiting[0]["held_before"] if break_goes_first() else len(remote_break_post_data)
+            queued = bytes(remote_break_post_data[:count])
+            del remote_break_post_data[:count]
+            for event in remote_break_waiting:
+                event["held_before"] = max(0, event["held_before"] - count)
+            deliver_received(queued, from_line=False)
+
         if remote_break_waiting and time.monotonic() >= remote_break_deadline:
             event = remote_break_waiting[0]
-            can_apply = v42_break_can_be_delivered(event, ser, ifc_output_hold)
+            # In online command mode the characters before it go to the terminal with ATO, and it follows them.
+            can_apply = not event["held_before"] and (not escaped or event.get("expedited")) and v42_break_can_be_delivered(event, ser, ifc_output_hold)
             if (not can_apply and not event.get("destructive")
                     and not event.get("expedited") and not break_transport_warning):
                 pending = getattr(ser, "output_pending", None)
@@ -7231,42 +7622,246 @@ def run_pty(
                     event["dte_action_applied"] = True
                     remote_break_deadline = max(remote_break_deadline,
                                                 time.monotonic() + duration_ms / 1000.0)
-                elif not break_transport_warning:
-                    print("[v42] terminal transport has no BREAK signal; "
-                          "BRK remains unacknowledged", file=sys.stderr, flush=True)
-                    break_transport_warning = True
+                else:
+                    event["dte_action_refused"] = True              # tried again, but nothing waits for it
+                    if not break_transport_warning:
+                        print("[v42] terminal transport has no BREAK signal; "
+                              "BRK remains unacknowledged", file=sys.stderr, flush=True)
+                        break_transport_warning = True
             if event.get("dte_action_applied") and online_session.acknowledge_v42_break():
                 remote_break_waiting.pop(0)
 
-        now = time.monotonic()
-        if remote_break_deadline and now >= remote_break_deadline:
-            remote_break_deadline = 0.0
-            if remote_break_post_data:
-                queued = bytes(remote_break_post_data)
-                remote_break_post_data.clear()
-                deliver_received(queued, from_line=False)
 
+    def take_packet():
+        """Read one packet from the media socket and pass it on. Returns what the modem made of it for the terminal."""
+        came = receive_packet()
+        return pass_on(*came) if came else came
+
+    def take_two():
+        """take_packet twice, in one step where the modem can."""
+        first = receive_packet()
+        second = first and receive_packet()
+        if not second:
+            return pass_on(*first) if first else first
+        both = None if first[3] is not None else online_session.next_two(
+            (first[0], first[2], first[1]), (second[0], second[2], second[1]))
+        if both is None:
+            came = pass_on(*first)
+            return pass_on(*second) or came
+        if both:
+            deliver_received(both)
+        return both
+
+    def receive_packet():
+        """One packet from the media socket, where it came from, when, and what is known of the clocks then. None: there
+        is none."""
+        nonlocal taken_at
+        try:
+            received_at = clock_context = None
+            if kernel_timestamps:
+                packet,ancillary,_,rtp_from=media_socket.recvmsg(2048,TIMESTAMP_SPACE)
+                for level,kind,value in ancillary:
+                    if level==socket.SOL_SOCKET and kind==35 and len(value)>=16:
+                        sec,nsec=struct.unpack('qq',value[:16])
+                        clock_mono = time.monotonic()
+                        clock_wall = time.time()
+                        waited = clock_wall-sec-nsec/1e9
+                        received_at = clock_mono-waited if waited > 0. else clock_mono
+                        if online_session is not None and online_session.timing_trace is not None:
+                            clock_context = dict(kernel_seconds=sec, kernel_nanoseconds=nsec,
+                                clock_mono_before=clock_mono, clock_wall=clock_wall,
+                                clock_mono_after=time.monotonic())
+            else:packet,rtp_from=media_socket.recvfrom(2048)
+        except BlockingIOError:
+            return None
+        except ConnectionResetError:
+            return ()           # Windows: ICMP for an earlier send (no_udp_reset should have stopped it)
+        if received_at is None:
+            received_at = time.monotonic()
+        taken_at = received_at
+        return packet, rtp_from, received_at, clock_context
+
+    def pass_on(packet, rtp_from, received_at, clock_context):
+        # The packet after this session's last one, from the same place: what follows has looked at that one.
+        follows = getattr(online_session, "_rtp_follows", None)
+        if (follows is not None and clock_context is None and packet.startswith(follows[0]) and len(packet) == follows[1]
+                and (rtp_from, follows[2]) == online_session._rtp_peer and online_session._only_a_modem()):
+            media_time.CLOCK.observe(received_at, follows[5], follows[3])
+            decoded = online_session._next_packet(packet, media_time.CLOCK.to_media(received_at), *follows[2:])
+            if decoded:
+                deliver_received(decoded)
+            return decoded
+        if len(packet) >= 12 and packet[0] >> 6 == 2:
+            _, payload_type, _, timestamp, ssrc = RTP_HEADER.unpack_from(packet)
+            payload_type &= 0x7F
+            stream = (rtp_from, ssrc)
+            if stream not in stale_streams and stream not in call_streams:
+                if len(call_streams) < CALL_STREAMS_MAX:
+                    call_streams.add(stream)  # seen during this call, whether the receiver admits it or not
+                else:
+                    call_streams.add(STREAMS_OVERFLOW)
+            if stream in stale_streams:
+                # The previous call still sending after our BYE: not the current call's call progress, media
+                # clock or receiver. The boundary is the SIP call: a new call is a new RTP session, whose
+                # SSRC is chosen at random (RFC 3550 8.1), so the same source and SSRC is the old call (a
+                # collision is about 2**-32).
+                pass
+            elif (online_session is not None
+                    and payload_type == online_session.rtp_payload_type):
+                # The far end's sample clock disciplines ours (media_time): learn from this arrival on the host
+                # clock, then hand the receive path its media-time stamp.
+                media_time.CLOCK.observe(received_at, timestamp, ssrc)
+                received_at = media_time.CLOCK.to_media(received_at)
+                decoded = online_session.handle_rtp_datagram(rtp_from,packet,received_at=received_at,
+                                                             clock_context=clock_context)
+                deliver_received(decoded)
+                return decoded
+            elif payload_type == 0 and dce.outgoing_pending:
+                # Call progress of the call being placed, never the previous call's trailing packets (those
+                # classified as VOICE and ended a call, 2026-12-13).
+                payload = packet[12:]
+                preanswer.write(payload)
+                pcm = G711_LAWS["pcmu"].decode_pcm(payload)
+                monitor = getattr(dce, "_call_progress_monitor", None)
+                if monitor is None:
+                    monitor = OutgoingCallProgressMonitor(report_outgoing_progress)
+                    dce._call_progress_monitor = monitor
+                monitor.feed_pcm(pcm)
+        return b""
+
+    def only_packets_to_see_to():
+        """Nothing that a whole pass of the main loop does is waiting to be done, and what could change that wakes the
+        loop. A port whose DTR has to be asked for (``changes_wake`` missing) is asked at every packet, as ever."""
+        wakes = getattr(ser, "changes_wake", None)
+        return (data_mode and dce.online and not connect_pending and online_session is not None and media_socket
+                and wakes is not None and wakes()
+                and arq_session is None and software_loop is None and iax_transport is None
+                and len(ifc_output_hold) < IFC_HOLD_LOW and not waiting_output
+                and not (typed_ahead or held_during_release or remote_break_waiting
+                         or remote_break_deadline or pre_connect_rx or local_digital_loop)
+                and not (orderly_release.pending or local_break_requests.pending or local_break_requests.in_flight)
+                and not (dce.online_return_pending or online_session.xoff_asserted or escape_detector.complete())
+                and online_session.timing_trace is None and not ser.write_fds())
+
+    def follow_rate():
+        """Look at the line and the speed it carries. What came of it, if anything: 'failed' has ended the call."""
+        nonlocal rate_looked_at
+        rate_looked_at = time.monotonic()
+        result = online_session.poll_automatic_rate(
+            active=data_mode and dce.online and not connect_pending and not dce.online_return_pending,
+            mode=dce.auto_rate_mode, received_chars=(dce._call or {}).get('chars_received', 0))
+        if result is None:
+            return None
+        if result['status'] == 'failed':
+            unified_hangup()
+            dce.notify_call_progress('NO CARRIER')
+            return 'failed'
+        dce.connect_speed = online_session.line_speed
+        if dce._call is not None:
+            dce._call['speed'] = online_session.line_speed
+        return result['status']
+
+    def more_than_packets(session):
+        """What came for the terminal has left something for a whole pass to do: the port is full, or the call over."""
+        return (session is not online_session or not data_mode or waiting_output or len(ifc_output_hold) > IFC_HOLD_LOW
+                or ser.write_fds())
+
+    def packets_alone(readers, until):
+        """The main loop between two whole passes: most of a call is packets, and looking at everything else after each of
+        them took more time than the modem's own work on it in the slow modulations. ``until``: when the next whole pass
+        is due."""
+        session, media = online_session, media_socket.fileno()
+        link = getattr(session._plain_engine, "_v42", None)
+        # Only where the kernel says when a packet came: how late they are is measured from that.
+        pairs, heard = kernel_timestamps and hasattr(link, "rx_line_bits"), getattr(link, "rx_line_bits", 0)
+        others = [fd for fd in readers if fd != media]
+        engine, bell_breaks = session._plain_engine, ()         # a BREAK goes to the terminal before what follows it
+        if getattr(engine, "profile", None) == "bell212a" and engine.v42_mode not in ("detect", "lapm"):
+            bell_breaks = engine._deframe._break_events
+        follows_rate = dce.auto_rate_mode and getattr(session._v22, "kind", None) == "v34"
+        now = time.monotonic()
+        lights = () if control is None else [light for light in control.LIGHTS if getattr(control, light) > now]
+        while main_loop_calls.empty() and not (bell_breaks or getattr(link, "_break_events", None)):
+            now = time.monotonic()
+            for light in lights:                                # more data keeps it on; the dashboard is told when it goes out
+                if getattr(control, light) <= now:
+                    return
+            if follows_rate and now - rate_looked_at >= RATE_LOOK_SECONDS and follow_rate():
+                return
+            left = until - now
+            if left < RTP_FRAME_SECONDS:
+                return                                          # the next packet is for the whole pass
+            together = waited = False
+            if pairs and link.rx_line_bits != heard:            # data since the last look: no training, no lost carrier
+                heard, together = link.rx_line_bits, link.state == "lapm" and not link._tries
+                pause = taken_at + PAIR_SECONDS - now if together else 0
+                if 0 < pause < left:
+                    if select.select(others, (), (), pause)[0]:
+                        return
+                    now = time.monotonic()
+                    left = until - now
+                    if left <= 0:                               # woken late, on a busy computer
+                        return
+                    waited = not session._rtp_buffer            # then two have come, nearly always
+            due = session.rtp_deadline_delay(media_time.CLOCK.now()) if session._rtp_buffer else None
+            if due is not None:                                 # the next packet lets it go as well, at about that time
+                left = min(left, media_time.CLOCK.raw_delay(due) + DEADLINE_SLACK_SECONDS)
+            # Without packets nothing else would notice what other threads leave for the main loop, a hangup for one.
+            ready = [media] if waited else select.select(readers, (), (), min(left, 3 * RTP_FRAME_SECONDS))[0]
+            if ready:
+                if len(ready) > 1 or ready[0] != media:
+                    return
+                if together and session._plain_hears_two is not None:
+                    came = take_two()
+                else:
+                    came = take_packet()
+                    if together and not (more_than_packets(session) or getattr(link, "_break_events", None)):
+                        came = take_packet() or came
+                if came and more_than_packets(session) or session._carrier_down_at is not None:
+                    return
+            elif due is None:
+                return
+            else:
+                late = session.drain_rtp_deadline(media_time.CLOCK.now())
+                if late:
+                    deliver_received(late)
+                    if more_than_packets(session):
+                        return
+            if ifc_output_hold:                                 # a frame's characters, let out over the time it took
+                flush_ifc_output_hold()
+                if ser.write_fds():
+                    return
+
+    readable, taken_at = (), 0.0                              # taken_at: when the last packet came
+    quiet_until = None                                        # the next whole pass, when only packets come until then
+    rate_looked_at = 0.0                                      # when follow_rate last did
     try:
         while True:
-            while True:
-                try:
-                    posted, posted_args = main_loop_calls.get_nowait()
-                except Empty:
-                    break
+            while not main_loop_calls.empty():                # an exception 50 times a second is not free
+                posted, posted_args = main_loop_calls.get_nowait()
                 posted(*posted_args)
             if control is not None:
-
                 control.poll(dce, ser, registration, online_session, iax_registered,
                              iax_configured=iax_transport is not None,
-                             releasing=orderly_release.pending)
+                             releasing=orderly_release.pending,
+                             commands=control.channel.sock in readable)
+                if not data_mode:
+                    apply_character_format()          # the settings file can have changed it
+            if getattr(ser, "data_mode_over", None) is not None and not (data_mode and not connect_pending):
+                ser.data_mode_over(dce.online)                # before DCD tells the terminal
+            if getattr(ser, "update_lines", None) is not None:
                 ser.update_lines(dce.online or not dce.carrier_detect, dce.ring_indicator(), True,
-
                                  dce.flow_control in (1,3),
                                  transmit_backlog_bits(),
                                  rts_flow=dce.ifc[0] == 2, cts_flow=dce.ifc[1] == 2,
                                  dsr=dce.dsr_ready())
+            told = {} if getattr(ser, "hold_input", None) is None else dict(
+                data_mode=data_mode and not connect_pending,      # training: still commands
+                dtr_ends_it=dce.dtr_behavior != 0,
+                break_ends_it=(v42_break_options_for_k(dce.break_control) is None
+                               and getattr(getattr(online_session, "_v22", None), "v42_mode", None) == "lapm"))
             readers = dte_read_fds(ser, online=dce.online, flow_control=dce.flow_control,
-                                   backlog_bits=transmit_backlog_bits)
+                                   backlog_bits=transmit_backlog_bits, **told)
             if control is not None:
                 readers.append(control.channel.sock)
 
@@ -7278,13 +7873,15 @@ def run_pty(
                 # it behind the 250 ms idle timeout.
                 readers.append(iax_transport.fileno())
             timeout = 0.05 if data_mode else 0.25
+            if quiet_until is not None:                       # most of that has gone by; not so short that a packet is late
+                timeout = min(timeout, max(1.5 * RTP_FRAME_SECONDS, quiet_until - time.monotonic()))
+            quiet_until = None
             if software_loop is not None:
                 timeout = min(timeout, software_loop.FRAME_SAMPLES / RTP_CLOCK_RATE)
             if online_session is not None:
                 due = online_session.rtp_deadline_delay(media_time.CLOCK.now())
                 if due is not None:
-                    due = media_time.CLOCK.raw_delay(due)
-                    timeout = min(timeout,due)
+                    timeout = min(timeout, media_time.CLOCK.raw_delay(due) + DEADLINE_SLACK_SECONDS)
             if iax_transport is not None and iax_media_active and online_session is not None:
                 audio_due = iax_transport.audio_delay()
                 if audio_due is not None:
@@ -7296,7 +7893,12 @@ def run_pty(
             readable, writable, _ = select.select(readers, ser.write_fds(), [], timeout)
             control_started = time.monotonic() if loop_trace is not None else None
             looked_before, terminal_read_at = terminal_read_at, time.monotonic()
-            data, dropped = ser.service(readable, writable)
+            if not typed_ahead:
+                data, dropped = ser.service(readable, writable)
+            elif getattr(ser, "signals_in_line", False):      # first what came before, also before a DTR drop
+                data, dropped = b"", False
+            else:                                             # nothing more to read yet, but DTR is a line of its own
+                data, dropped = ser.service([], writable)
             serial_write(b"")                                 # what waited for room
             service_v42_breaks()
             if software_loop is not None:
@@ -7304,7 +7906,11 @@ def run_pty(
             if control is not None and data: control.sd_until = time.monotonic()+.15
             serial_ended = time.monotonic() if loop_trace is not None else None
             if dropped:
+                in_data_mode = data_mode
                 terminal_dropped()
+                if in_data_mode and not data_mode and getattr(ser, "discard_input", None) is not None:
+                    ser.discard_input()
+            sent_as_data = data_mode and not connect_pending  # what DTR or a BREAK did to it is already in this
             if iax_transport is not None:
                 for event in iax_transport.poll():
                     kind = event.get("type")
@@ -7360,14 +7966,8 @@ def run_pty(
                     # poll(), the V.42 break service or the online-control completion above can
                     # end the call (LAPM loss, remote hang-up); the rest of this pass needs a session.
                     continue
-                automatic_result=online_session.poll_automatic_rate(
-                    active=data_mode and dce.online and not connect_pending and not dce.online_return_pending,
-                    mode=dce.auto_rate_mode,received_chars=(dce._call or {}).get('chars_received',0))
-                if automatic_result is not None:
-                    if automatic_result['status']=='failed':
-                        unified_hangup();dce.notify_call_progress('NO CARRIER');continue
-                    dce.connect_speed=online_session.line_speed
-                    if dce._call is not None:dce._call['speed']=online_session.line_speed
+                if follow_rate() == 'failed':
+                    continue
                 if connect_pending and not online_session.negotiation_complete:
                     # Why the CONNECT hold is still in force. A 33600/LAPM call reported a bare
                     # "CONNECT 33600" seconds after V.42 detection started, which negotiation_complete
@@ -7446,7 +8046,8 @@ def run_pty(
                     cause = online_session.failure_cause()
                     menu = online_session.fallback_menu() if dce._direction == "originate" else None
                     detail = remember_fallback(menu, f"ended without data mode ({cause})") if menu else {}
-                    _note_call_end(online_session, "training-failed", cause=cause, **detail)
+                    _note_call_end(online_session, "remote-cleardown" if online_session.peer_ended_start_up()
+                                   else "training-failed", cause=cause, **detail)
                     unified_hangup()
                     dce.notify_call_progress("NO CARRIER")
             if orderly_release.pending:
@@ -7455,15 +8056,21 @@ def run_pty(
                     # The peer acknowledged DISC, LAPM exhausted its bounded
                     # retry procedure, or the safety deadline expired.
                     unified_hangup()
+            if sent_as_data and not data_mode and getattr(ser, "data_mode_over", None) is not None:
+                ser.data_mode_over(dce.online)                # before the terminal is told
             notifications = dce.take_notifications()
             if notifications:
                 term_write(notifications)
+            if getattr(ser, "client_told", None) is not None:
+                ser.client_told()
             if pre_connect_rx and not connect_pending and online_session is not None:
                 held = bytes(pre_connect_rx)                  # after the CONNECT result code, in order
                 pre_connect_rx.clear()
                 deliver_received(held, from_line=False)
             escape_detector.guard_time = max(0.02, dce.registers[12] / 50.0)      # S12 in 1/50 s
             escape_detector.plus_char = dce.registers[2]                          # S2
+            if sent_as_data and not data_mode:
+                data = b""                                    # the call ended in this pass: these are not commands
             if typed_ahead:
                 data, typed_ahead = typed_ahead + (data or b""), b""
             if held_during_release and not orderly_release.pending:
@@ -7571,11 +8178,7 @@ def run_pty(
                         if not ser.set_dte_baud(pending_baud):
                             print(f"[dce] failed to apply requested DTE baud {pending_baud}",
                                   file=sys.stderr, flush=True)
-                    pending_format = dce.take_pending_dte_character_format()
-                    if pending_format is not None:
-                        if not ser.set_dte_character_format(*pending_format):
-                            print(f"[dce] failed to apply requested DTE framing {pending_format}",
-                                  file=sys.stderr, flush=True)
+                    apply_character_format()
             if (
                 data_mode
                 and (online_session is not None or software_loop is not None or local_digital_loop)
@@ -7617,66 +8220,12 @@ def run_pty(
                 loop_trace.record('main', loop_row)
                 loop_trace.threshold('main_control', control_ended-control_started, loop_row)
             if media_socket and media_socket.fileno() in readable:
-                try:
-                    received_at=time.monotonic()
-                    clock_context = None
-                    if kernel_timestamps:
-                        packet,ancillary,_,rtp_from=media_socket.recvmsg(2048,socket.CMSG_SPACE(16))
-                        for level,kind,value in ancillary:
-                            if level==socket.SOL_SOCKET and kind==35 and len(value)>=16:
-                                sec,nsec=struct.unpack('qq',value[:16])
-                                clock_mono = time.monotonic()
-                                clock_wall = time.time()
-                                received_at=clock_mono-max(0.,clock_wall-sec-nsec/1e9)
-                                if online_session is not None and online_session.timing_trace is not None:
-                                    clock_context = dict(kernel_seconds=sec, kernel_nanoseconds=nsec,
-                                        clock_mono_before=clock_mono, clock_wall=clock_wall,
-                                        clock_mono_after=time.monotonic())
-                    else:packet,rtp_from=media_socket.recvfrom(2048)
-                except BlockingIOError:
-                    continue
-                except ConnectionResetError:
-                    continue            # Windows: ICMP for an earlier send (no_udp_reset should have stopped it)
-                if len(packet) >= 12 and packet[0] >> 6 == 2:
-                    payload_type = packet[1] & 0x7F
-                    payload = packet[12:]
-                    stream = (rtp_from, struct.unpack_from("!I", packet, 8)[0])
-                    if stream not in stale_streams and stream not in call_streams:
-                        if len(call_streams) < CALL_STREAMS_MAX:
-                            call_streams.add(stream)  # seen during this call, whether the receiver admits it or not
-                        else:
-                            call_streams.add(STREAMS_OVERFLOW)
-                    if stream in stale_streams:
-                        # The previous call still sending after our BYE: not the current call's call progress, media
-                        # clock or receiver. The boundary is the SIP call: a new call is a new RTP session, whose
-                        # SSRC is chosen at random (RFC 3550 8.1), so the same source and SSRC is the old call (a
-                        # collision is about 2**-32).
-                        pass
-                    elif (online_session is not None
-                            and payload_type == online_session.rtp_payload_type):
-                        # The far end's sample clock disciplines ours (media_time): learn from this arrival on the host
-                        # clock, then hand the receive path its media-time stamp.
-                        media_time.CLOCK.observe(received_at, struct.unpack_from("!I", packet, 4)[0],
-                                                 struct.unpack_from("!I", packet, 8)[0])
-                        received_at = media_time.CLOCK.to_media(received_at)
-                        decoded = online_session.handle_rtp_datagram(rtp_from,packet,received_at=received_at,
-                                                                     clock_context=clock_context)
-                        deliver_received(decoded)
-                    elif payload_type == 0 and dce.outgoing_pending:
-                        # Call progress of the call being placed, never the previous call's trailing packets (those
-                        # classified as VOICE and ended a call, 2026-12-13).
-                        preanswer.write(payload)
-                        pcm = struct.pack(
-                            f"<{len(payload)}h",
-                            *(ulaw_to_linear(sample) for sample in payload),
-                        )
-                        monitor = getattr(dce, "_call_progress_monitor", None)
-                        if monitor is None:
-                            monitor = OutgoingCallProgressMonitor(report_outgoing_progress)
-                            dce._call_progress_monitor = monitor
-                        monitor.feed_pcm(pcm)
+                take_packet()
             if online_session is not None:
                 deliver_received(online_session.drain_rtp_deadline(media_time.CLOCK.now()))
+            if only_packets_to_see_to():
+                quiet_until = terminal_read_at + CALM_LOOK_SECONDS
+                packets_alone(readers, quiet_until)
             if loop_trace is not None:
                 loop_ended = time.monotonic()
                 loop_trace.threshold('main_active', loop_ended-control_started,
@@ -7725,8 +8274,17 @@ def preimport_v34_modules() -> None:
                  'v92_digital_session', 'v92_info',
                  # Connected-rate control attaches at the start of V.34 data mode, exactly while V.42 establishes
                  # (2026-12-14: first-use work there put the receiver behind T401).
-                 'v34_rate_live', 'v34_rate_change', 'v34_power_table'):
+                 'v34_rate_live', 'v34_rate_change', 'v34_power_table',
+                 # What choosing the line mode imported on the RTP thread (up to 38 ms in replayed calls, 2026-12-30).
+                 'v34_modem', 'v34_receive_dsp', 'v34_trn_clock', 'v34_auto_rate', 'v34_net_rate', 'v34_realtime',
+                 'v34_online_control', 'v34_no_v8_detector',
+                 'v32_stream', 'v32_answer', 'v32_rate_session', 'v32_rate_change', 'v32_retrain', 'v32_trn_clock',
+                 'v8', 'v22', 'v23', 'bell103_engine', 'audio_path_impairment', 'rtp_hold', 'call_measurements'):
         import_module(name)
+    import dsp_native
+    dsp_native.load("v32_train")                          # the compiled module, if it is installed
+    from v32_stream import prewarm_v32_tables
+    prewarm_v32_tables()
     # One-time tables every V.34 call builds on first use: the receive point tables (B1 qualification, on the RTP
     # thread) and the far-echo canceller's notch kernels (45 ms on a 2015 i5, at the start of Phase 2).
     from v34_datarx import prewarm_v34_receive_tables
@@ -7747,7 +8305,9 @@ def _warm_before_media(args) -> None:
     main() runs it before opening DTE or media; the self-test real-time gate runs it before its stopwatch."""
     from v34_equalizer_backend import warmup as warm_equalizer_backend
     warm_equalizer_backend()  # Fail/prepare explicit opt-in before opening DTE or media.
-    if os.environ.get('V34_NATIVE_FEEDBACK')=='1':
+    from dsp_native import without_numba
+    own = without_numba('V34_NATIVE', 'V34Points') is not None       # then a call doesn't need Numba: a second and 100 MB to load
+    if os.environ.get('V34_NATIVE_FEEDBACK')=='1' and not own:
         from v34_feedback_native import warmup as warm_feedback
         warm_feedback()
     if os.environ.get('V34_NATIVE_DECISION_FEEDBACK')=='1':
@@ -7773,6 +8333,8 @@ def _warm_before_media(args) -> None:
         # Import it here so its V.42 module graph cannot pause the RTP receive
         # loop at the live Phase 4 -> LAPM transition.
         import v90_lapm  # noqa: F401
+        import v90_digital_phase2_engine  # noqa: F401
+        import v92_pair_session  # noqa: F401
     if args.v90_analogue_caller_profile:
         # Import the caller adapter before SIP media starts, avoiding a
         # first-use module import on the RTP callback during V.8 selection.
@@ -7783,13 +8345,15 @@ def _warm_before_media(args) -> None:
         # Phase 2/3 allocations, so build every supported mapper table before
         # opening media. The cache is shared by all profiles using the same M/q.
         _prewarm_v34_receiver_tables_for_v90_profiles(args)
-    if (os.environ.get('V34_TRN_GRADIENT') in ('1','auto')
+    if not own and (os.environ.get('V34_TRN_GRADIENT') in ('1','auto')
             or os.environ.get('V34_TRN_CLOCK_NATIVE')=='1'
             or os.environ.get('V34_SYMBOL_INTERP_NATIVE')=='1'):
         from v34_interp_native import warmup as warm_interpolation
         warm_interpolation()
-    if os.environ.get('V34_NATIVE_TRELLIS')=='1':
-        from v34_trellis_native import warmup
+    if os.environ.get('V34_NATIVE_TRELLIS')=='1' and not (own and all(os.environ.get(name, '0') == '0' for name in (
+            'V34_DATA_TRACE', 'V34_DATA_STATE_TRACE', 'V34_B1_QUALIFICATION_SNAPSHOTS', 'V34_GAP_RECOVERY',
+            'V34_GAP_TRELLIS_HOLD', 'V34_RX_NONLINEAR'))):
+        from v34_trellis_native import warmup                    # these experiments run in the detector Numba compiles
         warmup()
     if os.environ.get('V34_B1_NOISE_PREDICTIVE')=='1':
         from v34_noise_kernel import warmup
@@ -7830,7 +8394,11 @@ def main(serial_backend=None, control=None, nvram=None) -> None:
                         help="use a TCP listener as the serial port instead of a PTY (the only mode on Windows; "
                         "a client disconnecting is a DTR drop)")
     parser.add_argument("--serial-tcp-baud-control", action="store_true",
-                        help="with --serial-tcp, also mirror nominal DTE baud on TCP data-port+1")
+                        help="with --serial-tcp, also mirror nominal DTE baud on TCP data-port+1 (outdated: use "
+                        "--serial-rfc2217, which carries the speed and the signals on one connection)")
+    parser.add_argument("--serial-rfc2217", metavar="HOST:PORT",
+                        help="use a network serial port with its signals (Telnet, RFC 2217) instead of a PTY. It has no "
+                        "password: an address other than 127.0.0.1 lets others dial on your line")
     parser.add_argument("--sip-user", help="digest username for outbound calls to a SIP trunk provider; the password is "
                         "read from the EL_MODEM_SIP_PASSWORD environment variable (SOFTMODEM_SIP_PASSWORD also works) (never from the command line)")
     parser.add_argument("--sip-register", metavar="HOST[:PORT]",
@@ -7900,7 +8468,7 @@ def main(serial_backend=None, control=None, nvram=None) -> None:
     parser.add_argument('--v34-trn-gradient-auto',action='store_true',help='activate startup derivative tracking on repeated TRN errors after a CRC grace interval')
     parser.add_argument('--v34-trn-gradient',action='store_true',help='enable derivative-based phase-four startup timing only')
     parser.add_argument('--v34-trn-clock',action='store_true',help='enable guarded TRN-only timing and tap handoff')
-    parser.add_argument('--v34-b1-noise-predictive',action='store_true',help='enable guarded TRN-trained B1 prediction')
+    parser.add_argument('--v34-b1-noise-predictive',action='store_true',help='enable guarded TRN-trained B1 prediction (an experiment: only from source, with Numba installed)')
     parser.add_argument('--v34-preimport', action='store_true',
                         help='pre-import V.34/data-link modules before accepting calls (opt-in)')
     parser.add_argument('--gc-pause',action='store_true',help='pause automatic garbage collection for the duration of a call (collect before it starts and when it ends); opt-in')
@@ -7914,9 +8482,16 @@ def main(serial_backend=None, control=None, nvram=None) -> None:
         parser.error("--tcp-baud-control requires --tcp-listen")
     if args.serial_tcp_baud_control and not args.serial_tcp:
         parser.error("--serial-tcp-baud-control requires --serial-tcp")
+    if args.serial_rfc2217 and (args.serial_tcp or args.tcp_listen):
+        parser.error("--serial-rfc2217 cannot be combined with --serial-tcp or --tcp-listen")
     for enabled,name in ((args.v34_native_trellis,'V34_NATIVE_TRELLIS'),
             (args.v34_trn_gradient,'V34_TRN_GRADIENT'),(args.v34_trn_clock,'V34_TRN_CLOCK'),(args.v34_cancel,'V34_DUPLEX_CANCEL'),(args.v34_b1_noise_predictive,'V34_B1_NOISE_PREDICTIVE')):
         if enabled:os.environ[name]='1'
+    if os.environ.get('V34_B1_NOISE_PREDICTIVE')=='1':
+        from dsp_native import numba_there
+        if not numba_there():                           # the receiver would leave it out of every call, and say so nowhere
+            parser.error('--v34-b1-noise-predictive (V34_B1_NOISE_PREDICTIVE) needs Numba, which the downloads do not '
+                         'contain: run from source with Numba installed')
     if args.v34_trn_gradient_auto:os.environ['V34_TRN_GRADIENT']='auto'
     if args.gc_pause:os.environ['EL_MODEM_GC_PAUSE']='1'
     if args.self_test or args.self_test_payload:
@@ -7981,6 +8556,7 @@ def main(serial_backend=None, control=None, nvram=None) -> None:
             caller_number=args.caller_number,
             serial_tcp=args.serial_tcp or ("127.0.0.1:9100" if os.name == "nt" else None),
             serial_tcp_baud_control=args.serial_tcp_baud_control,
+            serial_rfc2217=args.serial_rfc2217,
             serial_backend=serial_backend, control=control, nvram=nvram,
             iax_host=args.iax_host,
             iax_port=args.iax_port,

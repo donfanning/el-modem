@@ -128,6 +128,15 @@ if __name__ == "__main__":
     unittest.main()
 
 
+
+@unittest.skipIf(numpy is None, "numpy not installed")
+class ReferencePowerTests(unittest.TestCase):
+    def test_the_bits_drawn_together_are_those_drawn_one_by_one(self):
+        from v34_data import _random_bits
+        one, many = random.Random(1), random.Random(1)
+        for count in (1, 7, 0, 256, 1067):
+            self.assertEqual(_random_bits(many, count), [one.randrange(2) for _ in range(count)])
+
 @unittest.skipIf(numpy is None, "numpy not installed")
 class RoundTripTests(unittest.TestCase):
     def test_decoder_inverts_the_transmitter_at_several_rates(self):

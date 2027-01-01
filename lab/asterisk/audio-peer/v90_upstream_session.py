@@ -21,6 +21,7 @@ import time
 import numpy as np
 
 import v34_rx
+import v34_streaming
 from pcm_slip import UpstreamSlip
 from v90_upstream_rx import V90UpstreamPhase3Receiver
 
@@ -91,9 +92,8 @@ class V90UpstreamPhase3Session:
         self.max_training_mse = float(max_training_mse)
         self.max_samples = int(max_seconds * FS)
         # ``max_seconds`` bounds startup (acquisition through the Phase 4 control
-        # start). Once data tracking begins the call may legitimately run longer
-        # (a 64 KiB transfer takes 15-50 s), so a separate, larger bound applies;
-        # the PCM history is still kept in full, hence a bound at all.
+        # start). In data mode the audio already read is dropped (``_trim``), and
+        # this larger bound is for what is still kept.
         self.max_data_samples = int(max_data_seconds * FS)
         self._data_phase = False
         self.min_acquisition_metric = float(min_acquisition_metric)
@@ -108,6 +108,7 @@ class V90UpstreamPhase3Session:
         self._pcm_storage = np.empty(0, dtype=np.float64)
         self._pcm_length = 0
         self._pcm = self._pcm_storage[:0]
+        self._pcm_origin = 0                # samples dropped before the first one kept
         self._next_acquire_at = 0
         self._last_active_at = 0            # samples_seen when the line last carried a signal
         self.descriptors: list[dict] = []
@@ -159,6 +160,18 @@ class V90UpstreamPhase3Session:
         self._pcm_length = required
         self._pcm = storage[:required]
 
+    def _trim(self) -> None:
+        """Drop audio the equalizer is well past; positions still count from the first sample of the call."""
+        eq = self.receiver.eq
+        at = eq.R.lag + (eq.R.LEAD + eq.k + eq.R.delay) * eq.R.spl + eq.dt
+        drop = int(at) - v34_streaming.KEEP_SAMPLES - self._pcm_origin
+        if not v34_streaming.TRIM_BLOCK <= drop < self._pcm_length:
+            return
+        self._pcm_storage = self._pcm[drop:].copy()
+        self._pcm = self._pcm_storage
+        self._pcm_length -= drop
+        self._pcm_origin += drop
+
     def feed(self, samples) -> list[dict]:
         """Consume one ordered linear-PCM chunk and return newly parsed Ja frames."""
         chunk = np.asarray(samples, dtype=np.float64).reshape(-1)
@@ -168,7 +181,7 @@ class V90UpstreamPhase3Session:
             return []
         if not self._data_phase and self.samples_seen + chunk.size > self.max_samples:
             return self._fail("startup exceeded bounded V.90 Phase 3 capture")
-        if self._data_phase and self.samples_seen + chunk.size > self.max_data_samples:
+        if self._data_phase and self._pcm_length + chunk.size > self.max_data_samples:
             return self._fail("data phase exceeded bounded V.90 upstream capture")
         if chunk.size:
             self._append_pcm(chunk)
@@ -186,7 +199,7 @@ class V90UpstreamPhase3Session:
             if self.state in (self.TRACKING, self.COMPLETE) and chunk.size:
                 update_started = (time.thread_time_ns()
                                   if self._startup_trace_enabled else 0)
-                self.frontend._z = self.frontend.update_baseband(self._pcm)
+                self.frontend._z = self.frontend.update_baseband(self._pcm, origin=self._pcm_origin)
                 update_cpu = (time.thread_time_ns() - update_started
                               if self._startup_trace_enabled else 0)
                 feed_started = (time.thread_time_ns()
@@ -215,6 +228,8 @@ class V90UpstreamPhase3Session:
                     moved = self._slip.after_feed()
                     if moved is not None:
                         self.delay_steps.append(moved)
+                if self._data_phase:
+                    self._trim()
                 if found:
                     self.descriptors.extend(found)
                     self.state = self.COMPLETE
@@ -264,6 +279,9 @@ class V90UpstreamPhase3Session:
             raise RuntimeError("cannot register symbol callback before upstream tracking")
         self.receiver.set_symbol_callback(callback)
 
+    def set_run_callback(self, callback) -> None:
+        self.receiver.set_run_callback(callback)
+
     def begin_data_tracking(self, receiver) -> None:
         if self.receiver is None:
             raise RuntimeError("cannot start data tracking before upstream tracking")
@@ -275,7 +293,8 @@ class V90UpstreamPhase3Session:
         self.receiver.begin_data_tracking(receiver.decide)
         eq.adapt = True
         self._data_phase = True
-        self._slip = None if any(receiver.h) else UpstreamSlip(eq)     # a precoder's feedback is not restored
+        # A precoder's feedback is not restored. Below 3429 baud the trellis detector's framing tells the steps apart.
+        self._slip = None if any(receiver.h) else UpstreamSlip(eq, receiver.vit)
 
     def _acquire(self) -> None:
         frontend = self.frontend

@@ -128,6 +128,11 @@ class RateControlReader:
         self.reader=RateWordReader();self.peer_word=None
         self.selected_rate=None;self.shift=0;self.expected_e=None;self.seen_e=False
 
+    def choose(self):
+        common=set(offered_rates(self.peer_word)).intersection(offered_rates(self.local_word))
+        self.selected_rate=max(common) if common else 0
+        self.expected_e=ending_word(self.selected_rate)
+
     def feed(self, symbol):
         from v32_rx import slice4
         from v32_caller import NR_DIFF
@@ -143,10 +148,7 @@ class RateControlReader:
             for word in offers:
                 if self.peer_word is not None and word!=self.peer_word:
                     raise ValueError('received offer changed during an active exchange')
-                self.peer_word=word
-                common=set(offered_rates(word)).intersection(offered_rates(self.local_word))
-                self.selected_rate=max(common) if common else 0
-                self.expected_e=ending_word(self.selected_rate)
+                self.peer_word=word;self.choose()
                 events.append(dict(type='offer',word=word,rate=self.selected_rate))
         if (self.expected_e is not None and self.shift & ~0x0006 == self.expected_e
                 and (self.reader.count-self.reader.last_end)%16==0):

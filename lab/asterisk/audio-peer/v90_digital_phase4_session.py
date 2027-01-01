@@ -44,6 +44,7 @@ class V90DigitalAnswererPhase4Session:
         self._sent = 0
         self._cpt_profile: dict | None = None
         self._cp_profile: dict | None = None
+        self._early_cp: dict | None = None      # a CP that came before our first MP
         self._cp_prime_profile: dict | None = None
         self._end_signal_seen = False
 
@@ -116,6 +117,9 @@ class V90DigitalAnswererPhase4Session:
             raise ValueError("expected parsed CPt, CP, or CP′ profile")
         if ack == 0:
             if self.state == self.transmitter.WAIT_CP:
+                if not self.transmitter.mp_frames_sent:
+                    self._early_cp = dict(profile)
+                    return False  # CP doesn't wait for MP (9.4.2.3). It counts once our first MP is out.
                 self.transmitter.receive_cp(profile)
                 self._cp_profile = dict(profile)
                 self.state = self.transmitter.WAIT_CP_PRIME
@@ -163,7 +167,7 @@ class V90DigitalAnswererPhase4Session:
             raise RuntimeError("rate renegotiation starts from data mode")
         self._output.extend(self.transmitter.start_rate_renegotiation(max_a2d_drn))
         self.receiver = V90CpSymbolDecoder(self._constellation)
-        self._cp_profile = self._cp_prime_profile = None
+        self._cp_profile = self._cp_prime_profile = self._early_cp = None
         self._end_signal_seen = False
         self.state = self.transmitter.WAIT_CP
         self.events.append(("rate-renegotiation-start", {"max_a2d_drn": max_a2d_drn}))
@@ -203,6 +207,9 @@ class V90DigitalAnswererPhase4Session:
                                 self.transmitter.WAIT_CP_PRIME):
                 self._output.extend(self.transmitter.next_mp())
                 self.state = self.transmitter.state
+                if self._early_cp is not None and self.state == self.transmitter.WAIT_CP:
+                    early, self._early_cp = self._early_cp, None
+                    self.receive_profile(early)
             elif self.state == self.transmitter.DATA_READY and data_bit_source is not None:
                 encoder = self.transmitter.data_encoder
                 if encoder is None:

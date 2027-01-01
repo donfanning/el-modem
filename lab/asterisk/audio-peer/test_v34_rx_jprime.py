@@ -10,6 +10,7 @@ for an 18-bit pattern to appear by chance in random data.
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 try:
     import numpy as np
@@ -147,24 +148,32 @@ class FindJPrimeEquivTests(unittest.TestCase):
         self.assertGreater(polls, 1, "expected several polls before reaching J'")
 
     def test_cursor_scan_cost_is_bounded_per_chunk(self):
-        """Each incremental rescan must cost only the size of the new chunk, not the whole prefix."""
-        import time
+        """Each incremental rescan must cost only the size of the new chunk, not the whole prefix. Counted, not timed: a
+        clock also measures what else the machine does."""
         rng = np.random.default_rng(11)
         idx = rng.integers(0, 4, size=40000).astype(np.int64)
         n_trn = 100
         bits = v34_rx._full_descramble(idx, "answer", n_trn)
-        # rescan in fixed 16-bit steps up to each horizon; total work should grow linearly, not
-        # quadratically, in the horizon if the cursor is doing its job.
-        times = {}
+        # rescan in fixed 16-bit steps up to each horizon
+        looks = {}
         for horizon in (2000, 8000, 32000):
-            t0 = time.perf_counter()
-            cursor = 16
-            for have in range(16, horizon + 1, 16):        # stream grows 16 bits per poll
-                _, cursor = jprime_search(bits[:have], n_trn, cursor)
-            times[horizon] = time.perf_counter() - t0
-        # linear would be 1x / 4x / 16x; quadratic would be 1x / 16x / 256x
-        self.assertLess(times[32000], times[8000] * 8,
-                        f"incremental rescan still looks super-linear: {times}")
+            count = 0
+            equal = np.array_equal
+
+            def counting(a, b):
+                nonlocal count
+                count += 1
+                self.assertLess(count, 2 * horizon, "the scan goes over the whole prefix again")
+                return equal(a, b)
+
+            with mock.patch.object(v34_rx.np, "array_equal", counting):
+                cursor = 16
+                for have in range(16, horizon + 1, 16):        # stream grows 16 bits per poll
+                    _, cursor = jprime_search(bits[:have], n_trn, cursor)
+            looks[horizon] = count
+        self.assertGreater(looks[2000], 800)                   # one for each symbol, the TRN's apart
+        # linear is 1x / 4x / 16x; quadratic would be 1x / 16x / 256x
+        self.assertLess(looks[32000], looks[8000] * 4.2, looks)
 
 
 @unittest.skipIf(np is None, "numpy not installed")

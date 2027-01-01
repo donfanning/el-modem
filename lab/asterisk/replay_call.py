@@ -489,15 +489,16 @@ def recorded_preparation(plans):
                 return
             self.slices += 1
             finish = sample >= self.plan['end']
-            while finish or self.steps_completed < self.plan['steps'].get(sample, 0):
+            while self.result is None and (finish or self.steps_completed < self.plan['steps'].get(sample, 0)):
                 try:
                     progress = next(self.steps)
                 except StopIteration as completed:
-                    self.result, self.done = completed.value, True
-                    return
+                    self.result = completed.value
+                    break
                 self.steps_completed += 1
                 if progress and 'blocks' in progress:
                     self.checkpoint = progress['blocks']
+            self.done = finish                             # not sooner, though this version may need fewer steps
 
     work.StartupWork = Recorded
     try:

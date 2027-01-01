@@ -2,15 +2,17 @@
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll, Vertical
+from textual.geometry import Region
 from textual.screen import ModalScreen, Screen
+from textual.strip import Strip
 from textual.widgets import Button, DataTable, Footer, Input, Label, Select, Static
 
 def serial_backend_choices(platform=None):
     import sys
     platform=platform or sys.platform
-    if platform=='win32':return ('tcp','pipe','com')
-    if platform.startswith('linux'):return ('driver','pty','tcp','device')
-    return ('pty','tcp','device')
+    if platform=='win32':return ('tcp','rfc2217','pipe','com')
+    if platform.startswith('linux'):return ('driver','pty','tcp','rfc2217','device')
+    return ('pty','tcp','rfc2217','device')
 
 class AsciiBuffer:
     def __init__(self,limit=1000): self.lines=[''];self.limit=limit
@@ -447,6 +449,23 @@ class ListScreen(Screen):
         self.query_one('#view',Static).update(render_list(self.title_text,self.rows,datetime.now(),
                                                           self.size.width or 80,self.size.height or 25))
 
+class Page(Static):
+    """The dashboard's page: a grid of cells as large as the screen. Only rows that look different are drawn again and
+    sent to the terminal, which may be at the end of a serial line or SSH: most of the time that is the clock's row."""
+    grid=None
+    def show(self,grid):
+        rows,resized=grid.changed(self.grid),self.grid is None or (grid.w,grid.h)!=(self.grid.w,self.grid.h)
+        self.grid=grid
+        if resized:self.refresh()
+        elif rows:self.refresh(*(Region(0,r,grid.w,1) for r in rows))
+    @property
+    def renderable(self):return self.grid.text() if self.grid is not None else ''
+    def render_line(self,y):
+        width,style=self.size.width,self.rich_style
+        if self.grid is None or y>=self.grid.h:return Strip.blank(width,style)
+        row=self.grid.line(y)
+        return Strip(row.render(self.app.console),row.cell_len).apply_style(style).adjust_cell_length(width,style)
+
 class ModemApp(App):
     """The dashboard. One modem: its front panel. Two or more: a rack of nodes, and Enter opens a node's front
     panel. It shows state and acts on calls; F8 leads to configuration."""
@@ -506,7 +525,7 @@ class ModemApp(App):
               ]+[Binding(str(i),f'pick({i})',show=False) for i in range(1,10)]
     def __init__(self,supervisor):
         super().__init__();self.supervisor=supervisor;self.callbacks={}
-        self.selected_ident=None;self.panel_open=False
+        self.selected_ident=None;self.panel_open=False;self.shows=None
     @property
     def selected_row(self):
         """The selection is a modem, not a row: adding or removing another modem never moves it to a neighbour."""
@@ -518,10 +537,10 @@ class ModemApp(App):
     def selected_row(self,row):
         ids=[s.id for s in self.supervisor.specs]
         self.selected_ident=ids[max(0,min(len(ids)-1,row))] if ids else None
-    def compose(self):yield Static('',id='view')
+    def compose(self):yield Page('',id='view')
     def on_mount(self):
         self.dashboard=self.screen
-        self.view=self.query_one('#view',Static)
+        self.view=self.query_one('#view',Page)
         self.set_interval(.1,self.tick);self.tick()
         self.call_after_refresh(self.offer_first_run)
     FIRST_RUN=True          # tests of the dashboard itself turn the first-run wizard off
@@ -560,11 +579,9 @@ class ModemApp(App):
         from modem_dashboard import Node
         out=[]
         for i,spec in enumerate(self.supervisor.specs,1):
-            try:name=self.supervisor.effective(spec).name
-            except (ValueError,OSError,TypeError):name=spec.name
             node=Node.from_supervisor(i,spec,self.supervisor.states.get(spec.id),spec.id in self.supervisor.workers,
                                       self.supervisor.calls(spec.id))
-            node.name=name;out.append(node)
+            node.name=self.supervisor.shown_name(spec);out.append(node)
         return out
     @property
     def multi(self):return len(self.supervisor.specs)>1
@@ -597,18 +614,19 @@ class ModemApp(App):
         self.redraw()
     def redraw(self):
         from datetime import datetime
-        from modem_dashboard import render_panel,render_rack,render_welcome
+        from modem_dashboard import draw_panel,draw_rack,draw_welcome
         view=getattr(self,'view',None)
         if view is None or not view.is_mounted:return
         w,h=self.dashboard.size.width or 80,self.dashboard.size.height or 25
         now=datetime.now();nodes=self.nodes();log=list(self.supervisor.log)
         layout=getattr(self.supervisor,'display',{}).get('lamps','classic')
-        if not nodes:
-            view.update(render_welcome(now,w,h));return
-        if self.multi and not self.panel_open:
-            view.update(render_rack(nodes,self.selected_row,log,now,w,h,layout))
-        else:
-            view.update(render_panel(nodes[self.selected_row],log,now,w,h,len(nodes) if self.multi else None,layout))
+        rack=self.multi and not self.panel_open
+        shows=(now.replace(microsecond=0),w,h,layout,rack,self.selected_row,len(log),log[-1:],[n.shown() for n in nodes])
+        if shows==self.shows:return             # ten times a second, and most times nothing on it is new
+        self.shows=shows
+        if not nodes:view.show(draw_welcome(now,w,h))
+        elif rack:view.show(draw_rack(nodes,self.selected_row,log,now,w,h,layout))
+        else:view.show(draw_panel(nodes[self.selected_row],log,now,w,h,len(nodes) if self.multi else None,layout))
     # --------------------------------------------------------------- navigation
     def action_move(self,step):
         if self.multi and not self.panel_open:

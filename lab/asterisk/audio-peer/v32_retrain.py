@@ -14,19 +14,26 @@ class RequestTone:
         self.size = fs // 50
         self.basis = np.exp(-2j*np.pi*np.array(self.frequencies)[:, None]
                             * np.arange(self.size)/fs)
+        self.short = fs // 200
+        self.begins = False             # the last 5 ms were the tone: it may have begun in this window
         self.pending = np.empty(0)
         self.samples = 0
         self.run = 0
         self.latched = False
 
+    def fraction(self, frame):
+        """How much of these samples is the tone."""
+        energy = np.dot(frame, frame)
+        power = 2*np.sum(abs(self.basis[:, :len(frame)] @ frame)**2)/len(frame)
+        return float(power/energy) if energy > 0 else 0.
+
     def feed(self, samples):
         self.pending = np.concatenate((self.pending, np.asarray(samples, dtype=float)))
+        self.begins = len(self.pending) >= self.short and self.fraction(self.pending[-self.short:]) >= .6
         events = []
         while len(self.pending) >= self.size:
             frame, self.pending = self.pending[:self.size], self.pending[self.size:]
-            energy = np.dot(frame, frame)
-            power = 2*np.sum(abs(self.basis @ frame)**2)/self.size
-            fraction = float(power/energy) if energy > 0 else 0.
+            fraction = self.fraction(frame)
             self.samples += self.size
             if fraction >= .85:
                 self.run += 1

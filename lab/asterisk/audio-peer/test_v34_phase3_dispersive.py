@@ -52,6 +52,92 @@ class CarrierOffsetTests(unittest.TestCase):
         self.assertLess(mse, 0.03)
 
 
+class EqualizerLengthTests(unittest.TestCase):
+    """The training picks the length: some transmitters ring longer than 12 symbols."""
+
+    @staticmethod
+    def line(ringing):
+        x = phase3_audio(0.0)
+        if ringing:
+            echo = np.zeros(29)
+            echo[0], echo[17], echo[28] = 1.0, 0.06, -0.05                       # samples: 7 and 12 symbols late
+            x = np.convolve(x, echo)[:len(x)]
+        return x + np.random.default_rng(1).normal(0, 12, len(x))
+
+    def test_a_longer_one_only_where_it_helps(self):
+        plain = trained(self.line(False))
+        _, _, span = plain.train_trn_widening(12)
+        self.assertEqual((span, plain._span, len(plain.taps)), (12, 12, 24))
+        rings = trained(self.line(True))
+        short, _ = rings.train_trn_auto(span=12)
+        mse, role, span = rings.train_trn_widening(12)
+        self.assertGreater(span, 12)
+        self.assertEqual((rings._span, rings._L, len(rings.taps), role), (span, 2 * span, 2 * span, "call"))
+        self.assertLess(mse, 0.6 * short)
+
+
+class OtherTrainingTests(unittest.TestCase):
+    """A TRN that isn't the one we would send after PP, and yet a good one."""
+
+    @staticmethod
+    def audio(turned=False, n_trn=1200):
+        trn, _ = tx.trn_symbols(n_trn, "call")
+        after = np.random.default_rng(2).choice([1 + 1j, 1 - 1j, -1 + 1j, -1 - 1j], 1200 - n_trn)
+        sy = np.concatenate([tx.s_signal(128), tx.s_signal(16, True), tx.pp_signal() * math.sqrt(2),
+                             -trn if turned else trn, after])
+        x = np.concatenate([np.zeros(400), tx.qam_modulate(sy, BAUD, FC, 1000.0), np.zeros(400)])
+        return x + np.random.default_rng(1).normal(0, 12, len(x))
+
+    def test_a_trn_turned_against_pp_trains(self):
+        mse, role, _ = trained(self.audio(turned=True)).train_trn_widening(12)
+        self.assertEqual(role, "call")
+        self.assertLess(mse, 0.002)
+
+    def test_silence_where_the_trn_should_be_is_a_poor_fit(self):
+        x = self.audio(n_trn=512)
+        for symbols in (-60, -40, 4):                                            # from the end of PP
+            silent = x.copy()
+            silent[400 + round((128 + 16 + 288 + symbols) * tx.FS / BAUD):] = 0.0
+            mse, _, _ = trained(silent).train_trn_widening(12)
+            self.assertTrue(.02 < mse < 2, mse)
+
+    def test_the_shortest_trn_trains(self):                                       # 512T, 11.3.1.1.2
+        mse, role, _ = trained(self.audio(n_trn=512)).train_trn_widening(12)
+        self.assertEqual(role, "call")
+        self.assertLess(mse, 0.002)
+
+
+class WideningTests(unittest.TestCase):
+    def test_a_wider_fit_that_wins_reports_its_own_carrier_offset(self):
+        for before in (None, .5):
+            r = v34_rx.Phase3Rx.__new__(v34_rx.Phase3Rx)
+            r.fc, r._bb_x = FC, None
+            if before is not None:
+                r.carrier_offset_hz = before
+            r._remix = lambda fc, x, origin: setattr(r, "fc", fc)
+            r.train_known = lambda symbols, k_start, span=12, reg=1e-3: .1 if span == 12 else .01
+
+            def corrected(known, k_start, span, reg, mse):
+                r.fc, r.carrier_offset_hz = FC + 2, 2.0
+                return .06
+            r._correct_carrier = corrected
+            self.assertEqual(r.train_known_widening(np.ones(1216) + 0j, 100, 12, 40), (.01, 40))
+            self.assertEqual((r.fc, getattr(r, "carrier_offset_hz", None)), (FC, before))
+
+    def test_a_wider_fit_that_loses_gives_the_best_narrow_one_back(self):
+        known = np.concatenate([np.ones(16), np.arange(1200)]) + 0j
+        errors = {(1216, 12): .20, (1200, 12): .06, (1216, 40): .20, (1200, 40): .07}      # all of it, or TRN only
+        r = v34_rx.Phase3Rx.__new__(v34_rx.Phase3Rx)
+        r.fc, r._bb_x, fitted = FC, None, []
+
+        def train_known(symbols, k_start, span=12, reg=1e-3):
+            fitted.append((len(symbols), k_start, span))
+            return errors.get((len(symbols), span), .5)
+        r.train_known = train_known
+        self.assertEqual(r.train_known_widening(known, 100, 12, 40), (.06, 12))
+        self.assertEqual(fitted[-1], (1200, 116, 12))
+
+
 class TrnEndTests(unittest.TestCase):
     def test_change_point_finds_the_trn_end(self):
         rng = np.random.default_rng(3)

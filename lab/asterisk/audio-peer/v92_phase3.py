@@ -133,8 +133,7 @@ def trn1u(symbols: int) -> list[float]:
     (0 -> +LU, 1 -> -LU). A segment is a whole number of 12 symbols."""
     if symbols % _TRAIN_MIN_SYMBOLS:
         raise ValueError("TRN1u segments are multiples of 12 symbols")
-    scrambler = v34_tx.Scrambler("answer")
-    return [-1.0 if scrambler.step(1) else 1.0 for _ in range(symbols)]
+    return [-1.0 if bit else 1.0 for bit in v34_tx.Scrambler("answer").line(b"\1" * symbols)]
 
 
 # -- TRN2u (clause 8.7.6, Tables 28 and 29) ------------------------------------------------------------------

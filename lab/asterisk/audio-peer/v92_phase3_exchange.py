@@ -151,6 +151,15 @@ def _decode_diff_scrambled(symbol_bits, previous: int, history, tap: int, count:
     return out
 
 
+def _reads_ones(signs, previous: int, history, tap: int, count: int, first: int = 0) -> bool:
+    """Whether ``_decode_diff_scrambled`` reads ``count`` ones from its bit ``first`` on, bit by bit up to the first that
+    isn't. The searches ask this wherever a sequence may begin, and nearly everywhere one or two bits say no."""
+    def scrambled(n):
+        return history[n] if n < 0 else signs[n] ^ (signs[n - 1] if n else previous)
+    return len(signs) >= first + count and all(
+        scrambled(n) ^ scrambled(n - tap) ^ scrambled(n - 23) for n in range(first, first + count))
+
+
 def _decode_stateful(symbol_bits, previous: int, reg, tap: int):
     """Like ``_decode_diff_scrambled`` but returns the state to carry on with: (bits, previous, reg),
     ``reg`` being the last 23 scrambled bits, newest first."""
@@ -165,13 +174,11 @@ def _decode_stateful(symbol_bits, previous: int, reg, tap: int):
 
 
 def _trn1u_bits(n: int) -> list[int]:
-    s = v34_tx.Scrambler("answer")
-    return [s.step(1) for _ in range(n)]
+    return v34_tx.Scrambler("answer").run([1] * n)
 
 
 def _trn1d_bits(n: int) -> list[int]:
-    s = v90_digital_tx._GPC()
-    return [s.step(1) for _ in range(n)]
+    return list(v90_digital_tx._GPC().ones(n))
 
 
 def _windowed_sinc_sample(samples, positions, *, taps: int = RX_PHASE_TAPS,
@@ -739,9 +746,11 @@ class DigitalSide:
                 self._cpt_trn1u_history.append(self._cpt_trn1u_scrambler.step(1))
             history_bits = self._cpt_trn1u_history
             a = self.trn1u2_start + k
-            prefix = _decode_diff_scrambled(
-                _signs_to_bits(self._decision_rx[a:a + prefix_bits]),
-                history_bits[k - 1], history_bits[k - 23:k], 5, prefix_bits)
+            signs = _signs_to_bits(self._decision_rx[a:a + prefix_bits].tolist())
+            before = history_bits[k - 1], history_bits[k - 23:k], 5
+            if not _reads_ones(signs, *before, 17, JA_PREAMBLE):
+                continue
+            prefix = _decode_diff_scrambled(signs, *before, prefix_bits)
             preamble_ones = sum(prefix[:JA_PREAMBLE])
             if prefix[JA_PREAMBLE:] != sync_bits:
                 continue
@@ -976,11 +985,10 @@ class DigitalSide:
             ja_start_offset = k
             a = self.trn1u_start + ja_start_offset
             total = JA_PREAMBLE + 50
-            decoded = _decode_diff_scrambled(_signs_to_bits(self._decision_rx[a:a + total]),
-                                              history_bits[ja_start_offset - 1],
-                                              history_bits[ja_start_offset - 23:ja_start_offset], 5, total)
-            if decoded[:JA_PREAMBLE] == [1] * JA_PREAMBLE:
-                prefix = decoded[JA_PREAMBLE:]
+            signs = _signs_to_bits(self._decision_rx[a:a + total].tolist())
+            before = history_bits[ja_start_offset - 1], history_bits[ja_start_offset - 23:ja_start_offset], 5
+            if _reads_ones(signs, *before, JA_PREAMBLE):
+                prefix = _decode_diff_scrambled(signs, *before, total)[JA_PREAMBLE:]
                 descriptor_len = v92_ja.descriptor_bits_from_prefix(prefix)
                 periods = v92_ja.descriptor_repeat_lengths_from_prefix(prefix)
                 if descriptor_len is not None and periods is not None:
@@ -998,12 +1006,11 @@ class DigitalSide:
             a = self.trn1u_start + ja_start_offset
             if a + total > len(self._rx):
                 continue
-            decoded = _decode_diff_scrambled(_signs_to_bits(self._decision_rx[a:a + total]),
-                                              history_bits[ja_start_offset - 1],
-                                              history_bits[ja_start_offset - 23:ja_start_offset], 5, total)
-            if decoded[:JA_PREAMBLE] != [1] * JA_PREAMBLE:
+            signs = _signs_to_bits(self._decision_rx[a:a + total].tolist())
+            before = history_bits[ja_start_offset - 1], history_bits[ja_start_offset - 23:ja_start_offset], 5
+            if not _reads_ones(signs, *before, JA_PREAMBLE):
                 continue
-            prefix = decoded[7:57]
+            prefix = _decode_diff_scrambled(signs, *before, total)[7:57]
             descriptor_len = v92_ja.descriptor_bits_from_prefix(prefix)
             periods = v92_ja.descriptor_repeat_lengths_from_prefix(prefix)
             if descriptor_len is not None and periods is not None:
@@ -1413,10 +1420,11 @@ class AnalogueSide:
                     self.state = "sending"
                     return
             # Sign convention for the digital modem: positive codeword = sign bit 1.
-            symbol_bits = [1 if v > 0 else 0 for v in self._rx[a:b]]
-            bits = _decode_diff_scrambled(symbol_bits, history_bits[k - 1],
-                                          history_bits[k - 23:k], 18, need)
-            parsed = v92_phase3.parse_jd_jp(bits)
+            symbol_bits = [1 if v > 0 else 0 for v in self._rx[a:b].tolist()]
+            before = history_bits[k - 1], history_bits[k - 23:k], 18
+            parsed = None
+            if _reads_ones(symbol_bits, *before, 17):
+                parsed = v92_phase3.parse_jd_jp(_decode_diff_scrambled(symbol_bits, *before, need))
             if parsed is not None and parsed["kind"] == "jd":
                 self.jd = parsed
                 self.state = "jd-received"
@@ -1436,8 +1444,7 @@ class AnalogueSide:
         """Extend the known TRN1d GPC sequence without regenerating its prefix."""
         if count < 0:
             raise ValueError("TRN1d history length cannot be negative")
-        while len(self._trn1d_history) < count:
-            self._trn1d_history.append(self._trn1d_scrambler.step(1))
+        self._trn1d_history += self._trn1d_scrambler.ones(max(0, count - len(self._trn1d_history)))
 
     def _read_frames(self) -> None:
         """After the first Jd: read on frame by frame. Another Jd, then a Jp (which releases the

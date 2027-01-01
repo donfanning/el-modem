@@ -97,11 +97,11 @@ class PromotionTests(unittest.TestCase):
         release, passed_over = self.promote()
         self.assertEqual((release['version'], release['source_revision'], passed_over), (VERSION, SHA, []))
         self.assertEqual(sorted(gate.published(release['runs'][0])), [
-            'el-modem-1.2.3-linux-x86_64.zip', 'el-modem-1.2.3-macos-arm64.zip', 'el-modem-1.2.3-macos-x86_64.zip',
-            'el-modem-1.2.3-windows-x86_64-setup.exe', 'el-modem-1.2.3-windows-x86_64.zip'])
+            'el-modem-1.2.3-linux-arm64.zip', 'el-modem-1.2.3-linux-x86_64.zip', 'el-modem-1.2.3-macos-arm64.zip',
+            'el-modem-1.2.3-macos-x86_64.zip', 'el-modem-1.2.3-windows-x86_64-setup.exe', 'el-modem-1.2.3-windows-x86_64.zip'])
 
     def test_a_green_run_that_kept_nothing_is_refused(self):
-        self.github.add_run(receipts=[])                    # dispatched without a recipient: four jobs passed
+        self.github.add_run(receipts=[])                    # dispatched without a recipient: every job passed
         self.refused('kept no encrypted candidate')
 
     def test_no_run_at_all_is_refused(self):
@@ -155,7 +155,7 @@ class PromotionTests(unittest.TestCase):
             self.refused('windows-x86_64: the receipt is for another upload')
         self.github = GitHub()                              # the receipt names an upload of another name
         renamed = receipt('windows-x86_64')
-        self.github.add_run(receipts=[receipt(t) for t in gate.TARGETS[:3]])
+        self.github.add_run(receipts=[receipt(t) for t in gate.TARGETS if t != 'windows-x86_64'])
         self.github.add_receipt(7, renamed)
         entry = self.github.find('candidate-receipt-windows-x86_64')
         renamed['artifact']['name'] = 'encrypted-candidate-macos-arm64-attempt-1'
@@ -188,7 +188,7 @@ class PromotionTests(unittest.TestCase):
             targets = self.promote()[0]['runs'][0]['targets']
             self.assertEqual(targets['linux-x86_64'], again)
             self.assertEqual({t: r['run_attempt'] for t, r in targets.items()},
-                             {'linux-x86_64': 2, 'macos-arm64': 1, 'macos-x86_64': 1, 'windows-x86_64': 1})
+                             dict.fromkeys(gate.TARGETS, 1) | {'linux-x86_64': 2})
 
     def test_attempts_are_compared_as_numbers(self):
         self.github.add_run(run_attempt=10)
@@ -233,7 +233,7 @@ class PromotionTests(unittest.TestCase):
         release, passed_over = self.promote()
         self.assertEqual([r['run_id'] for r in release['runs']], [7])
         self.assertEqual(len(passed_over), 1)
-        self.assertIn('run 8: linux-x86_64: the run kept no encrypted candidate', passed_over[0])
+        self.assertIn(f'run 8: {gate.TARGETS[0]}: the run kept no encrypted candidate', passed_over[0])
 
     def test_a_run_listed_without_a_digest_is_passed_over(self):
         self.github.add_run(8)
@@ -289,7 +289,7 @@ class ReceiptTests(unittest.TestCase):
         return gate.record(*job, version, target, SHA, 7, 2, 11, artifact_digest)
 
     def test_each_target_records_all_its_files(self):
-        for target, count in (('linux-x86_64', 2), ('macos-arm64', 1), ('macos-x86_64', 1), ('windows-x86_64', 2)):
+        for target, count in (('linux-arm64', 2), ('linux-x86_64', 2), ('macos-arm64', 1), ('macos-x86_64', 1), ('windows-x86_64', 2)):
             job = self.job(target)
             made = self.record(job, target)
             self.assertEqual(len(made['files']), count)
@@ -342,7 +342,8 @@ class PublishedFilesTests(unittest.TestCase):
         for target in targets:
             for name in gate.expected_files(VERSION, target):
                 (self.folder / name).write_bytes((build + name).encode())
-        (self.folder / f'el-modem-{VERSION}-linux-x86_64-rpm-sources.tar').unlink(missing_ok=True)
+        for name in self.folder.glob('*-rpm-sources.tar'):
+            name.unlink()
 
     def test_the_files_of_either_accepted_run_pass(self):
         for build, run in (('one', 7), ('two', 8)):

@@ -6,6 +6,7 @@ import unittest
 import numpy as np
 
 import v34_call
+from v34_ans import _comb_onset
 from v34_call import FS, l1_onset_by_spectrum
 
 L1_TONES = [150.0 * k for k in range(1, 26) if 150 * k not in (900, 1200, 1800, 2400)]
@@ -59,6 +60,19 @@ class L1OnsetBySpectrumTests(unittest.TestCase):
         at = l1_onset_by_spectrum(self.seg(l1_at=96))
         self.assertIsNotNone(at)
         self.assertLess(abs(at - 96), 48)
+
+    def test_the_answerer_finds_an_l1_that_is_weaker_than_tone_b(self):
+        # A line that cuts the band's edges takes more from L1's 21 tones than from tone B in the middle: at
+        # 0.7 of tone B's level L1 was missed, and the line was never measured.
+        n = 1200
+        x = np.random.default_rng(5).normal(0, 10, n)
+        x[:80] += tone(1200, 80, 4000)
+        for i, f in enumerate(L1_TONES):
+            if 300 < f < 3300:
+                x[80:] += tone(f, n - 80, 700, 0.37 * i * i, 80)
+        at = _comb_onset(x)
+        self.assertIsNotNone(at)
+        self.assertLess(abs(at - 80), 48)
 
     def test_tone_a_with_guard_and_echo_is_not_l1(self):
         self.assertIsNone(l1_onset_by_spectrum(self.seg(l1_at=None)))

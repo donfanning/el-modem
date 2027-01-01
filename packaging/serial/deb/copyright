@@ -1,0 +1,19 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: serialsim
+Source: https://github.com/cminyard/serialsim (revision @REVISION@)
+Comment: The changes made by El-Modem are in /usr/share/doc/el-modem-serial-dkms/patches.
+ This package contains the complete source of the driver.
+
+Files: *
+Copyright: 2019 Corey Minyard <minyard@acm.org>
+           2026 Don Fanning
+License: GPL-2.0-or-later
+ This program is free software; you can redistribute it and/or modify it under
+ the terms of the GNU General Public License as published by the Free Software
+ Foundation; either version 2 of the License, or (at your option) any later
+ version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+ WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ PARTICULAR PURPOSE.
+ .
+ On Debian systems the full text is in /usr/share/common-licenses/GPL-2, and in
+ this package in /usr/share/doc/el-modem-serial-dkms/COPYING.

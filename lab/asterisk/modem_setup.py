@@ -29,7 +29,7 @@ GROUPS = (
                            'modem.auto_rate')),
     ('Error control', ('modem.error_control', 'modem.compression', 'modem.xid_fallback', 'modem.break',
                        'v42.cerror_recovery')),
-    ('Serial port', ('instance.name', 'serial.backend', 'serial.device', 'serial.tcp_port', 'serial.baud',
+    ('Serial port', ('instance.name', 'serial.backend', 'serial.device', 'serial.tcp_port', 'serial.tcp_host', 'serial.baud',
                      'modem.dtr', 'modem.carrier', 'modem.dsr', 'modem.flow_control', 'modem.ifc', 'modem.icf')),
     ('Responses', ('modem.result_codes', 'modem.verbose', 'modem.quiet', 'modem.echo')),
     ('Speaker & recording', ('recording.enabled', 'recording.seconds')),
@@ -51,7 +51,7 @@ LABELS = {
     'modem.error_control': 'Error control (\\N)', 'modem.compression': 'Compression (%C)',
     'modem.xid_fallback': 'XID fallback', 'modem.break': 'Break handling (\\K)',
     'v42.cerror_recovery': 'V.42 C-error recovery', 'instance.name': 'Modem name', 'serial.backend': 'Port type',
-    'serial.device': 'COM port or device', 'serial.tcp_port': 'TCP port', 'serial.baud': 'Port speed (bps)',
+    'serial.device': 'COM port or device', 'serial.tcp_port': 'TCP port', 'serial.tcp_host': 'TCP address (0.0.0.0 opens it to the network)', 'serial.baud': 'Port speed (bps)',
     'modem.dtr': 'DTR drop (&D)', 'modem.carrier': 'DCD follows carrier (&C)', 'modem.dsr': 'DSR (&S)',
     'modem.flow_control': 'Flow control (&K)', 'modem.ifc': 'Flow control (+IFC)',
     'modem.icf': 'Character framing (+ICF)', 'modem.result_codes': 'CONNECT detail (&A)',
@@ -88,25 +88,24 @@ def groups(table):
 _FACTORY = {}
 
 
-def factory_value(name, table):
-    """What a modem uses when nothing sets this key (shown dim)."""
-    if name not in _FACTORY:
+def factory_value(name, table, backend):
+    """What a modem on this kind of port uses when nothing sets this key (shown dim)."""
+    if (name, backend) not in _FACTORY:
         key = table[name]
         if key.scope == 'display':
             value = key.choices[0] if key.choices else ''
         elif name in config_schema.modem_settings.ENV:
             value = config_schema.modem_settings.ENV[name][1]
         else:
-            from modem_dce import AtDce
-            value = config_schema.read(AtDce(), name, table)
-        _FACTORY[name] = value
-    return _FACTORY[name]
+            value = config_schema.read(config_schema.factory_modem(backend), name, table)
+        _FACTORY[name, backend] = value
+    return _FACTORY[name, backend]
 
 
 def backend_options(backends):
     labels = dict(config_schema.VALUE_LABELS['serial.backend'])
     if not modem_serial.driver_available():
-        labels['driver'] += ', not available here'
+        labels['driver'] += ', not available here: ' + modem_serial.driver_problem()[0]
     return [(b, labels.get(b, '')) for b in backends]
 
 
@@ -158,6 +157,8 @@ def rows_for(config, table, scope, names):
     modem = next((m for m in config.modems if m.id == scope), None) if scope else None
     profile = modem.profiles.get(0, config_file.Profile()) if modem else None
     account = config.accounts.get(profile.account, {}) if profile else {}
+    backends = [config_file.modem_spec_values(m).get('serial', 'driver') for m in ([modem] if modem else config.modems)]
+    backend = next((b for b in backends if b not in ('tcp', 'pty')), 'tcp' if backends else 'driver')
     out = []
     for name in names:
         key = table[name]
@@ -166,7 +167,7 @@ def rows_for(config, table, scope, names):
                    'stored': 'not used yet'}[key.apply]
         editable, why = True, ''
         if key.scope == 'display':
-            value, source = config.display.get(name.split('.', 1)[1], factory_value(name, table)), 'display'
+            value, source = config.display.get(name.split('.', 1)[1], factory_value(name, table, backend)), 'display'
             applies = 'now'
         elif scope is None:
             if key.scope in ('modem', 'account'):
@@ -175,22 +176,22 @@ def rows_for(config, table, scope, names):
             elif name in config.defaults:
                 value, source = config.defaults[name], 'defaults'
             else:
-                value, source = factory_value(name, table), 'factory'
+                value, source = factory_value(name, table, backend), 'factory'
         else:
             if key.scope == 'account':
                 if not profile.account:
-                    value, source = factory_value(name, table), 'factory'
+                    value, source = factory_value(name, table, backend), 'factory'
                     editable, why = False, 'no account yet: set the SIP server in setup\'s first run'
                 elif name in account:
                     value, source = account[name], 'account'
                 else:
-                    value, source = factory_value(name, table), 'factory'
+                    value, source = factory_value(name, table, backend), 'factory'
             elif name in profile.values:
                 value, source = profile.values[name], 'modem'
             elif name in config.defaults:
                 value, source = config.defaults[name], 'defaults'
             else:
-                value, source = factory_value(name, table), 'factory'
+                value, source = factory_value(name, table, backend), 'factory'
         if key.secret:
             text = 'set' if value else 'not set'
         else:
@@ -695,8 +696,6 @@ def main(argv=None):
 WIZARD_STEPS = ('Line', 'Account', 'Port', 'Modem', 'Test', 'Save')
 TEST_STEP = WIZARD_STEPS.index('Test')
 LINE_CHOICES = ('SIP', 'IAX2')
-PORT_HELP = {'tcp': 'TCP port', 'pty': 'pseudo-terminal', 'device': 'serial port', 'driver': 'serialsim',
-             'pipe': 'El-Modem COM port', 'com': 'another serial port'}
 # The wizard offers the error control a real line can use; \N1 (El-Modem's lab ARQ) is in the full editor only.
 WIZARD_ERROR_CONTROL = ('3', '2', '0')
 BAUDS = ('115200', '57600', '38400', '19200', '9600', '4800', '2400', '1200', '300', '230400', '460800', '921600')
@@ -747,6 +746,7 @@ class WizardState:
             'line': 'SIP', 'server': '', 'port': '', 'user': '', 'password': '',
             'serial.backend': saved or self.backends[0],
             'serial.device': str(own.get('serial.device') or ''), 'serial.baud': str(own.get('serial.baud') or 115200),
+            'serial.tcp_host': str(own.get('serial.tcp_host') or '127.0.0.1'),
             'modem.modulation': 'V34', 'modem.max_rate': '33600', 'modem.error_control': '3', 's0': '1',
         }
 
@@ -764,11 +764,14 @@ class WizardState:
                     WizardField('password', 'Password', 'kept in the secret store, never in the file', secret=True)]
         if step == 2:
             backend = self.answers['serial.backend']
-            out = [WizardField('serial.backend', 'Port type', '; '.join(f'{b}: {PORT_HELP[b]}' for b in self.backends),
+            out = [WizardField('serial.backend', 'Port type', 'how terminal programs reach the modem; the list explains each',
                                self.backends, required=True)]
             if backend in ('com', 'pipe', 'device'):
                 out.append(WizardField('serial.device', 'Port', 'picked from the ports this machine has',
                                        required=True))
+            if backend == 'rfc2217':
+                out.append(WizardField('serial.tcp_host', 'Open to', 'no password: open it to the network only behind a firewall, VPN or SSH',
+                                       ('127.0.0.1', '0.0.0.0'), required=True))
             out.append(WizardField('serial.baud', 'Port speed (bps)', 'what your terminal program uses', BAUDS))
             return out
         if step == 3:
@@ -857,7 +860,7 @@ class WizardState:
         from modem_supervisor import ModemSpec
         a = self.answers
         if a['serial.backend'] == 'driver' and not modem_serial.driver_available():
-            return ['the serialsim driver is not available here; pick tcp or pty']
+            return [f'driver: {modem_serial.driver_problem()[0]}; until then pick tcp or pty']
         try:
             ModemSpec(id=self.modem_id, name='check', serial=a['serial.backend'],
                       serial_device=a.get('serial.device', '') if a['serial.backend'] in ('com', 'pipe', 'device')
@@ -904,6 +907,8 @@ class WizardState:
         out.append((t['serial.backend'], 'modem', m, 0, a['serial.backend']))
         if a['serial.backend'] in ('com', 'pipe', 'device'):
             out.append((t['serial.device'], 'modem', m, 0, a['serial.device']))
+        if a['serial.backend'] == 'rfc2217':
+            out.append((t['serial.tcp_host'], 'modem', m, 0, a['serial.tcp_host']))
         out.append((t['serial.baud'], 'modem', m, 0, a['serial.baud']))
         standard, top = a['modem.modulation'], a['modem.max_rate']
         if standard not in ('V90', 'V92') and int(top) > 33600:

@@ -80,20 +80,18 @@ def fit_real_echo(nuisance, features, y):
 
 def bootstrap_benefit(benefit):
     benefit = np.asarray(benefit)
+    count = len(benefit)
     intervals = {}
     for width in (8, 16, 32):
         rng = np.random.default_rng(340170+width)
-        # Preserve the seeded draw order and each draw's reduction order.
-        # Bounded batches avoid 1200 Python/NumPy dispatches during startup,
-        # without changing the resampling scheme or confidence policy.
-        draws = np.empty(400)
-        blocks = int(np.ceil(len(benefit)/width))
-        offsets = np.arange(width)
-        for first in range(0, 400, 32):
-            count = min(32, 400-first)
-            starts = rng.integers(0, len(benefit), (count, blocks))
-            samples = ((starts[:, :, None]+offsets) % len(benefit)).reshape(count, -1)
-            draws[first:first+count] = np.mean(benefit[samples[:, :len(benefit)]], axis=1)
+        # A draw is the mean of ``count`` samples in stretches of ``width`` (round the end, the last one cut short), so
+        # the sum of each possible stretch, worked out once, does for all 400.
+        blocks = -(-count//width)
+        starts = rng.integers(0, count, (400, blocks))
+        ring = np.resize(benefit, count+width)
+        whole, last = (np.lib.stride_tricks.sliding_window_view(ring, size)[:count].sum(axis=1)
+                       for size in (width, count-(blocks-1)*width))
+        draws = (whole[starts[:, :-1]].sum(axis=1)+last[starts[:, -1]])/count
         intervals[str(width)] = np.percentile(draws, [1, 99]).tolist()
     return intervals
 

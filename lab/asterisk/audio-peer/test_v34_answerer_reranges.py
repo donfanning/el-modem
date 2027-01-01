@@ -38,6 +38,18 @@ class AnswererRerangesTests(unittest.TestCase):
         self.assertEqual(c.stage, "toneB2")
         self.assertTrue(c.l_started)
 
+    def test_a_smeared_reversal_is_heard_wherever_it_falls(self):
+        """Some far ends' filters spread the reversal, mostly ahead of it. Where it fell in the 20-sample windows decided
+        whether we heard it, and one call in 12 never got past ranging."""
+        spread = np.zeros(28)
+        spread[[0, 7, 18, 27]] = -.6, .3, -.6, .8
+        guard = 700 * np.cos(2 * math.pi * 1800 * np.arange(8000) / FS)
+        for at in range(4000, 4020):
+            x = np.convolve(answerer_tone_a(8000, at, 8000) + guard, spread)[:8000]
+            c = self.caller(x, 4320)
+            self.assertEqual(len(c.a_reversals), 1, at)
+            self.assertLess(abs(c.a_reversals[0] - at - 18), 12, at)
+
     def test_tone_a_held_after_its_reversal_and_our_b_reversal_after_it_waits_for_its_second(self):
         c = self.caller(answerer_tone_a(8000, 4000, 8000), emitted_rx=4048)
         self.assertTrue(c._answerer_reranged())

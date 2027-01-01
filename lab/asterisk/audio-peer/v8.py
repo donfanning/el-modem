@@ -226,6 +226,8 @@ class _FskRx:
         self.tones = tones
         self.buf = np.zeros(0)
         self.base = 0                                                 # absolute index of buf[0]
+        self._mixed = np.zeros((2, 0), complex)                       # buf brought down from each tone, as far as done
+        self._filtered = np.zeros((2, 0))                             # its energy, as far as audio after it was there
 
     def feed(self, x: np.ndarray, keep: int = 3 * FS) -> None:
         self.buf = np.concatenate([self.buf, x])
@@ -233,19 +235,46 @@ class _FskRx:
             cut = len(self.buf) - keep
             self.buf = self.buf[cut:]
             self.base += cut
+            self._mixed, self._filtered = self._mixed[:, cut:], self._filtered[:, cut:]
+        if len(self.buf) - self._mixed.shape[1] >= FS // 10:          # a first look after seconds has not all to do
+            self._filter()
+
+    _WIDTH = int(round(FS / BAUD))                                    # a bit's samples: averaged over
+    _AVERAGE = np.ones(_WIDTH) / _WIDTH
 
     def _energies(self) -> tuple[np.ndarray, np.ndarray]:
-        n = np.arange(len(self.buf)) + self.base
-        w = int(round(FS / BAUD))
-        k = np.ones(w) / w
-        out = []
-        for f in self.tones:
-            z = self.buf * np.exp(-2j * math.pi * f * n / FS)
-            out.append(np.abs(np.convolve(z, k, mode="same")) ** 2)
-        return out[0], out[1]
+        """Energy around each tone, averaged over one bit. Only the audio since the last call is filtered: all of it at
+        every poll held our own audio back by up to 70 ms while CM was sent (half of the calls of 2026-12-26)."""
+        self._filter()
+        k, half, z = self._AVERAGE, self._WIDTH // 2, self._mixed
+        if z.shape[1] <= 2 * self._WIDTH:
+            return tuple(np.abs(np.convolve(one, k, mode="same")) ** 2 for one in z)
+        last = [np.abs(np.convolve(one[-2 * half:], k, mode="full")[2 * half:3 * half]) ** 2 for one in z]
+        return tuple(np.concatenate([self._filtered, last], axis=1))
+
+    def _filter(self) -> None:
+        """The part of ``_energies`` that is final: up to half a bit before the end of the audio."""
+        k, half = self._AVERAGE, self._WIDTH // 2
+        have = self._mixed.shape[1]
+        n = np.arange(have, len(self.buf)) + self.base
+        new = [self.buf[have:] * np.exp(-2j * math.pi * f * n / FS) for f in self.tones]
+        self._mixed = z = np.concatenate([self._mixed, new], axis=1)
+        if z.shape[1] <= 2 * self._WIDTH:
+            return
+        done = max(half, self._filtered.shape[1])                     # the first ones have no audio before them
+        fresh = np.zeros((2, 0))
+        if z.shape[1] - done > half:                                  # else nothing new since the last call
+            fresh = [np.abs(np.convolve(one[done - half:], k, mode="valid")) ** 2 for one in z]
+        first = [np.abs(np.convolve(one[:2 * half], k, mode="full")[half:2 * half]) ** 2 for one in z]
+        self._filtered = np.concatenate([first, self._filtered[:, half:], fresh], axis=1)
 
     def bitstreams(self, energies=None):
         """Yield (phase, bits) for every sampling phase."""
+        for phase, bits in self._bitstrings(energies):
+            yield phase, list(bits)
+
+    def _bitstrings(self, energies=None):
+        """The same, the bits as bytes of 0 and 1, which search fast."""
         if len(self.buf) < 2 * FS // 10:
             return
         em, es = energies if energies is not None else self._energies()
@@ -254,7 +283,7 @@ class _FskRx:
             t0 = spb / 2 + p * spb / self.PHASES
             idx = (t0 + np.arange(int((len(self.buf) - t0) / spb)) * spb).astype(int)
             idx = idx[idx < len(self.buf)]
-            yield p, (em[idx] > es[idx]).astype(int).tolist()
+            yield p, (em[idx] > es[idx]).astype(np.uint8).tobytes()
 
     def _sequences_resync(self, energies=None) -> list[list[int]]:
         """CM/JM sequences read as asynchronous characters, re-timed on every start bit as a UART does.
@@ -274,10 +303,20 @@ class _FskRx:
         n = len(d)
         sync = list(SYNC_CM_JM)
 
-        def falling_edge(start, limit):
-            seg = d[max(0, start):max(0, min(n, limit))]
-            hit = np.nonzero((seg[:-1] == 1) & (seg[1:] == 0))[0]
-            return None if len(hit) == 0 else max(0, start) + int(hit[0]) + 1
+        edges = np.nonzero((d[:-1] == 1) & (d[1:] == 0))[0] + 1
+        # A sequence begins at an edge after at least eight bits' time that is four fifths ones.
+        total = np.concatenate([[0], np.cumsum(d, dtype=np.int64)])
+        since = np.maximum(0, (edges - 9 * spb).astype(int))
+        starts = edges[(edges - since >= 8 * spb) & (total[edges] - total[since] >= 0.8 * (edges - since))]
+
+        # Of these, the ones that the sync pattern follows: noise has over a thousand edges in three seconds.
+        heads = (starts[:, None] + (np.arange(len(sync)) + 0.5) * spb).astype(int)
+        whole = heads[:, -1] < n
+        starts = starts[whole][(d[heads[whole]] == sync).all(axis=1)]
+
+        def first(among, start, limit):
+            at = np.searchsorted(among, max(0, start) + 1)
+            return int(among[at]) if at < len(among) and among[at] < min(n, limit) else None
 
         def bits_from(edge, count):
             idx = (edge + (np.arange(count) + 0.5) * spb).astype(int)
@@ -286,20 +325,13 @@ class _FskRx:
         found: list[list[int]] = []
         i = 0
         while True:
-            edge = falling_edge(i, n)
+            edge = first(starts, i, n)
             if edge is None:
                 break
-            pre = d[max(0, int(edge - 9 * spb)):edge]
-            head = bits_from(edge, len(sync))
-            if head is None:
-                break
-            if len(pre) < 8 * spb or pre.mean() < 0.8 or head != sync:
-                i = edge + 1
-                continue
             pos = edge + len(sync) * spb
             octets: list[int] | None = []
             while True:
-                nxt = falling_edge(int(pos - spb / 2), int(pos + 8.5 * spb))
+                nxt = first(edges, int(pos - spb / 2), int(pos + 8.5 * spb))
                 if nxt is None:                                       # idle ones: the sequence is complete
                     break
                 char = bits_from(nxt, 10)
@@ -324,19 +356,18 @@ class _FskRx:
         energies = self._energies()                                   # one filter pass shared by both readers
         resync = self._sequences_resync(energies)
         best: list[list[int]] = []
-        want = PREAMBLE + SYNC_CM_JM
-        for _, bits in self.bitstreams(energies):
-            found, i = [], 0
-            while i + 20 <= len(bits):
-                if bits[i:i + 20] == want:
-                    j = i + 20
-                    octets = parse_sequence(bits[j:])
-                    end = j + 10 * len(octets or ())
-                    if octets and (not bounded or bits[end:end + len(PREAMBLE)] == PREAMBLE):
-                        found.append(octets)
-                        i = j + 10 * len(octets)
-                        continue
-                i += 1
+        ones = bytes(PREAMBLE)
+        want = bytes(PREAMBLE + SYNC_CM_JM)
+        for _, bits in self._bitstrings(energies):
+            found, i = [], bits.find(want)
+            while i >= 0:
+                octets = parse_sequence(bits[i + 20:])
+                end = i + 20 + 10 * len(octets or ())
+                if octets and (not bounded or bits[end:end + len(ones)] == ones):
+                    found.append(octets)
+                    i = bits.find(want, end)
+                else:
+                    i = bits.find(want, i + 1)
             if len(found) > len(best):
                 best = found
         # Prefer the re-timed reading when it decodes at least as much: its sequences are framing-checked and
@@ -350,12 +381,10 @@ class _FskRx:
         import v92_quick_connect as qc
 
         best: list[dict] = []
-        prefix = qc.ONES + qc.SYNC
-        for _, bits in self.bitstreams():
-            found = []
-            for i in range(max(0, len(bits) - 59)):
-                if bits[i:i + 20] != prefix:
-                    continue
+        prefix = bytes(qc.ONES + qc.SYNC)
+        for _, bits in self._bitstrings():
+            found, i = [], -1
+            while 0 <= (i := bits.find(prefix, i + 1)) <= len(bits) - 60:
                 parsed = (qc.parse(bits[i:i + 70]) if i + 70 <= len(bits)
                           else None)
                 if parsed is None:
@@ -374,10 +403,11 @@ class _FskRx:
         never left V.8 while it ran V.34). Two framed zero octets plus the third's start and data bits cannot occur in
         CM (no CM octet is zero) or in silence (the two stop bits are marks).
         """
-        want = (_octet_bits(0) * 3)[:29]
-        for _, bits in self.bitstreams():
-            for i in range(len(bits) - 28):
-                if bits[i:i + 29] == want and (i == 0 or bits[i - 1] == 1):
+        want = bytes((_octet_bits(0) * 3)[:29])
+        for _, bits in self._bitstrings():
+            i = -1
+            while (i := bits.find(want, i + 1)) >= 0:
+                if i == 0 or bits[i - 1] == 1:
                     return True
         return False
 
@@ -430,6 +460,7 @@ class V8Negotiator:
         self._ans_delay = ans_delay
         self._cj_poll = 0
         self.cj_missed = False             # JM ended by CM's absence, not CJ (V.8 8.2.3)
+        self.cj_repeats = 0
         if calling_party:
             self._tx = None                                           # silence until ANSam
         else:
@@ -522,17 +553,37 @@ class V8Negotiator:
         if not tone:
             self._am_votes = 0
             return False, False
-        depth = (float(np.percentile(env, 90)) - float(np.percentile(env, 10))) / (float(np.mean(env)) + 1e-9)
+        # Lost audio arrives as silence inside the tone (a phase reversal inside a block only cancels the 2100 Hz). Those blocks and their neighbours say nothing about its AM, so
+        # they are left out; counted, three short losses in the first 0.7 s held our CM back by 0.5 s, and the answerer
+        # ended its tone just before its JM was due (2026-12-30). A window that begins before the tone does is still
+        # judged with its silence.
+        power = np.sum(x.reshape(-1, blk) ** 2, axis=1)
+        low = power < 0.1 * float(np.median(power))
+        lost = low & (np.cumsum(~low) >= 3)
+        lost[1:] |= lost[:-1].copy()
+        lost[:-1] |= lost[1:].copy()
+        heard = env[~lost]
+        level = float(np.mean(heard)) + 1e-9
+        depth = (float(np.percentile(heard, 90)) - float(np.percentile(heard, 10))) / level
         # Percentile spread alone mistakes broadband noise for modulation. Require energy at
         # ANSam's defining 15 Hz envelope rate; six cycles fit in this 400 ms analysis window.
-        centered = env - float(np.mean(env))
-        t_env = np.arange(len(env), dtype=float) * (blk / FS)
-        mod_15 = 2.0 * abs(np.sum(centered * np.exp(-2j * math.pi * 15.0 * t_env))) / (
-            len(env) * (float(np.mean(env)) + 1e-9))
+        # What is heard after a loss need not follow on in time, so each stretch has a phase of its own.
+        explained = 0.0
+        edges = np.flatnonzero(np.diff(np.concatenate(([True], lost, [True])).astype(int)))
+        for start, end in zip(edges[::2], edges[1::2]):
+            if end - start >= 7:                                             # one cycle
+                turn = 2 * math.pi * 15.0 * np.arange(end - start) * (blk / FS)
+                wave = np.stack([np.cos(turn), np.sin(turn)], 1)
+                part = env[start:end] - level
+                explained += float(part @ wave @ np.linalg.solve(wave.T @ wave, wave.T @ part))
+        mod_15 = math.sqrt(2 * explained / len(heard)) / level
+        # Short stretches fit noise too; with losses, the 15 Hz must be most of what moves.
+        clear = not lost.any() or explained > .7 * float(np.sum((heard - level) ** 2))
         # A window that straddles silence -> tone looks deeply modulated (p10 near zero) without being AM.
         # ANSam's envelope never falls near zero, so such a window is not a vote for AM.
-        onset = float(np.percentile(env, 10)) < 0.3 * float(np.mean(env))
-        am_now = depth > 0.15 and mod_15 > ANSAM_15HZ_MOD_MIN and not onset
+        onset = float(np.percentile(heard, 10)) < 0.3 * level
+        am_now = (len(heard) >= len(env) // 2 and depth > 0.15 and mod_15 > ANSAM_15HZ_MOD_MIN and clear
+                  and not onset)
         # ANSam keeps its 15 Hz AM for at least ~2.6 s; a momentary AM-like
         # swell on plain ANS must not trigger V.8. Require several consecutive
         # moderately-spaced positive windows before concluding "V.8 present".
@@ -711,6 +762,34 @@ class V8Negotiator:
                     self._set("post_cj")
             else:
                 self._cm_empty_polls = 0
+
+    def repeat_cj(self) -> None:
+        """The answerer goes on with the JM we have taken, so it did not get our CJ (8.2.3): send CM and CJ once more."""
+        source = _Fsk(V21_L, self.amp)
+        source.bits = build_message(self.cf, self.mods, self.protocols, pcm=self.pcm_availability,
+                                    pstn_access_bits=self.pstn_access_bits) + _octet_bits(0) * 3
+        self._tx, self.status = source, 1
+        self.cj_repeats += 1
+        self._set("cj_pending")
+
+    def listen_for_jm(self, response: int) -> None:
+        """Our CJ is sent: watch whether the answerer goes on with JM. ``response``: samples it took to answer our CM.
+        Within that much time it has also stopped its JM; a whole one that begins later means that CJ was lost."""
+        self._late_jm, self._after_cj, self._cj_response = _FskRx(V21_H), 0, response
+
+    def jm_goes_on(self, samples) -> bool | None:
+        """After listen_for_jm: is the answerer still sending the JM we answered? None until that is settled."""
+        before = self._after_cj
+        self._after_cj += len(samples)
+        late = samples[max(0, self._cj_response - before):]
+        if not len(late):
+            return None
+        self._late_jm.feed(np.asarray(late, dtype=float))
+        over = self._after_cj > 2 * self._cj_response
+        if over or self._after_cj // (FS // 10) != before // (FS // 10):                        # ten times a second
+            if any(list(octets) == self.result["jm_octets"] for octets in self._late_jm.sequences()):
+                return True
+        return False if over else None
 
     def continue_cm(self) -> bool:
         """Status 4 (CM drew no JM within its window) while the answerer is still in V.8: send CM for another window.

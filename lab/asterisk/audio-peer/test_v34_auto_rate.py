@@ -3,6 +3,7 @@ from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace as NS
 import unittest
+import unittest.mock
 
 from v34_auto_rate import AutomaticRate, RatePolicyConfig
 from v34_negotiation import offer, resolve
@@ -160,6 +161,25 @@ class AutomaticRateTests(unittest.TestCase):
         self.assertEqual(len(owner.calls),1)
         self.assertIsNone(policy.trial_from)
 
+    def test_a_transmit_offer_held_down_is_raised_again_by_itself_and_each_time_later(self):
+        for role in ('call','answer'):                                                  # v34_rate_live.transmit_offer_after
+            with self.subTest(role=role):
+                owner,policy=self.setup_policy(role=role,tx=31200)
+                owner.eng._tx_offer_limit=13
+                while not owner.calls and self.now<20:self.observe(owner,policy,.1)
+                self.assertEqual(owner.calls,[(5,dict(origin='automatic',rates=(33600,33600)))])
+                self.assertGreaterEqual(self.now,5.)
+                first=self.now
+                owner.finish(31200,33600);owner.eng._tx_offer_limit=None                # the full offer ends the limit
+                self.observe(owner,policy,.1)
+                owner.eng._tx_offer_limit=13                                            # and its next late retrain sets it again
+                while len(owner.calls)<2 and self.now<40:self.observe(owner,policy,.1)
+                self.assertEqual(len(owner.calls),2)
+                self.assertGreaterEqual(self.now-first,9.)
+                owner.finish(33600,33600);owner.eng._tx_offer_limit=None
+                for _ in range(200):self.observe(owner,policy,.1)
+                self.assertEqual(len(owner.calls),2)
+
     def test_unloaded_upward_trial_expires_to_prior_rates(self):
         owner,policy=self.setup_policy(rx=31200)
         for _ in range(8):self.observe(owner,policy,.1)
@@ -229,6 +249,104 @@ class AutomaticRateTests(unittest.TestCase):
         self.assertEqual(len(owner.calls),8)
         self.assertLessEqual(len(policy.history),32)
         self.assertEqual(len(policy.requests),8)
+
+
+class StepUpDuringV42SetupTests(unittest.TestCase):
+    def test_no_step_up_while_v42_is_being_set_up(self):
+        from types import SimpleNamespace
+        policy = SimpleNamespace(up_supports=None, _retrain_left=lambda engine: True)
+        for mode, expected in (('detect', False), ('lapm', True), ('failed', True), ('off', True)):
+            self.assertEqual(AutomaticRate._may_step_up(policy, SimpleNamespace(v42_mode=mode, rx_bit_rate=28800)), expected)
+
+
+class NothingNewTests(unittest.TestCase):
+    """Most looks stop early, as nothing has changed since the last one. That must not change a single decision."""
+
+    class Whole(AutomaticRate):
+        def _nothing_new(self,*_):return False
+
+    def pair(self):
+        out=[]
+        for kind in (AutomaticRate,self.Whole):
+            owner=Owner(tx=28800,rx=28800)
+            owner.rx.rtd_samples=800
+            owner.eng._ladder=NS(retrain_left=True,record=lambda *a,**k:None)
+            owner.eng.v42_verify_connection=lambda *a:None
+            owner.monitor.restores=0
+            policy=kind(owner,RatePolicyConfig(bad_seconds=.5,up_seconds=2.,trial_seconds=1.,cooldown_seconds=.5,
+                                               up_backoff_seconds=5.))
+            policy.short=0;known=policy._nothing_new
+            def counted(*a,known=known,policy=policy):
+                policy.short+=(yes:=known(*a));return yes
+            policy._nothing_new=counted
+            out.append((owner,policy))
+        return out
+
+    def state(self,owner,policy):
+        """Everything the policy knows."""
+        known={k:v for k,v in vars(policy).items()
+               if k not in ('control','net','_settled','_held','_nothing_new','short','epoch','_broken')}
+        return dict(known,broken=policy._broken is owner.monitor,net=dict(vars(policy.net)),calls=list(owner.calls),
+                    measure=[(type(m).__name__,sorted(getattr(m,'__dict__',{}).items())) for m in (getattr(owner.rx,'_data_measure',None),)],
+                    pending=owner.pending)
+
+    def play(self,seed,ticks=3000):
+        import random
+        draw=random.Random(seed);pairs=self.pair();now=0.;line=26.;until=dict(guard=0,transport=0,active=0,retrain=0,exchange=0,spent=0,mode=0)
+        end=0;symbols=0.;mode=0;finish_at=None
+        def each(change):
+            for owner,_ in pairs:change(owner)
+        for n in range(ticks):
+            now+=.02;what=draw.random();symbols+=.02
+            if what<.003:line=draw.choice((14.,20.,26.,30.,34.,34.,38.))
+            elif what<.006:until[draw.choice(('guard','transport','active','retrain','exchange'))]=n+draw.randrange(1,12)
+            elif what<.007:each(lambda o:setattr(o.monitor,'discarded_symbols',o.monitor.discarded_symbols+64))
+            elif what<.008:each(lambda o:setattr(o.monitor,'restores',o.monitor.restores+1))
+            elif what<.009:mode=draw.choice((0,1));until['mode']=n+100
+            elif what<.010:until['spent']=n+100
+            elif what<.011:each(lambda o:setattr(o.eng,'_v42',NS(stats=dict(hdlc_good=0,hdlc_bad=0),_srtt=2880.,rate=28800)))
+            elif what<.012:each(lambda o:setattr(o,'pending',o.pending or (None,dict(origin='host'))))
+            elif what<.016:each(lambda o:o.pending and o.pending[-1]['origin']=='host' and setattr(o,'pending',None))
+            if draw.random()<.3:each(lambda o:o.eng._v42.stats.update(hdlc_good=o.eng._v42.stats['hdlc_good']+1))
+            if line<26. and draw.random()<.1:each(lambda o:o.eng._v42.stats.update(hdlc_bad=o.eng._v42.stats['hdlc_bad']+1))
+            if .016<what<.018:each(lambda o:setattr(o.rx._p4rcv.eq,'_input_guard',NS(holding=False)))
+            each(lambda o:setattr(o.rx._p4rcv.eq._input_guard,'holding',n<until['guard']))
+            each(lambda o:setattr(o.eng,'_retraining',n<until['retrain']))
+            each(lambda o:setattr(o.eng._ladder,'retrain_left',n>=until['spent']))
+            each(lambda o:setattr(o.rx._connected_rate,'exchange',1 if n<until['exchange'] else None))
+            if symbols>=.16:
+                end+=1;row=dict(end_interval=end,symbols=symbols*24000/7,path_cost_per_symbol=.1,
+                                decision_nmse=10**(-(line+draw.uniform(-1,1))/10),decision_ceiling=.05)
+                symbols=0.;each(lambda o:o.monitor.windows.append(dict(row)))
+            owner=pairs[0][0]
+            if owner.pending and owner.pending[-1]['origin']=='automatic':
+                finish_at=finish_at or n+draw.randrange(20,60)
+                if n>=finish_at:
+                    finish_at=None;asked=owner.calls[-1][1].get('rates') or (28800,28800)
+                    each(lambda o:o.finish(*asked,status=draw_status))
+                    each(lambda o:setattr(o.monitor,'restores',0))
+            draw_status=draw.choice(('rate-exchanged','rate-exchanged','failed'))
+            for o,p in pairs:
+                p.tick(active=n>=until['active'],mode=mode if n<until['mode'] else 2,loaded=n%200<100,transport_ok=n>=until['transport'],now=now)
+            self.assertEqual(self.state(*pairs[0]),self.state(*pairs[1]),f'seed {seed}, look {n}')
+        self.assertEqual(pairs[1][1].short,0)
+        return pairs[0][1].short/ticks,len(pairs[0][0].calls)
+
+    def test_the_same_decisions_with_and_without(self):
+        played=[self.play(seed) for seed in range(12)]
+        self.assertGreater(sum(calls for _,calls in played),30,'rate changes were asked for')
+        self.assertGreater(sum(short for short,_ in played)/len(played),.25,'and many looks were short')
+
+    def test_an_engine_without_a_rate_to_look_after(self):
+        engine=NS();core=[None]
+        control=NS(engine=lambda:engine,core=lambda eng:core[0],pending=None)
+        policy=AutomaticRate(control)
+        with unittest.mock.patch.object(policy.net,'pause',wraps=policy.net.pause) as whole:
+            for n in range(5):policy.tick(active=True,now=.02*n)
+            self.assertEqual((whole.call_count,policy.reason),(1,'suspended'))
+            engine=NS()                                        # automode has gone on to another
+            policy.tick(active=True,now=.2)
+            self.assertEqual(whole.call_count,2)
 
 
 if __name__=='__main__':unittest.main()

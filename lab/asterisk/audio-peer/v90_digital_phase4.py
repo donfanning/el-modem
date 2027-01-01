@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+import dsp_native
 import v34_g711 as g711
 from v90_dil import g711_ucode_codewords
 
@@ -126,6 +127,20 @@ class _Gpc:
         return scrambled
 
 
+def v90_bits(bits: Sequence[int]) -> Sequence[int]:
+    """``bits`` as plain integers; ValueError where one is neither 0 nor 1."""
+    try:
+        plain = bytes(bits) if type(bits) in (bytes, list, tuple) else b"?"
+    except (TypeError, ValueError):
+        plain = b"?"
+    if not plain.translate(None, b"\0\1"):
+        return plain
+    bits = [int(bit) if bit in (0, 1) else 2 for bit in bits]
+    if bits and max(bits) > 1:
+        raise ValueError("V.90 encoder input must contain only bits")
+    return bits
+
+
 @dataclass(frozen=True)
 class _ShapeFrame:
     """Mapped frame data retained until its negotiated look-ahead is known."""
@@ -195,6 +210,9 @@ class V90DigitalPhase4Encoder:
         self.shape_filter_state = (0.0, 0.0, 0.0)
         self._pending_bits: list[int] = []
         self._shape_pipeline: list[_ShapeFrame] = []
+        native = None if self.sr else dsp_native.module("V92_NATIVE", "V90Frames")
+        self._native = None if native is None else native.V90Frames(
+            [[int(self.ucode_octets[point]) for point in points] for points in self.code_sets], self.k)
 
     def reset(self) -> None:
         """Reset mapper memories for a new V.90 training/data block."""
@@ -371,12 +389,16 @@ class V90DigitalPhase4Encoder:
         inserting non-standard padding. Use :meth:`reset` at a standard-defined
         block reset.
         """
-        if any(bit not in (0, 1) for bit in bits):
-            raise ValueError("V.90 encoder input must contain only bits")
-        self._pending_bits.extend(int(bit) for bit in bits)
+        bits = v90_bits(bits)
+        self._pending_bits.extend(bits)
         frame_bits = self.s + self.k
         complete = len(self._pending_bits) // frame_bits
         count = complete * frame_bits
+        if self._native is not None and count:
+            encoded, self.gpc.state, self.previous_sign5 = self._native.encode(
+                bytes(self._pending_bits[:count]), self.gpc.state, self.previous_sign5)
+            del self._pending_bits[:count]
+            return encoded
         encoded = bytearray()
         for offset in range(0, count, frame_bits):
             frame = self._pending_bits[offset:offset + frame_bits]

@@ -97,6 +97,9 @@ def in_dialog_request(remote_target: str, routes: tuple[str, ...]) -> tuple[str,
     return remote_target, "".join(f"Route: <{uri}>\r\n" for uri in routes)
 
 
+ALLOWED_METHODS = "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS"
+
+
 @dataclass
 class SipInvite:
     source: tuple[str, int]
@@ -118,6 +121,7 @@ class SipInvite:
     final: str = ""                                      # the refusal it got: a repeated INVITE gets it again
     remote_cseq: int = 0                                 # the highest CSeq the far end used in this dialog
     ended_by: tuple = ()                                 # the far end's BYE transaction; a repeat gets 200 again
+    refreshes: "SipInvite | None" = None                 # a repeated INVITE inside this call, accepted
     forget_at: float = 0.0                               # until then a late message still finds the ended call
 
     def __post_init__(self) -> None:
@@ -214,6 +218,20 @@ def parse_remote_audio(body: str) -> tuple[tuple[str, int] | None, tuple[str, ..
         if codec is not None and codec not in codecs:
             codecs.append(codec)
     return remote, tuple(codecs)
+
+
+def keeps_media(body: str, remote: tuple[str, int] | None, codec: str | None) -> bool:
+    """Whether the SDP of a request inside a call leaves the media as it is, so that it can be accepted.
+
+    That is what a session timer sends (RFC 4028 7.4): the same address and codec again. A hold, another address, a
+    further stream or a switch to T.38 fax is a change. So may be a request without SDP: it asks for our offer, and
+    only its ACK says where the audio goes then, when it is too late to refuse."""
+    lines = [line.strip() for line in body.splitlines()]
+    if (sum(line.startswith("m=") for line in lines) != 1
+            or any(line in ("a=sendonly", "a=recvonly", "a=inactive") for line in lines)):
+        return False
+    address, codecs = parse_remote_audio(body)
+    return address is not None and address == remote and codec in codecs
 
 
 def parse_remote_rtp(body: str) -> tuple[str, int] | None:
@@ -381,6 +399,10 @@ class SipIncomingCallServer:
                     # forget the call. Keeping it made auto-answer answer it again
                     # on every ring, forever, and the modem was busy for everyone.
                     self._unacked = [i for i in self._unacked if i is not invite]
+                    if invite.refreshes is not None:    # nothing in the call depends on it: the call goes on
+                        self._end(invite)
+                        _sip_trace("ack_timeout", source=f"{invite.source[0]}:{invite.source[1]}")
+                        continue
                     on_the_line = self._invite is invite
                     self._end(invite)
                     self._send_bye(invite)
@@ -438,6 +460,7 @@ class SipIncomingCallServer:
         """The call is over: take it off the line, and know it for as long as its messages can still arrive."""
         if self._invite is invite:
             self._invite = None
+        self._unacked = [i for i in self._unacked if i.refreshes is not invite]
         if not any(ended is invite for ended in self._ended):
             invite.forget_at = time.monotonic() + self.transaction_timeout_s
             self._ended.append(invite)
@@ -558,8 +581,19 @@ class SipIncomingCallServer:
             self._handle_cancel(headers, source)
         elif method == "BYE":
             self._handle_bye(headers, source)
+        elif method == "OPTIONS":
+            self._handle_options(headers, source)
         else:
-            self._send_stateless(source, headers, "405 Method Not Allowed")
+            self._send_stateless(source, headers, "405 Method Not Allowed", extra=(ALLOWED_METHODS,))
+
+    def _handle_options(self, headers: dict[str, str], source: tuple[str, int]) -> None:
+        """Is this modem, or this call, still there? A repeated question gets the same answer."""
+        with self._lock:
+            invite = next((i for i in self._calls() if self._in_dialog(i, headers)), None)
+        if header_tag(headers.get("to", "")) and (invite is None or invite is not self._invite):
+            self._send_stateless(source, headers, "481 Call/Transaction Does Not Exist")
+        else:
+            self._send_stateless(source, headers, "200 OK", invite, (ALLOWED_METHODS, "Accept: application/sdp"))
 
     def _emit_periodic_ring(self) -> None:
         now = time.monotonic()
@@ -598,7 +632,7 @@ class SipIncomingCallServer:
                 return
             temporary = SipInvite(source, headers, request_uri, body)
             if header_tag(headers.get("to", "")):       # inside a dialog: never a new call
-                self._refuse_reinvite(temporary)
+                self._handle_reinvite(temporary)
                 return
             current = self._invite
             if current is not None or self._closing or (self.busy is not None and self.busy()):
@@ -620,10 +654,10 @@ class SipIncomingCallServer:
             if self._invite is invite and not invite.answered and not invite.cancelled:
                 self._send_logged(invite, "180 Ringing")
 
-    def _refuse_reinvite(self, request: SipInvite) -> None:
-        """A change to a call that is up (hold, another media address, a session timer) is not supported.
-
-        488 leaves the call as it is (RFC 3261 14.2). The caller holds the lock."""
+    def _handle_reinvite(self, request: SipInvite) -> None:
+        """An INVITE inside a call that is up. One that leaves the media as it is (a session timer asking whether the
+        call still stands) is accepted; a change (hold, another media address) is not supported, and 488 leaves the
+        call as it is (RFC 3261 14.2). The caller holds the lock."""
         invite = next((i for i in self._calls() if self._in_dialog(i, request.headers)), None)
         if invite is None or invite is not self._invite:
             status = "481 Call/Transaction Does Not Exist"
@@ -631,8 +665,23 @@ class SipIncomingCallServer:
             status = "500 Server Internal Error"        # 12.2.2: older than what this dialog has seen
         else:
             invite.remote_cseq = request.remote_cseq
+            if invite.answered and keeps_media(request.body, parse_remote_rtp(invite.body), invite.negotiated_codec):
+                self._accept(request, invite)
+                return
             status = "488 Not Acceptable Here"
         self._refuse(request, status)
+
+    def _accept(self, request: SipInvite, invite: SipInvite) -> None:
+        """Say 200 OK to a repeated INVITE of a call; _run_timers resends it until its ACK. The caller holds the lock."""
+        now = time.monotonic()
+        if contact_uri(request.headers):                # our BYE goes to the latest one (12.2.2)
+            invite.headers["contact"] = f"<{contact_uri(request.headers)}>"
+        request.answered, request.refreshes = True, invite
+        request.answer_sdp = self._answer_sdp(invite.negotiated_codec)
+        request.resend_interval = self.resend_s
+        request.resend_at, request.ack_deadline = now + self.resend_s, now + self.transaction_timeout_s
+        self._unacked.append(request)
+        self._send_logged(request, "200 OK", request.answer_sdp)
 
     def _handle_ack(self, headers: dict[str, str]) -> None:
         with self._lock:
@@ -647,7 +696,9 @@ class SipIncomingCallServer:
                 return
             self._unacked = [i for i in self._unacked if i is not invite]
             confirmed = invite.on_confirmed
-            if invite.hung_up:
+            if invite.refreshes is not None:
+                self._end(invite)                       # a late copy of it is still known
+            elif invite.hung_up:
                 self._end(invite)
                 self._send_bye(invite)
                 confirmed = None
@@ -692,7 +743,7 @@ class SipIncomingCallServer:
             self.on_hangup()
 
     def _send_stateless(self, source: tuple[str, int], headers: dict[str, str], status: str,
-                        invite: SipInvite | None = None) -> None:
+                        invite: SipInvite | None = None, extra: tuple[str, ...] = ()) -> None:
         """Answer a request that is not an INVITE. ``invite``: the call it belongs to, whose tag the answer carries."""
         if self._socket is None:
             return
@@ -706,6 +757,7 @@ class SipIncomingCallServer:
             f"To: {to_value}",
             f"Call-ID: {headers.get('call-id', '')}",
             f"CSeq: {headers.get('cseq', '')}",
+            *extra,
             "Content-Length: 0",
             "",
             "",

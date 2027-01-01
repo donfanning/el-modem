@@ -15,8 +15,10 @@ from types import SimpleNamespace
 
 import numpy as np
 
+import dsp_native
 import v34_datarx
 import v34_evidence
+import v34_native
 import v34_negotiation
 import v34_receive
 import v34_rx
@@ -34,38 +36,78 @@ class KnownSignalEcho:
     The error of symbol k is e = y - d with y = exp(-j phase) sum_j h_j z(p_j); its gradient with respect to the
     receive samples puts conj(e) exp(-j phase) h_j at p_j, mixed back up to the line."""
     BATCH = 128                              # symbols per correlation (about 40 ms)
+    SOME = 4                                 # one batch in so many, where no echo has been found
+    RISEN = 1.5                              # times the error's usual power: more than a batch's own scatter (9 %)
 
     def __init__(self, canceller, eq, source):
         self.ec, self.eq, self.source = canceller, eq, source
-        self.rows = []
+        self._held, self.count, self._turns = np.empty((self.BATCH, 4)), 0, None
         self.generation = canceller.moves, canceller.trainings, canceller.bypass
+        self._left = 0                       # batches until the next that is heard
+
+    @property
+    def rows(self):
+        """Of each symbol since the last correlation: where it was read, the carrier phase and its error."""
+        return self._held[:self.count]
 
     @classmethod
     def attach(cls, engine, eq, source):
         """Start afresh on this equalizer: the evidence kept is in the units of its taps, which B1 rescales."""
         canceller = getattr(engine, '_ec', None)
-        if canceller is None or not canceller.enabled:
+        if canceller is None or not canceller.enabled and canceller.learner is None:
             eq.residual_tap = None
             return
         canceller._known.clear()
+        if canceller.learner is not None:
+            canceller.learner.clear()
         eq.residual_tap = cls(canceller, eq, source)
 
     def before(self):
         eq, generation = self.eq, (self.ec.moves, self.ec.trainings, self.ec.bypass)
         if generation != self.generation:        # the estimate was moved, refitted or bypassed
             self.generation = generation
-            self.rows = []
+            self.count = 0
             self.ec._known.clear()
-        if not self.rows:
+            if self.ec.learner is not None:
+                self.ec.learner.clear()
+        if not self.count:
             self.h = eq.h.copy()
         self.state = eq.R.lag + (eq.R.LEAD + eq.k + eq.R.delay) * eq.R.spl + eq.dt, eq.phase
 
     def after(self, error):
-        self.rows.append((*self.state, error))
-        if len(self.rows) < self.BATCH:
+        self._held[self.count] = *self.state, error.real, error.imag
+        self.count += 1
+        return self._correlate() if self.count >= self.BATCH else 0
+
+    def after_run(self, rows):
+        """``before`` and ``after`` for many symbols, no more than there is room for: what ``rows`` has of each."""
+        self._held[self.count:self.count + len(rows)] = rows
+        self.count += len(rows)
+        return self._correlate() if self.count >= self.BATCH else 0
+
+    def _passed_over(self, rows) -> bool:
+        """Whether this batch can go unheard: there is no echo to follow, ten seconds of batches have shown none, and the
+        error is what it was. One that comes later raises it, and then every batch counts again."""
+        learner = self.ec.learner
+        if learner is None or self.ec.enabled or not learner.searched:
+            return False
+        error = rows[:, 2:]
+        if np.vdot(error, error) * learner.symbols > self.RISEN * len(rows) * learner.power:
+            learner.searched = False
+            return False
+        self._left = (self._left or self.SOME) - 1
+        return self._left > 0
+
+    def _correlate(self):
+        rows, self.count = self.rows, 0
+        if self._passed_over(rows):
             return 0
-        center, phase, error = (np.array(v) for v in zip(*self.rows))
-        self.rows = []
+        fc = self.eq.R.fc
+        native = dsp_native.module('V34_NATIVE', 'v34_error_wave')
+        if native is not None:
+            first, wave, power = native.v34_error_wave(rows, self.eq._offs, self.h, 2 * math.pi * fc / tx.FS)
+            return self._found(wave, first + self.source, len(rows), power)
+        center, phase, error = rows[:, 0], rows[:, 1], rows[:, 2] + 1j * rows[:, 3]
         position = (center[:, None] + self.eq._offs).ravel()
         weight = ((error.conj() * np.exp(-1j * phase))[:, None] * self.h).ravel()
         index = np.floor(position).astype(np.int64)
@@ -75,8 +117,27 @@ class KnownSignalEcho:
         total = np.zeros(length, complex)
         for at, w in ((index - first, weight * (1 - part)), (index - first + 1, weight * part)):
             total += np.bincount(at, w.real, length) + 1j * np.bincount(at, w.imag, length)
-        total *= np.exp(-2j * math.pi * self.eq.R.fc * (np.arange(length) + first) / tx.FS)
-        return self.ec.track_known(total.real, first + self.source)
+        total *= np.exp(-2j * math.pi * fc * (np.arange(length) + first) / tx.FS)
+        return self._found(total.real, first + self.source, len(rows), float(np.sum(abs(error) ** 2)))
+
+    def _found(self, wave, first, symbols, power):
+        if self.ec.learner is None:
+            return self.ec.track_known(wave, first)
+        shift = self.ec.track_known(wave, first, symbols, self._response)
+        if not shift:
+            self.ec.learn(wave, first, power, symbols, self._response)
+        return shift
+
+    def _response(self):
+        """The power with which the equalizer passes each frequency of the line on (half a spectrum of the learner's)."""
+        size, offs, spacing = self.ec.learner.SIZE, self.eq._offs, self.eq.R.spl / 2
+        native = dsp_native.module('V34_NATIVE', 'v34_passed')
+        if native is not None:                                        # where the taps begin makes no difference
+            return native.v34_passed(self.h, spacing, self.eq.R.fc / tx.FS, size)
+        f = np.arange(size // 2 + 1) / size - self.eq.R.fc / tx.FS
+        if self._turns is None or self._turns[0] != spacing:
+            self._turns = spacing, np.exp(2j * math.pi * np.outer(f, offs))
+        return abs(self._turns[1] @ self.h) ** 2
 
 
 class DataMeasure:
@@ -108,6 +169,7 @@ def receive_ceiling(engine, offered):
 
 class ConnectedRate:
     LOOKAHEAD = 160
+    _no_s = 0, None                             # how much audio is known to hold no S, and on what line (_boundary)
 
     def __init__(self, engine, role):
         self.engine, self.role = engine, role
@@ -172,11 +234,14 @@ class ConnectedRate:
             local['mask'] &= v34_negotiation.offer(max(call_rate, answer_rate))['mask']
         peer = e.mp_ans if self.role == 'call' else e.mp_call
         p = e.negotiated
+        local = v34_negotiation.at_symbol_rates(local, *((p.tx.baud, p.rx.baud) if self.role == 'call'
+                                                         else (p.rx.baud, p.tx.baud)))
         self.exchange = RateExchange(local, peer, role=self.role, initiating=initiating,
             tx_baud=p.tx.baud, rx_baud=p.rx.baud, tx_carrier=p.tx.carrier,
             rx_carrier=p.rx.carrier, rtd=(e.rtd_samples or 0) / tx.FS,
             cme=bool((getattr(e, 'info0a' if self.role == 'call' else 'info0c', None) or {}).get('cme')))
-        self._before = getattr(e, '_data_measure', None), getattr(e, 'rx_t', 0)
+        self.began = getattr(e, 'rx_t', 0)
+        self._before = getattr(e, '_data_measure', None), self.began
         bridge = RateQamBridge(e._qam, self.exchange, self._fill_data)
         e._src = bridge
         e._queue = []
@@ -255,12 +320,19 @@ class ConnectedRate:
 
     def _boundary(self):
         e, eq = self.engine, self.eq
+        update_data_baseband(e, eq.R, self.source)
+        # Where the last look found no S, only what has come since can hold one: looked at alone first.
+        line = eq.R.fc, eq.R.baud, getattr(getattr(e, '_ec', None), 'moves', 0)
+        seen, known = self._no_s
+        if known == line and v34_rx.no_s_since(eq.R, seen - self.source - getattr(eq.R, '_bb_origin', 0)):
+            self._no_s = e.rx_t, line
+            return None
         origin = getattr(e, '_rx_origin', 0)
         lo = max(origin, e.rx_t - 800)
         result = v34_rx.detect_s_flip(e._rx[lo-origin:], eq.R.fc, eq.R.baud)
+        self._no_s = (e.rx_t, line) if result is None else (0, None)
         if result is None or result[0] != 'flip':
             return None
-        update_data_baseband(e, eq.R, self.source)
         base = eq.R.lag + (eq.R.LEAD + eq.R.delay) * eq.R.spl
         estimate = round((lo + result[1] - self.source - base - eq.dt) / eq.R.spl)
         template = np.r_[tx.s_signal(16), tx.s_signal(16, True)]
@@ -367,6 +439,20 @@ class ConnectedRate:
         the audio reached the far end 50 ms later from then on; it lost our signal in mid exchange and retrained."""
         return getattr(self.engine, '_tx_lock', None) or nullcontext()
 
+    def _mp_symbol(self, y) -> bool:
+        """The next symbol of the far end's MP. True when it was the last one: E has ended, or the exchange has."""
+        rotation = tx.rotation_of(v34_rx.decide4(y))
+        with self._shared():
+            events = self.exchange.feed_rotation(rotation)
+        self.mp_spans.extend(dict(start_bit=event['start'], end_bit=event['end'], fields=event['mp'])
+            for event in events if event['kind'] == 'mp')
+        if not getattr(self, '_peer_mp_logged', True):
+            first = next((event['mp'] for event in events if event['kind'] == 'mp'), None)
+            if first is not None:
+                self._peer_mp_logged = True
+                self.engine._ev(f'connected rate peer MP: {first}')
+        return bool(self.exchange.failed or self.exchange.peer_e)
+
     def poll(self):
         """Receive what has arrived. True while the exchange has the receiver."""
         e, eq = self.engine, self.eq
@@ -396,17 +482,8 @@ class ConnectedRate:
             cap = self._capture()
             with cap.phase('phase4') if cap is not None else nullcontext():
                 while eq.k < eq.available():
-                    y = eq.step(decide=v34_rx.decide4)
-                    rotation = tx.rotation_of(v34_rx.decide4(y))
-                    with self._shared():
-                        events = self.exchange.feed_rotation(rotation)
-                    self.mp_spans.extend(dict(start_bit=event['start'], end_bit=event['end'], fields=event['mp'])
-                        for event in events if event['kind'] == 'mp')
-                    if not getattr(self, '_peer_mp_logged', True):
-                        first = next((event['mp'] for event in events if event['kind'] == 'mp'), None)
-                        if first is not None:
-                            self._peer_mp_logged = True
-                            e._ev(f'connected rate peer MP: {first}')
+                    if not v34_native.symbols(eq, v34_rx.decide4, eq.available(), self._mp_symbol):
+                        self._mp_symbol(eq.step(decide=v34_rx.decide4))
                     if self.exchange.failed:
                         return self._failed(self.exchange.failed)
                     if self.exchange.peer_e:
@@ -467,6 +544,63 @@ class ConnectedRate:
         if self.phase == 'mp':
             trim_data_pcm(e, eq, self.source, tracking=True)
         return self.phase not in ('idle', 'await_s', 'drain')
+
+
+# A far end that gave up on us this soon after a round trip had passed cannot have heard our answer in time.
+ANSWER_TOO_LATE = .75
+RETRAIN_TONE_SECONDS = .08        # how much of its tone both roles hear before they call it a retrain
+
+
+def nothing_but_data(engine) -> bool:
+    """Whether the engine sends data and nothing waits for its moment."""
+    rate = getattr(engine, '_connected_rate', None)
+    return (engine.stage == 'data' and not (engine._actions or engine._queue)
+            and (rate is None or rate.exchange is None and rate.phase == 'idle'))
+
+
+def hears_only_data(engine) -> bool:
+    """Whether what the engine hears is data and nothing else, as far as its looks at whole packets can tell: the far
+    end's signal is there, and no tone may be the beginning of a retrain. Those looks stay as close as packets are."""
+    watch = getattr(engine, '_carrier_watch', None)
+    return (nothing_but_data(engine) and engine._rx_state is not None and engine._freeze is None
+            and (watch is None or not watch.below) and not getattr(engine, '_tone_a_run', 0))
+
+
+def transmit_offer_after(engine, role):
+    """The far end asked for a rate change and began a retrain in the middle of it: the transmit rate to offer in that
+    retrain, in units of 2400 bit/s, or None to offer what we always do.
+
+    TuxedoCat (2026-12-31) waits 1.4 s for our S; V.34 11.6.2.1 has it wait 2.5 s and two round trips. Over a round trip
+    of 1.3 s our S comes too late, however fast we answer. After every retrain it saw us offer more than it had chosen,
+    asked for that 10 s later and retrained again: 14 s without data of every 25. So the retrain offers no more than
+    the lower of what we send at and what it asked for, and leaves it nothing to ask. Offering more again is up to us
+    (v34_auto_rate): when we ask, it does not have to wait."""
+    live = getattr(engine, '_connected_rate', None)
+    exchange = getattr(live, 'exchange', None)
+    if exchange is None or exchange.initiating or exchange.cleardown:
+        return None
+    waited = (engine.rx_t - live.began) / tx.FS - RETRAIN_TONE_SECONDS
+    if waited <= 0 or (engine.rtd_samples or 0) / tx.FS < ANSWER_TOO_LATE * waited:
+        return None                             # it had our answer, or could have: something else went wrong
+    units = engine.data_rate // 2400            # not negotiated: that is the new rate from the far end's E on
+    asked = (exchange.peer or {}).get('max_c2a' if role == 'call' else 'max_a2c')
+    units = min(units, asked) if asked else units
+    engine._ev(f"the far end's rate change ended in a retrain before our answer could reach it (round trip "
+               f"{engine.rtd_samples / tx.FS:.2f} s, it waited {waited:.2f} s): offering to send at {units * 2400} bit/s")
+    return units
+
+
+def limit_transmit_offer(engine, role, units):
+    """The offer of the retrain that begins, with our transmit rate held to ``units``."""
+    key = 'max_c2a' if role == 'call' else 'max_a2c'
+    offer = dict(v34_negotiation.current_offer(engine))
+    offer[key] = min(offer[key], units)
+    engine._retrain_local_mp = engine._rate_local_mp = offer
+
+
+def offers_more_than(engine, role, units):
+    """Whether the exchange just completed offered the far end more than ``units``."""
+    return engine._connected_rate.completed[-1]['local_mp']['max_c2a' if role == 'call' else 'max_a2c'] > units
 
 
 def controller(engine, role):

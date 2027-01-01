@@ -86,12 +86,14 @@ class AutomaticRate:
         self._steady = 0.                   # seconds without a poor window
         self._verify = None                 # the question to the far end after a restore: _far_end_lost
         self._wait_until = None             # when this disturbance's wait for the echo search ends: _echo_wait
+        self._offer_wait = self.config.up_backoff_seconds   # steady time before the far end is offered more again: _offer_again
         self.net = NetRate()
         self._readings = deque(maxlen=NOISE_WINDOWS[1])     # line NMSE of the last windows at this rate
         self._noise = False                 # the line is noisy enough for the losses at this rate: _losses_cost
         self._requested_at = None
         self._now = 0.
         self._held = lambda: self._now < self.next_up       # asked by v34_rate_live, for an exchange the far end starts
+        self._settled = None                # what the last look saw, if the next one can only find the same: _nothing_new
 
     def _receiver_restored(self, now, quality, counters, link):
         """The receiver was put back to its state from before an echo step: judge the line by what it does from here,
@@ -233,7 +235,11 @@ class AutomaticRate:
         return ladder is None or ladder.retrain_left
 
     def _may_step_up(self, engine):
-        """Whether a step up may be tried: only if B1 can be expected to carry one, and it may fail."""
+        """Whether a step up may be tried: only if B1 can be expected to carry one, and it may fail. Not while V.42 is
+        still being set up: an exchange stops data for seconds, and the far end's detection timer (T400, 750 ms) does
+        not wait for it. A far end can give V.42 up over that."""
+        if getattr(engine, 'v42_mode', None) == 'detect':
+            return False
         if self.up_supports is not None and self.up_supports < engine.rx_bit_rate + 2400:
             return False
         return self._retrain_left(engine)
@@ -384,10 +390,56 @@ class AutomaticRate:
         self._requested_at=now if accepted else None
         return accepted
 
+    def _offer_again(self, now, eng, core):
+        """The last retrain held our transmit offer down, as the far end asks for rate changes and gives up before our
+        answer can reach it (v34_rate_live.transmit_offer_after). Once the line has held, ask ourselves and offer all
+        we can send: its answer says what it wants. Each time half as often, as it may end the same way."""
+        if (getattr(eng, '_tx_offer_limit', None) is None or now < self.next_action or self._steady < self._offer_wait
+                or not core.negotiated.asymmetric or not self._retrain_left(eng)
+                or getattr(eng, 'v42_mode', None) in ('detect', 'recovering')):
+            return False
+        caller, p = hasattr(core, 'mp_ans'), core.negotiated.tx
+        own, peer = core._local_mp, (core.mp_ans if caller else core.mp_call) or {}
+        mask = own['mask'] & peer.get('mask', 0x3fff)
+        top = max((n for n in range(1, own['max_c2a' if caller else 'max_a2c'] + 1)
+                   if mask & (1 << (n - 1)) and supported(n * 2400, p.baud, peer.get('shaping', 0))), default=0) * 2400
+        if top <= max(eng.bit_rate, 2400 * eng._tx_offer_limit):        # only an offer above the limit can end it
+            return False
+        if not self._request(now, 5, 'offer the far end our full transmit rate again', (top, eng.rx_bit_rate)):
+            return False
+        self._offer_wait = min(600., 2 * self._offer_wait)
+        return True
+
     def _backoff(self, now, reason):
         self.next_up=now+self.up_backoff
         self._record(now,'up-backoff',seconds=self.up_backoff,reason=reason)
         self.up_backoff=min(600.,2*self.up_backoff)
+
+    def _nothing_new(self, active, mode, transport_ok):
+        """Whether a look now would find what the last one did, and that asked for nothing: the same engine in data
+        mode, no window finished, no frame damaged and no time running out. Most looks are like that, one for every
+        packet, and a whole one takes as long as the rest of the main loop's checks together."""
+        eng, core, was, *seen = self._settled
+        if mode != was or self.control.pending is not None or self.control.engine() is not eng:
+            return False
+        if core is None:
+            return self.control.core(eng) is None
+        quality, link, rate, guard, window, discarded, damaged = seen
+        if not (active and transport_ok and self.control.core(eng) is core
+                and (getattr(core, '_rx_state', None) or {}).get('quality') is quality
+                and quality.windows[-1] is window and quality.discarded_symbols == discarded
+                and getattr(quality, 'restores', 0) == self._restores and not quality.invalid_batches
+                and getattr(eng, '_v42', None) is link and link.stats.get('hdlc_bad', 0) == damaged
+                and getattr(core, '_connected_rate', None) is rate and getattr(rate, 'exchange', None) is None
+                and getattr(eng, 'connected', False) and not getattr(eng, '_retraining', False)
+                and getattr(getattr(getattr(core, '_p4rcv', None), 'eq', None), '_input_guard', None) is guard
+                and not getattr(guard, 'holding', False) and self._retrain_left(eng)):
+            return False
+        good = link.stats.get('hdlc_good', 0)
+        if good != self._crc[0]:                        # only counted, for when a window has finished
+            self._crc_pending[0] += max(0, good - self._crc[0])
+            self._crc = good, damaged
+        return True
 
     def tick(self, *, active, mode=2, loaded=False, transport_ok=True, now=None):
         """Called by the serial/receive owner, never by the TX thread.
@@ -397,6 +449,11 @@ class AutomaticRate:
         Return automatic completion only; leave host transactions to the DCE.
         """
         now=time.monotonic() if now is None else now
+        if self._settled is not None and self._nothing_new(active,mode,transport_ok):
+            self._now=now
+            self.net.idle(now)
+            return None
+        self._settled=None
         self.mode=mode;self._now=now
         core=self.control.core(self.control.engine())
         if core is not None:core._rate_held=self._held
@@ -453,6 +510,7 @@ class AutomaticRate:
                          and bool(getattr(guard,'holding',False) or not transport_ok or quality.invalid_batches))
             self._forget_measure(core,interrupted=interrupted)
             if interrupted:self._broken=quality
+            if core is None:self._settled=(eng,None,mode)       # not a V.34 engine: no rate to look after
             return None
         token=(id(core),id(quality))
         if token!=self.epoch:
@@ -496,9 +554,17 @@ class AutomaticRate:
         damaged=max(0,counters[1]-self._crc[1])
         self._crc=counters
         if self._losses_cost(now,eng,core,link,damaged):return None
-        fresh=[r for r in quality.windows if self.cursor is None or r['end_interval']>self.cursor]
+        fresh=[]
+        for row in reversed(quality.windows):                  # nearly always none is new
+            if self.cursor is not None and row['end_interval']<=self.cursor:break
+            fresh.insert(0,row)
         self._follow_verify(now,link)
-        if not fresh:return None
+        if not fresh:
+            if (quality.windows and link is not None and self.net.counting and not self.net.excess
+                    and self.trial_from is self._verify is self._wait_until is None):
+                self._settled=(eng,core,mode,quality,link,rate,guard,quality.windows[-1],quality.discarded_symbols,
+                               counters[1])
+            return None
         self.cursor=fresh[-1]['end_interval']
         if now<self.next_action:
             self._drop_verify()
@@ -600,6 +666,7 @@ class AutomaticRate:
                 prior=self.last_good
                 if self._request(now,5,'sustained clean interval',self._pair(core,eng,rx)):
                     self.trial_from=prior;self.trial_clean=0.
+        if self.trial_from is None and mode==2 and self.control.pending is None and self._offer_again(now,eng,core):return None
         if not waiting:self.reason='monitoring'
         return None
 

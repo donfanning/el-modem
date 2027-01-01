@@ -126,7 +126,7 @@ class GradientDerivativeTests(unittest.TestCase):
         eq = equalizer(False)
         eq.timing_mode = 'gradient'
         eq.window(eq.k)
-        self.assertEqual(eq._gradient_derivative(), self.central_difference(eq))
+        self.assertLess(abs(eq._gradient_derivative()-self.central_difference(eq)), 1e-12)
 
     def test_curvature_matches_numerical_second_derivative(self):
         from v34_rx import interp_pair

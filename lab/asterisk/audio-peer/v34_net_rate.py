@@ -43,6 +43,16 @@ class NetRate:
         self.pause()
         self.forgive()
 
+    @property
+    def counting(self):
+        return self._at is not None
+
+    def idle(self, now):
+        """look() where nothing was lost and nothing is owed: the time counts."""
+        if self._at is not None:
+            self.seconds += max(0., now - self._at)
+            self._at = now
+
     def pause(self):
         """No data mode: this time counts for nothing."""
         self._at = self._until = None

@@ -837,6 +837,9 @@ class PipeSerial:
 
     # ----- DriverSerial-compatible interface -----
 
+    def changes_wake(self):
+        return True                     # the reader thread wakes the loop for every frame of the driver
+
     def fds(self):
         return [self._wake_r]
 

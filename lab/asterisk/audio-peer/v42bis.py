@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import math
 
+import dsp_native
+
 ETM, FLUSH, STEPUP = 0, 1, 2                 # control codewords (§9.1, Table 2)
 ECM, EID, RESET = 0, 1, 2                    # transparent mode command codes
 N3 = 8                                       # character size
@@ -157,6 +159,10 @@ class Encoder:
         self.win_chars = 0                      # compressibility bookkeeping (§7.8)
         self.win_bits = 0
         self.out = bytearray()
+
+    @property
+    def c1(self) -> int:
+        return self.d.c1
 
     def request_reset(self) -> bytes:
         """Signal §7.8.3 RESET to the peer, then reinitialize this encoder."""
@@ -315,6 +321,10 @@ class Decoder:
         self.acc = 0
         self.nbits = 0
 
+    @property
+    def c1(self) -> int:
+        return self.d.c1
+
     def _escape_step(self, ch: int) -> None:
         if ch == self.escape:
             self.escape = (self.escape + ESC_STEP) & 0xFF
@@ -401,15 +411,33 @@ class Decoder:
                 self.c2 += 1
                 self.c3 *= 2
                 continue
-            if w == d.c1 or not d.in_use[w]:
+            if w == d.c1 or w >= d.n2 or not d.in_use[w]:
                 raise V42bisError(f"codeword {w} is empty or equals C1")
             s = d.string(w)
             if self.pending is not None:
                 d.add(self.pending, s[0])
+                if w == d.c1:                                    # its place was needed: the far end cannot have meant it
+                    raise V42bisError(f"codeword {w} is empty or equals C1")
             self.pending = w
             for ch in s:
                 self._escape_step(ch)
             out += s
+
+
+def encoder(n2: int, n7: int):
+    """An ``Encoder``, compiled with ``V42_NATIVE=1`` (v42bis.rs)."""
+    return _compiled("V42bisEncoder", Encoder, n2, n7)
+
+
+def decoder(n2: int, n7: int):
+    """A ``Decoder``, compiled with ``V42_NATIVE=1``."""
+    return _compiled("V42bisDecoder", Decoder, n2, n7)
+
+
+def _compiled(name: str, otherwise, n2: int, n7: int):
+    _validate_parameters(n2, n7)
+    native = dsp_native.module("V42_NATIVE", name)
+    return otherwise(n2, n7) if native is None else getattr(native, name)(n2, n7)
 
 
 class V42bis:

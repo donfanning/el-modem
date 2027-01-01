@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import dsp_native
 import v34_tx
 import math
 import os
-from collections import deque
 
 import numpy as np
 
 from v34_ans import V34Answerer
-from v42_layer import V42Layer, _Framer
+from v34_call import packets_of
+from v42_layer import PlainBits, V42Layer, _Framer
 from v34_retrain_budget import RetrainBudget, observe as observe_retrain_budget
 from call_ladder import ladder_of
+from v34_rate_live import hears_only_data, limit_transmit_offer, nothing_but_data, offers_more_than, transmit_offer_after
 
 FS = 8000
 SETUP_TIMEOUT = 90.0
@@ -20,6 +22,7 @@ SETUP_TIMEOUT = 90.0
 
 class V34AnswerModem(V42Layer):
     v42_physical_establishment_recovery = True
+    _tx_offer_limit = None                                  # units of 2400 bit/s: v34_rate_live.transmit_offer_after
     is_v32 = False
     is_v34 = True
 
@@ -57,6 +60,7 @@ class V34AnswerModem(V42Layer):
         ladder_of(self)                                  # step 4: every rung's limit and one history
         self._retraining = False
         self._retrain_t0 = 0
+        self._rates_apart = None                            # as in V34Modem
         self._tone_b_run = 0
         self.answerer = self._new_answerer()
         self._v8 = V8Negotiator(False, modulations=V8_MOD_V34, protocols=v8_protocols)
@@ -72,7 +76,7 @@ class V34AnswerModem(V42Layer):
         self._rx_media_deadline: float | None = None
         self._tx_media_deadline: float | None = None
         self._rx_power = 0.0
-        self._plain_bits: deque[int] = deque()
+        self._plain_bits = PlainBits()
         self._deframe = _Framer()
         self._rx_plain = bytearray()
         self._v42_setup()
@@ -106,12 +110,18 @@ class V34AnswerModem(V42Layer):
             answerer._local_mp["max_a2c"] = rate // 2400
         rates=getattr(self,'_rate_fallback_rates',None)
         if rates is not None:
-            from v34_negotiation import directional_offer
+            from v34_negotiation import directional_offer, symbol_rates_for
             answerer._retrain_local_mp = directional_offer(answerer._local_mp,'answer',rates)
             answerer._rate_local_mp = answerer._retrain_local_mp
+            answerer.symbol_rates = symbol_rates_for(answerer._retrain_local_mp['mask'], answerer.symbol_rates)
+        if self._tx_offer_limit is not None:
+            limit_transmit_offer(answerer, 'answer', self._tx_offer_limit)
+        if previous is not None:
+            self._rx_plain += self._plain_after_training(self._plain_bits, self._deframe)
         answerer.bit_source = self._bit_source
         answerer._batch_bit_source = (answerer.bit_source, self.v42_tx_bits)
         answerer.bit_sink = self._bit_sink
+        answerer._frames_sink = (answerer.bit_sink, self._frames_sink)
         from v34_receive_dsp import configured
         self.receive_dsp = configured(answerer)
         self._ev_seen = 0
@@ -119,7 +129,8 @@ class V34AnswerModem(V42Layer):
         attach(self, answerer, "answer")
         return answerer
 
-    def begin_v90_v34_fallback(self, info1d: dict, symbol_rate_index: int, round_trip_samples: int | None = None) -> None:
+    def begin_v90_v34_fallback(self, info1d: dict, symbol_rate_index: int, round_trip_samples: int | None = None,
+                               peer_info0: dict | None = None) -> None:
         """Start the V.34 answer Phase 3 selected by a V.90 INFO1a. ``round_trip_samples`` is the round trip V.90
         Phase 2 measured: this core runs no Phase 2 of its own, and its timers (11.4.1.2.2 bounds our phase-4 TRN to
         2000 ms plus the round trip) need it -- without it the bound was a bare 2 s, and Astound's phase-4 TRN, a
@@ -131,7 +142,9 @@ class V34AnswerModem(V42Layer):
         # INFO0c. Retrains only need to know capabilities were retained (they restart at tone A, 11.5.2), so mark
         # them as such; without it every retrain of a V.90 call that fell back to V.34 ended the call
         # ("retrain has no retained INFO0c capabilities", Astound over our SIP trunk 2026-11-24).
-        self.answerer.info0c = {"retained_from": "v90-phase2", "ack": 1}
+        # What V.90's INFO0d says about 1664-point constellations holds for them too.
+        self.answerer.info0c = {"retained_from": "v90-phase2", "ack": 1,
+                                **{k: v for k, v in (peer_info0 or {}).items() if k == "pts1664"}}
         self._phase = "p2"
         self.state = "listen"
 
@@ -166,7 +179,8 @@ class V34AnswerModem(V42Layer):
                 and not getattr(self.answerer, '_connected_rate_enabled', False))
                 or not self._caller_may_retrain()):
             return
-        self._tone_b_run = self._tone_b_run+len(x) if self._is_tone_b(x) else 0
+        for packet in packets_of(x):
+            self._tone_b_run = self._tone_b_run+len(packet) if self._is_tone_b(packet) else 0
         if self._tone_b_run < .080*FS:
             return
         # Keep the original ceiling and exchanged INFO0 capabilities. Replace
@@ -182,6 +196,9 @@ class V34AnswerModem(V42Layer):
         self._retrains += 1
         self._retrain_counts['peer_started'] += 1
         self._retraining, self._retrain_t0 = True, self._t
+        limit = transmit_offer_after(self.answerer, 'answer')
+        if limit is not None:
+            self._tx_offer_limit = limit
         self._tone_b_run = 0
         self._ev(f'caller initiated a retrain: answering it, retrain {self._retrain_budget.used}/{self.RETRAIN_MAX} (total {self._retrains})'
                  + (' (the V.42 link stays up)' if self.connected else ' (before the first connect)'))
@@ -201,8 +218,10 @@ class V34AnswerModem(V42Layer):
         from v34_evidence import emit
         emit(getattr(self, "answerer", self), "recovery-decision", initiator="local", condition=why, action="_b1_retrain")
         info0c = getattr(self.answerer, "info0c", None)
-        if info0c is None:
+        apart = getattr(self.answerer, "rates_apart", None)
+        if info0c is None or apart is not None and apart == self._rates_apart:
             return False
+        self._rates_apart = apart
         tx = getattr(self.answerer, "data_rate", None)
         rx = getattr(self.answerer, "rx_rate", None)
         q = getattr(self.answerer, "rx_qualification", None) or {}
@@ -306,8 +325,7 @@ class V34AnswerModem(V42Layer):
         return self._plain_bits.popleft() if self._plain_bits else 1
 
     def _plain_feed_bytes(self, data: bytes) -> None:
-        for value in data:
-            self._plain_bits.extend([0] + [(value >> i) & 1 for i in range(8)] + [1])
+        self._plain_bits.put(data)
 
     def _plain_feed_marks(self, n: int) -> None:
         self._plain_bits.extend([1] * n)
@@ -320,6 +338,9 @@ class V34AnswerModem(V42Layer):
 
     def _bit_sink(self, bits) -> None:
         self._rx_plain += self.v42_rx_bits(bits)
+
+    def _frames_sink(self, bits, ends) -> None:
+        self._rx_plain += self.v42_rx_groups(bits, ends)
 
     @property
     def training_restarts(self) -> int:
@@ -357,7 +378,27 @@ class V34AnswerModem(V42Layer):
         if self._tx_media_deadline is not None:
             self.answerer.set_tx_media_deadline(self._tx_media_deadline)
             self._tx_media_deadline = None
-        return np.clip(np.round(self.answerer.tx(count)), -32768, 32767).astype(int).tolist()
+        return np.minimum(np.maximum(np.rint(self.answerer.tx(count)), -32768), 32767).astype(int).tolist()
+
+    def tx_coded(self, count: int, alaw: bool) -> bytes | None:
+        """``tx_samples`` as G.711 codewords, made in one step. None, and nothing done, where that cannot be."""
+        native = dsp_native.module("G711_NATIVE", "g711_encode_signal")
+        if native is None or self._phase != "p2":
+            return None
+        self._t += count
+        if self._tx_media_deadline is not None:
+            self.answerer.set_tx_media_deadline(self._tx_media_deadline)
+            self._tx_media_deadline = None
+        return native.g711_encode_signal(np.ascontiguousarray(self.answerer.tx(count), dtype=float), alaw)
+
+    def sends_in_pairs(self) -> bool:
+        """Whether two packets may be made in one step: data of an established link, and no change of rate under way."""
+        return self._v42_steady is not None and self.state == "data" and not self._retraining and nothing_but_data(self.answerer)
+
+    def hears_in_pairs(self) -> bool:
+        """The same for two that were received."""
+        return (self._v42_steady is not None and self.state == "data" and not self._retraining and not self._tone_b_run
+                and hears_only_data(self.answerer))
 
     def set_tx_media_deadline(self, deadline: float) -> None:
         """Set the scheduled media time of the next transmit block."""
@@ -387,11 +428,14 @@ class V34AnswerModem(V42Layer):
         self._conceal_pending = 0
         if len(x) == 0:
             return b""
+        heard = x.astype(float)
         if self._caller_may_retrain():
-            self._watch_for_caller_retrain(x.astype(float))
+            self._watch_for_caller_retrain(heard)
         if self._phase == "failed":return b""
-        if self.receive_dsp is not None:x=self.receive_dsp.process(x)
-        self._rx_power = float(np.mean(x.astype(float) ** 2))
+        if self.receive_dsp is not None:
+            x, raw = self.receive_dsp.process(x), x
+            heard = heard if x is raw else x.astype(float)
+        self._rx_power = float(heard.dot(heard)) / len(heard)
         if self._phase == "v8":
             self._v8.rx(x.tolist())
             if self._v8.status == 2:
@@ -414,28 +458,32 @@ class V34AnswerModem(V42Layer):
             if self._rx_media_deadline is not None:
                 self.answerer.set_rx_media_deadline(self._rx_media_deadline)
                 self._rx_media_deadline = None
-            self.answerer.rx(x.astype(float))
+            self.answerer.rx(heard)
             self._sync_events()
             epoch = getattr(self.answerer, '_rate_epoch', 0)
             if epoch != getattr(self, '_rate_epoch_seen', 0):
                 self._rate_epoch_seen = epoch
+                if self._tx_offer_limit is not None and offers_more_than(self.answerer, 'answer', self._tx_offer_limit):
+                    self._tx_offer_limit = None
                 self.bit_rate, self.rx_bit_rate = self.answerer.data_rate, self.answerer.rx_rate
                 self.set_v42_rate(self.bit_rate)
                 self.v42_restart_establishment()
                 self._ev(f'connected rate changed: tx={self.bit_rate} rx={self.rx_bit_rate}')
             reason = getattr(self.answerer, '_rate_retrain_reason', None)
             if reason and getattr(self.answerer, '_rate_cleardown', False):
-                self._fail('far end cleared down the connection (V.34 11.7): ' + reason)
+                self._fail('far end cleared down the connection (V.34 11.7): ' + reason, kind='cleardown')
                 return b''
             if reason and not self._retraining:
                 self.request_retrain('connected rate failed: ' + reason)
                 return b''
             if self.state == "data" and not self._retraining:
-                if self.v42_recover_peer_left():
+                if self._v42_left_recovery is not None and self.v42_recover_peer_left():
                     return b''
-                if self.v42_recover_establishment():
+                if self._v42_establishment_request is not None and self.v42_recover_establishment():
                     return b''
                 lost = self.v42_receive_lost()
+                if not lost and self._retrain_budget.used < self._retrain_budget.limit:     # no reason to end the call
+                    lost = self.v42_unheard()
                 if lost:
                     self.request_retrain(lost)
                     return b""
@@ -446,17 +494,18 @@ class V34AnswerModem(V42Layer):
             if getattr(self.answerer, "failed_reason", None):
                 if getattr(self.answerer, "b1_failed", False) and self._b1_retrain(self.answerer.failed_reason):
                     return b""
-                self._fail(self.answerer.failed_reason)
+                self._fail(self.answerer.failed_reason, kind=getattr(self.answerer, "failure_kind", None))
                 return b""
             if self._retraining:
                 if self.answerer.stage == "data" and self.answerer._rx_state is not None:
                     self._retraining = False
+                    self._rates_apart = None
                     self._retrain_counts['completed'] += 1
                     self._retrain_done_t = self._t
                     self.bit_rate = self.answerer.data_rate
                     self.rx_bit_rate = self.answerer.rx_rate
                     self.set_v42_rate(self.bit_rate)
-                    self.v42_restart_establishment()
+                    self.v42_restart_establishment(trained=True)
                     self._ev(f"retrain complete: data mode again at {self.bit_rate} bit/s")
                 elif (self._t-self._retrain_t0)/self.fs > self.RETRAIN_TIMEOUT:
                     self._fail(f"retrain did not reach data mode within {self.RETRAIN_TIMEOUT:g} s")
@@ -473,7 +522,8 @@ class V34AnswerModem(V42Layer):
         observe_retrain_budget(self, self.answerer, len(x), out, concealed=bool(concealed))
         return out
 
-    def _fail(self, why: str) -> None:
+    def _fail(self, why: str, kind: str | None = None) -> None:
+        self.failure_kind = kind
         if self._v42_establishment_request is not None:
             self.v42_mode = 'lost'
         self._ladder.clear_down(why, t=self._t / self.fs)

@@ -21,10 +21,12 @@ V.34 trellis tables are shared with ``v34_data``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from math import prod
 
 import numpy as np
 
+import dsp_native
 from v34_data import TABLE13, convolutional_encoder, subset_label
 
 INTERVALS = 12
@@ -66,7 +68,7 @@ class PcmUpstreamProfile:
         if not 1 <= len(self.constellations) <= 6:
             raise ValueError("one to six constellation sets")
         for levels in self.constellations:
-            if not levels or any(b <= a for a, b in zip(levels, levels[1:])) or levels[0] <= 0:
+            if not levels or not np.isfinite(levels).all() or any(b <= a for a, b in zip(levels, levels[1:])) or levels[0] <= 0:
                 raise ValueError("constellation levels must be positive and ascending")
         if any(not 0 <= s < len(self.constellations) for s in self.interval_set):
             raise ValueError("interval refers to a missing constellation set")
@@ -130,13 +132,41 @@ def modulus_decode(ks, moduli, total, sign_state: int, count: int):
     sign = 1 if 2 * r > total - 1 else 0
     if r >> count:
         raise ValueError("received value exceeds the negotiated rate")
-    return [(r >> i) & 1 for i in range(count)], sign ^ sign_state
+    return list(f"{r:0{count}b}"[::-1].encode().translate(_DIGITS)[:count]), sign ^ sign_state
+
+
+_DIGITS = bytes(code & 1 for code in range(256))          # "0" and "1" to 0 and 1
+# By the last two bits of four points: the label the trellis encoder takes.
+_LABELS = [[subset_label(complex(2 * a + 1, 2 * b + 1)) for b in range(4)] for a in range(4)]
 
 
 def _trellis_step(conv, etas) -> None:
-    s0 = subset_label(complex(2 * etas[0] + 1, 2 * etas[1] + 1))
-    s1 = subset_label(complex(2 * etas[2] + 1, 2 * etas[3] + 1))
-    conv.step(TABLE13[s0][s1])
+    a, b, c, d = etas
+    conv.step(TABLE13[_LABELS[a & 3][b & 3]][_LABELS[c & 3][d & 3]])
+
+
+@lru_cache(maxsize=3)
+def trellis_next(selection: int) -> np.ndarray:
+    """[state, first label, second label]: the state after them. Bit i of a state is delay i; the last is Y0."""
+    delays = len(convolutional_encoder(selection).d)
+    states = np.arange(1 << delays)[:, None, None]
+    conv = convolutional_encoder(selection)
+    conv.d = [(states >> i) & 1 for i in range(delays)]
+    conv.step(np.array([[TABLE13[a][b] for b in range(8)] for a in range(8)])[None])                       # every state with every pair of labels at once
+    after = np.zeros((1 << delays, 8, 8), dtype=np.uint8)
+    for i, bit in enumerate(conv.d):
+        after |= (np.broadcast_to(bit, after.shape) << i).astype(np.uint8)
+    after.setflags(write=False)
+    return after
+
+
+def _against(past, taps) -> float:
+    """The taps times what came before, newest first. One plain addition after another, as the compiled encoder does:
+    from Python 3.12 on ``sum`` rounds differently."""
+    total = 0.0
+    for value, tap in zip(reversed(past), taps):
+        total += value * tap
+    return total
 
 
 class PcmUpstreamTransmitter:
@@ -166,6 +196,14 @@ class PcmUpstreamTransmitter:
             gaps = np.diff(signed)
             self._half.append(np.minimum(np.append(gaps, np.inf), np.insert(gaps, 0, np.inf)) / 2)
 
+        native = None if record or landing is not None else dsp_native.module("V92_NATIVE", "V92Upstream")
+        self._native = None if native is None else native.V92Upstream(
+            [[-v for v in reversed(levels)] + list(levels) for levels in profile.constellations],
+            list(profile.interval_set), [int(m) for m in profile.moduli], profile.bits_per_frame, profile.gain,
+            [list(taps) for taps in (profile.precoder_z1, profile.precoder_p1, z2, profile.prefilter_p2)],
+            [label for row in _LABELS for label in row],
+            trellis_next(profile.trellis).tobytes())
+
     def _candidates(self, interval: int, k_value: int, parity_source: list[int]):
         profile = self.profile
         n = len(profile.constellations[profile.interval_set[interval]])
@@ -187,8 +225,7 @@ class PcmUpstreamTransmitter:
     def _precode(self, u: float) -> float:
         p = self.profile
         # zip stops at the shorter of coefficients and history, which is the "only once k samples exist" rule.
-        x = u + sum(h * c for h, c in zip(reversed(self._u), p.precoder_z1))
-        return x + sum(h * c for h, c in zip(reversed(self._x), p.precoder_p1))
+        return u + _against(self._u, p.precoder_z1) + _against(self._x, p.precoder_p1)
 
     def _lands_badly(self, interval: int, eta: int, x: float) -> bool:
         """Whether x, once out of the prefilter, is predicted to land too far from its point on the far side.
@@ -212,8 +249,19 @@ class PcmUpstreamTransmitter:
     def _prefilter(self, x: float) -> float:
         p = self.profile
         v = x * p.prefilter_z2[0] if p.prefilter_z2 else 0.0
-        v += sum(h * c for h, c in zip(reversed(self._x), p.prefilter_z2[1:]))
-        return v + sum(h * c for h, c in zip(reversed(self._v), p.prefilter_p2))
+        return v + _against(self._x, p.prefilter_z2[1:]) + _against(self._v, p.prefilter_p2)
+
+    def encode_frames(self, bits) -> list[float]:
+        """``encode_frame`` for each frame of these bits, which are integers."""
+        size = self.profile.bits_per_frame
+        if self._native is None or len(bits) % size:
+            return [v for at in range(0, len(bits), size) for v in self.encode_frame(bits[at:at + size])]
+        state = sum(bit << i for i, bit in enumerate(self.conv.d))
+        out, state, sign, (self._u, self._x, self._v) = self._native.encode(
+            bytes(bits), state, bool(self._sign), (self._u, self._x, self._v))
+        self.conv.d = [(state >> i) & 1 for i in range(len(self.conv.d))]
+        self._sign = int(sign)
+        return out
 
     def encode_frame(self, bits) -> list[float]:
         profile = self.profile

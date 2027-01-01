@@ -8,7 +8,7 @@ characters are escaped. ATI9 is a machine-readable packet and is not reformatted
 ## Information screens (ATI)
 | Command | Shows |
 |---|---|
-| `ATI0` | four-digit product code (`0110` = V1.1.0) |
+| `ATI0` | four-digit product code (`0120` = V1.2.0) |
 | `ATI1` | CRC-16 of the program image (the executable, or the source file) |
 | `ATI2` | self test (CRC known answer, RAM pattern, FFT): `OK`/`ERROR`, then the command's own `OK` |
 | `ATI3` | banner, embedded UTC compilation timestamp, revision, project URL |
@@ -87,6 +87,10 @@ IAX2 calling uses the configured IAX host, port, username and password, with G.7
 `ATX0-4` (X2/X4 report NO DIALTONE, X3/X4 BUSY), `AT&G0|1|2` (V.22 guard tone: off/550/1800 Hz), `AT&V`, `AT&Wn`, `ATZn`, `AT&Zn=number` (slots 0-3), `ATDSn`, `ATDL`,
 `AT+MS=mod,auto,min,max` (auto=1 runs V.8), `AT+GMI/GMM/GMR/GCAP`, `S2` (escape character) and `S12` (escape guard time, 1/50 s).
 
+`AT%E0|1|2` sets what the modem does by itself when the quality of a V.34 connection changes: `0` nothing, `1` it
+retrains when the line gets bad, `2` it also changes speed, down and back up (default). `AT%E?` shows it, and so does
+`AT&V`; `AT&W` saves it.
+
 When `\N3` requests V.42 and the selected V.8 menu includes V.22, V.32 or
 V.34, El-Modem advertises LAPM in CM/JM. If both peers agree, it skips V.42
 ODP/ADP detection and proceeds directly to LAPM/XID after modulation training.
@@ -151,7 +155,7 @@ receive-side DTE backpressure is propagated with RNR/RR supervisory frames.
 `AT+ICF?`, `AT+ICF=?` and `AT+ICF=<format>[,<parity>]` control command/result
 framing on POSIX PTYs and native serial devices. Supported format codes reflect
 what the active tty accepts; auto-detect (`0`) is not supported. The default is
-`3,3` (8N1). TCP and pipe endpoints support only that byte-stream default and
+`3,3` (8N1). The `rfc2217` network port supports all six. TCP and pipe endpoints support only that byte-stream default and
 reject other formats.
 V.250 format codes are `1`=8N2, `2`=8 parity 1 stop, `3`=8N1, `4`=7N2,
 `5`=7 parity 1 stop and `6`=7N1; parity codes are `0`=odd, `1`=even,
@@ -161,7 +165,8 @@ is for further study. A PTY only carries bytes and does not create physical
 parity/stop bits; a native serial device applies its UART framing where the
 driver supports it. `AT+IPR?`, `AT+IPR=?` and `AT+IPR=<rate>` report, list and
 change rates supported by the active POSIX tty. The setting changes after `OK`
-is queued at the old rate. TCP and pipe endpoints return ERROR because their
+is queued at the old rate. The `rfc2217` network port takes the same rates; they are a setting there, not a speed
+limit. TCP and pipe endpoints return ERROR because their
 byte streams have no baud setting. On Linux native serial, `+IPR` also exposes
 the Bell 212A 1170–1212 bit/s adjustment range through `termios2`/`BOTHER` when
 available; each requested rate is accepted by the device only after exact

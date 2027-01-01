@@ -69,6 +69,17 @@ class MediaTimeTests(unittest.TestCase):
         feed(mt, clock, 0.96, 2, ssrc=99, start_ts=777)
         self.assertEqual(mt.ratio, learned)
 
+    def test_a_new_call_starts_from_the_host_clock_again(self):
+        clock = FakeClock(); mt = MediaTime(clock)
+        feed(mt, clock, 0.96, 10)
+        self.assertNotEqual(mt.ratio, 1.0)
+        now = mt.now()
+        mt.new_call()
+        self.assertEqual((mt.ratio, mt.estimate), (1.0, None))
+        self.assertAlmostEqual(mt.now(), now, places=9)
+        feed(mt, clock, 1.0, 3)                            # nor do packets of the last call still count
+        self.assertEqual(mt.ratio, 1.0)
+
     def test_an_absurd_estimate_is_ignored(self):
         clock = FakeClock(); mt = MediaTime(clock)
         feed(mt, clock, 0.5, 10)                           # not a clock error: a stream at the wrong rate

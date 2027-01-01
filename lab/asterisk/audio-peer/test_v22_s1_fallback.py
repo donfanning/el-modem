@@ -124,6 +124,108 @@ class V22bisFarEndRetrainTests(unittest.TestCase):
         self.assertEqual(bytes(got), b"after the retrain\r\n")
 
 
+class UnheardTests(unittest.TestCase):
+    """A far end that we read and that reads nothing of ours answers no question of V.42: only a new training helps it."""
+
+    def call(self):
+        modems = [v22.V22Modem(calling, 2400, min_rate=1200, profile="v22bis") for calling in (True, False)]
+        duplex(*modems, 4)
+        for modem in modems:
+            modem.start_v42(calling_party=modem.calling)
+        duplex(*modems, 4)
+        self.assertEqual([modem.v42_mode for modem in modems], ["lapm", "lapm"])
+        return modems
+
+    def deafen(self, modem):
+        for name in ("v42_rx_bits", "v42_rx_groups"):
+            setattr(modem, name, lambda *_: b"")
+        modem.v42_rx_run = lambda bits, start, group: (len(bits) - start, b"")
+        modem.v42_unheard = lambda: None
+
+    def test_it_trains_again_and_the_data_goes_on(self):
+        for deaf in (0, 1):
+            with self.subTest(deaf=deaf):
+                modems = self.call()
+                there, here = modems[deaf], modems[1 - deaf]
+                self.deafen(there)
+                here.feed_bytes(b"all of it")
+                duplex(*modems, 30, lambda _: there._state == "retrain" and [
+                    there.__dict__.pop(name, None) for name in ("v42_rx_bits", "v42_rx_groups", "v42_rx_run")])
+                self.assertEqual([name for name, _ in here.events].count("RETRAIN_UNHEARD"), 1)
+                self.assertIn(("RETRAIN_SUCCEEDED", 2400), here.events)
+                self.assertEqual(there._v42.stats["bytes_in"], len(b"all of it"))
+
+    def test_one_that_does_not_even_hear_the_request_ends_the_call(self):
+        # The training began again every 2 s for ever, and V.42, which counts bits of data, never gave up.
+        for deaf in (0, 1):
+            with self.subTest(deaf=deaf):
+                modems = self.call()
+                there, here = modems[deaf], modems[1 - deaf]
+                there.feed_pcm = lambda pcm: b""
+                here.feed_bytes(b"nobody reads this")
+                duplex(*modems, 75)
+                self.assertEqual(here.events[-1][0], "RETRAIN_FAILED")
+                self.assertEqual(here.state, "failed")
+                self.assertEqual(here.events.count(("RETRAIN_STARTED", 2400)), 1)
+
+    def test_nor_does_any_other_way_to_ask_go_on_for_ever(self):
+        """A far end that asks itself, every second or as an El-Modem that wants 1200, and hears no answer; and our
+        step-down that it does not hear."""
+        for deaf in (0, 1):
+            for way in ("it asks", "it asks for 1200", "step down"):
+                with self.subTest(deaf=deaf, way=way):
+                    modems = self.call()
+                    there, here = modems[deaf], modems[1 - deaf]
+                    there.feed_pcm = lambda pcm: b""
+                    if way == "it asks for 1200":
+                        there.request_rate_change(1200)
+                    else:
+                        here._start_retrain(asked=True)
+                    if way == "step down":
+                        duplex(*modems, 1)
+                        here._begin_rate_change(1200)
+
+                    def ask(block):
+                        if way == "it asks" and block % 50 in (0, 5):
+                            there._set_tx("scr1" if block % 50 else "s1", 1200)
+                    duplex(*modems, 44, ask)
+                    self.assertEqual((here.state, here.connected), ("", True))
+                    duplex(*modems, 5, ask)
+                    self.assertFalse(here.connected)
+                    self.assertEqual((here.state, here.events[-1][0]), ("failed", "RETRAIN_FAILED"))
+                    duplex(*modems, 10, ask)
+                    self.assertEqual(here.state, "failed")
+
+    def test_a_call_that_carries_data_between_many_trainings_goes_on(self):
+        for kind in ("lapm", "idle", "mnp", "off"):
+            with self.subTest(kind):
+                modems = [v22.V22Modem(calling, 2400, min_rate=1200, profile="v22bis") for calling in (True, False)]
+                duplex(*modems, 4)
+                if kind != "off":
+                    for modem in modems:
+                        modem.start_v42(calling_party=modem.calling, **(dict(protocol="mnp") if kind == "mnp" else {}))
+                    duplex(*modems, 8)
+                    self.assertEqual([modem.v42_mode for modem in modems], ["lapm", "lapm"])
+                got, feed = bytearray(), modems[0].feed_pcm
+                modems[0].feed_pcm = lambda pcm: got.extend(feed(pcm)) or b""
+
+                def again(block):
+                    if block % 130 == 0:
+                        modems[1]._start_retrain(asked=True)
+                    elif block % 130 == 75 and (kind != "idle" or block > 2900):
+                        modems[1].feed_bytes(b"hello")
+                duplex(*modems, 60, again)
+                self.assertEqual([modem.state for modem in modems], ["", ""])
+                self.assertEqual(bytes(got), (1 if kind == "idle" else 23) * b"hello")
+
+    def test_one_that_stays_deaf_is_left_to_v42(self):
+        modems = self.call()
+        self.deafen(modems[1])
+        modems[0].feed_bytes(b"nobody reads this")
+        duplex(*modems, 90)
+        self.assertEqual([name for name, _ in modems[0].events].count("RETRAIN_UNHEARD"), 2)
+
+
 class StartAt1200Tests(unittest.TestCase):
     """A start with 2400 on offer where the far end does not go there, or has gone without us (Stellar Darkness,
     2026-12-26: we missed its S1, took it for a 1200 modem, let every S1 it repeated pass and never gave a CONNECT)."""
@@ -285,13 +387,13 @@ class StartAt1200Tests(unittest.TestCase):
                     caller, answerer = self.modems()
                     way = {caller: [np.zeros(160)] * each_way, answerer: [np.zeros(160)] * each_way}
                     got = {caller: b"", answerer: b""}
-                    for blk in range(16 * 50):
+                    for blk in range(18 * 50):              # the end that asks waits for the answer (6.4 b)
                         c, a = np.asarray(caller.tx_samples(160)), np.asarray(answerer.tx_samples(160))
                         way[answerer].append(c)
                         way[caller].append(a * (not (lost and 37 <= blk - 2 * each_way < 44)))
                         for modem in (caller, answerer):
                             got[modem] += modem.feed_pcm(way[modem].pop(0).astype("<i2").tobytes())
-                        if blk == 620:
+                        if blk == 710:
                             self.assertEqual([(m.is_settled(), m.bit_rate) for m in (caller, answerer)], [(True, 2400)] * 2)
                             got = {caller: b"", answerer: b""}
                             caller.feed_bytes(b"hello"), answerer.feed_bytes(b"world")

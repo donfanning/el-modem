@@ -29,20 +29,32 @@ import math
 import os
 import time
 
+from bisect import bisect_left
 from collections import deque
 
+import numpy as np
+
+import dsp_native
 from mnp_link import crc16_hdlc
-from v42bis import Decoder, Encoder, V42bisError
+from v42bis import Decoder, Encoder, V42bisError, decoder, encoder
 from v42_detect import ADP_ARM_BITS
 
 FLAG = 0x7E
 DEFAULT_N401, DEFAULT_K = 128, 15
 MAX_K = 127                     # V.42 9.2.4: k is negotiable for each direction; modulo 128 allows 127 outstanding
+_HELD = (list, tuple, bytes, bytearray, np.ndarray)     # received bits that are all there before the first is used
 
 
 # An acknowledgement takes longer than the line's round trip: both receivers run behind the line, and the answer waits
-# for the frame being sent. 0.375 s of line took 0.53 to 0.63 s between paired modems, 0.63 s took 0.81 (2026-12-24).
+# for the frame being sent. Between paired modems 0.375 s of line took 0.53 to 0.63 s, 0.63 s took 0.81 (2026-12-24) and
+# 0.08 s took 0.26 to 0.32 (2026-12-30): about 0.2 s more on any line, and that is most of it on a short one.
 ACK_DELAY = 1.5
+ACK_PROCESSING_SECONDS = 0.2
+
+
+def acknowledged_after(rtt_seconds: float) -> float:
+    """How long after a frame was sent its acknowledgement may come, over a line with this round trip."""
+    return max(ACK_DELAY * rtt_seconds, rtt_seconds + ACK_PROCESSING_SECONDS)
 
 
 def window_for(bit_rate, rtt_seconds, n401: int = DEFAULT_N401) -> int:
@@ -52,7 +64,7 @@ def window_for(bit_rate, rtt_seconds, n401: int = DEFAULT_N401) -> int:
     can select. Too large costs nothing: what is in flight, and sent again after a loss, is what the line holds."""
     if not rtt_seconds or not bit_rate or rtt_seconds <= 0 or bit_rate <= 0:
         return DEFAULT_K
-    return max(DEFAULT_K, min(MAX_K, math.ceil(ACK_DELAY * bit_rate / 8 * rtt_seconds / n401) + 2))
+    return max(DEFAULT_K, min(MAX_K, math.ceil(bit_rate / 8 * acknowledged_after(rtt_seconds) / n401) + 2))
 
 
 def _between(own: int, request: int) -> int:
@@ -71,6 +83,8 @@ LOSS_WINDOW_FRAMES = 32
 LOSS_MIN_EVENTS = 2
 MIN_I_FRAME_OCTETS = 16
 N400 = 10
+RELEASE_LOST_ODDS = 1e-3          # that every DISC of a call being ended was lost on the way: below it nobody will answer
+ESTABLISH_FLAGS = 20              # flags before the first XID or SABME on a new physical stream (8.10.2 note: at least 16)
 XID_ATTEMPTS = 2                  # unanswered XID commands before the originator skips negotiation and sends SABME (V.42 7.2.2)
 _XID_V42BIS_PROCEDURAL_ERROR = "_v42bis_procedural_error"
 # unnumbered frame control values (P/F bit 0x10)
@@ -98,7 +112,7 @@ class _Hdlc:
 
     def __init__(self) -> None:
         self.ones = 0
-        self.bits: list[int] = []
+        self.bits = bytearray()                # one a byte
         self.active = False
         # V.42 §8.5.5 permits an unbounded frame to be discarded after twice
         # the largest permitted frame plus two octets without a closing flag.
@@ -110,6 +124,7 @@ class _Hdlc:
         self.continuous_flags = 0
         self.max_continuous_flags = 0          # longest back-to-back flag run: a peer idling in V.42 (§8.10)
         self._flag_gap = 9
+        self._native = dsp_native.module("V42_NATIVE", "hdlc_run")
 
     def _append(self, bit: int) -> None:
         if not self.active:
@@ -130,7 +145,7 @@ class _Hdlc:
             if self.active and self.ones <= 6:
                 self._append(1)
             if self.ones >= 7:                 # abort / idle marks
-                self.active, self.bits = False, []
+                self.active, self.bits = False, bytearray()
             return out
         ones, self.ones = self.ones, 0
         if ones == 5:
@@ -160,11 +175,35 @@ class _Hdlc:
                             out.append((frame, crc16_hdlc(frame) == int.from_bytes(raw[-2:], "little")))
                 else:
                     out.append((None, False))
-            self.active, self.bits = True, []
+            self.active, self.bits = True, bytearray()
             return out
         if self.active:
             self._append(0)
         return out
+
+    def line_bits(self, bits):
+        """The bits as something ``run`` can go through in parts."""
+        if self._native is not None:
+            return dsp_native.as_bits(bits)
+        return bits if hasattr(bits, "__getitem__") else list(bits)
+
+    def run(self, bits, start: int) -> tuple[int, list[tuple[bytes | None, bool]]]:
+        """``push`` for the bits from ``start`` on, up to the one that completes a frame: where the next bit is, and what
+        ``push`` returned for the last one."""
+        if self._native is None:
+            for i in range(start, len(bits)):
+                out = self.push(bits[i])
+                if out:
+                    return i + 1, out
+            return len(bits), []
+        end, state, held, frame = self._native.hdlc_run(
+            bits if type(bits) is bytes else dsp_native.as_bits(bits), start,
+            (self.ones, self.active, self._flag_gap, self.flags, self.continuous_flags, self.max_continuous_flags,
+             self.overlong), bytes(self.bits), self.max_unflagged_bits)
+        (self.ones, self.active, self._flag_gap, self.flags, self.continuous_flags, self.max_continuous_flags,
+         self.overlong) = state
+        self.bits = bytearray(held)
+        return end, [] if frame is None else [frame]
 
 
 def _stuffed(frame: bytes) -> list[int]:
@@ -281,8 +320,10 @@ def parse_xid(info: bytes) -> dict | None:
         if gid == 0x80:
             for pid, plen, raw in parameters:
                 val = int.from_bytes(raw, "big")
-                if pid == 3 and plen == 4:
-                    out["functions"] = int.from_bytes(raw, "little")
+                if pid == 3:
+                    out["function_octets"] = plen
+                    if plen == 4:
+                        out["functions"] = int.from_bytes(raw, "little")
                 elif pid == 5 and plen > 0:
                     # N401 is carried in bits for XID but its negotiated value
                     # is an integral number of octets (V.42 §12.2.2, Note 3).
@@ -364,6 +405,8 @@ def encode_brkack(sequence: int) -> bytes:
 
 
 class V42Link:
+    FRAME_OVERHEAD = FRAME_OVERHEAD_OCTETS
+
     def __init__(self, calling_party: bool, detect: bool = True, bit_rate: int = 9600, frame_size: int = 0,
                  window: int = 0, compression: tuple[int, int, int] | None = None, t400: float = 0.75,
                  receive_frame_size: int | None = None, receive_window: int | None = None,
@@ -390,12 +433,13 @@ class V42Link:
         self.compression: tuple[int, int, int] | None = None      # agreed (p0, p1, p2) once connected
         self.compressed_out = 0
         # Link statistics for the modem's diagnostic screens (ATI6/ATI11)
-        self.stats = dict(xid_tx=0, i_tx=0, i_rx=0, i_resent=0, rej_tx=0, rej_rx=0, nr_errors=0,
+        self.stats = dict(xid_tx=0, i_tx=0, i_rx=0, i_resent=0, rej_tx=0, rej_rx=0, rej_again=0, i_copies=0, nr_errors=0,
                           frame_reject_errors=0, fcs_errors=0, t401_expiries=0,
                           disc_tx=0, disc_rx=0, ua_tx=0, ua_rx=0, dm_tx=0, dm_rx=0,
                           bytes_in=0, bytes_out=0, wire_in=0, wire_out=0, wire_acked=0,
                           hdlc_good=0, hdlc_bad=0, t403_expiries=0)
         self.rx_frames_ok = 0                  # every FCS-valid frame received, in any state
+        self.rx_line_bits = 0                  # taken in by rx_run: moves while data comes in on an established link
         # Optional bounded timing trace for bad established LAPM frames. The
         # default path pays only one environment check at link construction and
         # one false branch per completed frame; timestamps are taken only for
@@ -506,6 +550,8 @@ class V42Link:
         self._adp_count = 0
         self._deferred_xid_response: bytes | None = None
         self._xid_fallback = False                                  # set when SABME was sent without an XID answer (kept across _reset_link)
+        self._xid_answer: bytes | None = None                       # likewise: what we answered to an XID that was to set up a link
+        self._rx_n401_open = False                                  # likewise, until an XID exchange does agree on a length
         self._bis_assumed = False
         # LAPM variables
         self._reset_link()
@@ -546,7 +592,7 @@ class V42Link:
             return
         ratio = rate / self.rate
         now = self.bits_sent
-        for name in ('_t401_at', '_t400_at', '_answer_detect_at', '_break_t401_at', '_t403_at'):
+        for name in ('_t401_at', '_t400_at', '_answer_detect_at', '_break_t401_at', '_t403_at', '_gap_ask_at', '_rej_until'):
             deadline = getattr(self, name)
             if deadline is not None:
                 setattr(self, name, now + math.ceil(max(0, deadline-now) * ratio))
@@ -566,6 +612,14 @@ class V42Link:
             self._t403_bits = max(1, math.ceil(self._t403_seconds * rate))
         self.rate = rate
         self._t401_bits = int(max(1.5, 2.2 * (self.tx_n401 + 8) * 8 / rate + 1.0) * rate)
+
+    def line_began_again(self) -> None:
+        """After a training or a change of speed: what the peer left unanswered before says nothing about the new signal.
+        The questions begin again, without the long waits that had built up between them (up to 30 s)."""
+        if self.state == "lapm":
+            self._tries, self._rto_backoff = 0, 1
+            if self._t401_at is not None:
+                self._start_t401()
 
     def close(self) -> None:
         self._tx.clear()
@@ -629,8 +683,9 @@ class V42Link:
         self._u(XID, True, 0, self._renegotiation["info"])
         self._start_t401()
 
-    def release(self) -> bool:
-        """Request orderly LAPM release with DISC (§8.7); return False if inactive."""
+    def release(self, ending: bool = False) -> bool:
+        """Request orderly LAPM release with DISC (§8.7); return False if inactive. ``ending``: the call ends with it,
+        so nothing depends on the peer's answer (_release_unanswered)."""
         if self.state != "lapm":
             return False
         # §8.7.1 discards queued data and associated outstanding frames.
@@ -652,11 +707,31 @@ class V42Link:
         self.vs = self.va = self.vr = 0
         self._sent_at.clear()
         self._tries = 0
+        self._release_odds = 1.0 if ending else None
+        self._release_mark = (self.rx_frames_ok, 0)
+        self._release_damaged = 0
         self._u(DISC, True, 1)
         self.state = "releasing"
         self._start_t401()
         self._event("LAPM orderly release requested; DISC sent")
         return True
+
+    def _release_unanswered(self) -> bool:
+        """Has the peer let so many DISCs pass that they cannot all have been lost?
+
+        A peer that reads a DISC answers at once (§8.7.2), so each T401 that brings none means a lost frame or a peer
+        that does not answer. The line says how likely the first is: what it lost of our own frames, one more counted,
+        over the octets they had. An interval counts only when we could read the peer in it, by a valid frame or by
+        flags with nothing damaged between them. Level 29 never answers (8 of 8 calls to 2026-12-27): it went on
+        polling us, and the line stayed up 17 s after ATH. Without a measured line, or on a bad one, N400 decides."""
+        if self._release_odds is None:
+            return False
+        frames, damaged = self._release_mark
+        self._release_mark = (self.rx_frames_ok, self._release_damaged)
+        if self.rx_frames_ok > frames or self._release_damaged == damaged and self._hdlc.continuous_flags:
+            lost = min(1.0, (self._loss_events + 1) / (self._loss_octets + 1))
+            self._release_odds *= 1 - (1 - lost) ** FRAME_OVERHEAD_OCTETS
+        return self._release_odds < RELEASE_LOST_ODDS
 
     def request_test(self, information: bytes) -> bool:
         """Issue an L-TEST request after the optional TEST procedure is agreed."""
@@ -703,13 +778,14 @@ class V42Link:
 
     def read_break_events(self) -> list[dict]:
         """Return received BRK indications and local BRK confirmation/failure events."""
-        events, self._break_events = list(self._break_events), deque()
+        events, self._break_events, self._break_at = list(self._break_events), deque(), None
         return events
 
     def acknowledge_break(self) -> bool:
         """Complete one accepted L-SIGNAL indication and transmit its BRKACK."""
         if not self._break_rx_confirmations or self.state != "lapm":
             return False
+        self._break_at = None
         confirmation = self._break_rx_confirmations[0]
         message = confirmation["message"]
         reset = message["destructive"] and message["expedited"]
@@ -746,6 +822,7 @@ class V42Link:
         self._cq.clear()
         self._txq.clear()
         self._out.clear()
+        self._break_at = None if self._break_at is None else 0
         self._peer_busy = False
         self._peer_xid_pause = False
         self._peer_xid_pending = False
@@ -753,6 +830,8 @@ class V42Link:
         self._ack_pending = False
         self._rej_sent = False
         self._need_rej = False
+        self._gap_ahead = self._gap_ask_at = None
+        self._gap_asked = 0
         self._t401_at = None
         self._tries = 0
         self._poll_out = False
@@ -778,6 +857,7 @@ class V42Link:
         self._break_t401_at: int | None = None
         self._break_rx_confirmations: deque = deque()
         self._break_events: deque = deque()
+        self._break_at: int | None = None                 # how much of _out came before the first BREAK not read yet
         self._break_rx_last_ack: bytes | None = None
         self._break_rx_reset_applied = False
         self._post_break_txq = bytearray()
@@ -817,6 +897,8 @@ class V42Link:
                 response = encode_brkack(self._break_recv_seq)
                 self._break_rx_confirmations.append({"pfs": [pf], "info": response,
                                                      "message": message})
+                if self._break_at is None:
+                    self._break_at = len(self._out)
                 self._break_events.append(dict(type="break_indication", **message))
                 self._event(f"BRK indication queued; N(SB)={sequence}")
             elif (self._break_rx_confirmations
@@ -901,6 +983,11 @@ class V42Link:
         return True
 
     def read(self) -> bytes:
+        """What has come for the terminal; behind a BREAK it waits until that has been read or acknowledged."""
+        if self._break_at is not None:
+            out, self._break_at = bytes(self._out[:self._break_at]), 0
+            del self._out[:len(out)]
+            return out
         out, self._out = bytes(self._out), bytearray()
         return out
 
@@ -970,26 +1057,69 @@ class V42Link:
         its bit clock. This operation never schedules: it advances that same
         clock for bits already generated. The owning V42Layer holds its lock.
         """
-        count=min(limit,len(self._tx))
+        held=len(self._tx)
+        count=limit if limit<held else held
         if count<=0 or self.state!='lapm':return []
-        if count==len(self._tx):
+        if count==held:
             bits=list(self._tx);self._tx.clear()
             if self._break_tx_reset_after_send:
                 self._reset_data_state_for_break()
                 self._break_tx_reset_after_send = False
+        elif held<4*count:                         # quicker than taking them out one by one
+            waiting=list(self._tx);bits=waiting[:count]
+            self._tx.clear();self._tx.extend(waiting[count:])
         else:
-            bits=[self._tx.popleft() for _ in range(count)]
+            take=self._tx.popleft
+            bits=[take() for _ in range(count)]
         self.bits_sent+=count
+        if self._ua_pending_until is not None:
+            self._finish_pending_ua_if_sent()
+        return bits
+
+    def take_waiting(self, limit: int) -> list[int]:
+        """What ``tx_bit`` gives for the next bits, at most ``limit``, before the last one waiting: that one may be the
+        end of something."""
+        bits = [self._tx.popleft() for _ in range(min(limit, len(self._tx) - 1))]
+        self.bits_sent += len(bits)
         self._finish_pending_ua_if_sent()
         return bits
+
+    def queue_idle_flags(self, limit: int) -> int:
+        """Queue the flags that ``tx_bit`` would send one by one for the next ``limit`` bits after those that wait
+        already, where there is nothing else to send and no timer runs out before a flag would begin. Returns how many
+        bits that is, 0 for: ask ``tx_bit``, once what waits is out.
+
+        Only for as long as nobody else can change the link: the owning V42Layer holds its lock and takes them all, but
+        for the end of the last flag."""
+        waiting = self.calling and not self._started
+        if (self.state not in ('lapm', 'idle') or self._phase == 'detect'
+                or self._deferred_xid_response is not None or self._answer_adp and self._adp_count < ADP_MIN_REPETITIONS
+                or self._retx or self._ack_pending or self._need_rej or self._probe == 'asked'
+                or self._break_rx_confirmations or self._break_tx_pending is not None
+                or self._break_tx_waiting is not None or self._break_tx_reset_after_send
+                or self.state == 'lapm' and (self._txq or self._cq) and self._window_open()):
+            return 0
+        until = math.inf
+        for at in (self._t401_at, self._t403_at, self._gap_ask_at, self._establish_at if waiting else None):
+            if at is not None and at < until:
+                until = at
+        # A flag beginning with bit n is decided on when the count is n.
+        left = until - (self.bits_sent + len(self._tx) + 1)
+        flags = min(-(-limit // 8), math.ceil(left / 8) if left < math.inf else limit)
+        if flags <= 0:
+            return 0
+        self._tx.extend(FLAG_BITS * flags)
+        return 8 * flags
 
     def _finish_pending_ua_if_sent(self) -> None:
         if (self._ua_pending_until is not None
                 and self.bits_sent >= self._ua_pending_until):
             self._ua_pending_until = None
 
+    _DEAF = ("down", "unsupported", "release_pending", "released")
+
     def rx_bit(self, bit: int) -> None:
-        if self.state in ("down", "unsupported", "release_pending", "released"):
+        if self.state in self._DEAF:
             return
         if self._phase == "detect":
             self._detect_rx(bit)
@@ -1003,25 +1133,55 @@ class V42Link:
         """Batch established LAPM bits without delaying frame side effects.
 
         Dispatch each completed frame before consuming its next bit: DISC,
-        SABME, compression and window updates retain scalar ordering. Other
-        states still use the detection/protocol path of ``rx_bit``.
+        SABME, compression and window updates retain scalar ordering. The
+        detection phase looks at every bit, except in the marks a far end
+        waits in: from the tenth one on they only count.
         """
-        push = self._hdlc.push
-        received = self._received_frame
-        single = self.rx_bit
-        for bit in bits:
-            if self.state != 'lapm':
-                single(bit)
-                push = self._hdlc.push
+        if not isinstance(bits, _HELD):                # may be made as we go: the next bit may depend on what this one did
+            for bit in bits:
+                self.rx_bits((bit,))
+            return
+        bits, i = self._hdlc.line_bits(bits.tolist() if isinstance(bits, np.ndarray) else bits), 0
+        while i < len(bits):
+            if self.state in self._DEAF:
+                return
+            if self.state != 'lapm' and self._phase == 'detect':
+                self.rx_bit(bits[i])
+                i += 1
+                if self._hdlc.ones >= 10 and self._phase == 'detect':
+                    i += self._detect_marks(bits, i)
                 continue
-            for frame, ok in push(bit):
-                received(frame, ok)
+            i, frames = self._hdlc.run(bits, i)
+            for frame, ok in frames:
+                self._received_frame(frame, ok)
+
+    def rx_run(self, bits, start: int, group) -> int:
+        """Established LAPM bits from ``start`` on, up to the end of the group in which a frame is complete: where the
+        next bit is. ``group``: how many bits every group has, or where each of them ends. Between frames the link does not change, so whoever looks at it after every
+        group misses nothing by looking after this."""
+        hdlc = self._hdlc
+        if type(bits) is not bytes or hdlc._native is None:
+            bits = hdlc.line_bits(bits)
+        i, frames = hdlc.run(bits, start)
+        self.rx_line_bits += len(bits) - start
+        if not frames:
+            return len(bits)
+        for frame, ok in frames:
+            self._received_frame(frame, ok)
+        if isinstance(group, int):
+            end = min(i - 1 + group - (i - 1 - start) % group, len(bits))
+        else:
+            end = group[bisect_left(group, i)]
+        self.rx_bits(bits[i:end])
+        return end
 
     def _received_frame(self, frame: bytes | None, ok: bool) -> None:
         # Count established opportunities including control frames, before a
         # frame's side effects can change link state.
         if self.state == 'lapm':
             self.stats['hdlc_good' if ok else 'hdlc_bad'] += 1
+        elif not ok and self.state == 'releasing':
+            self._release_damaged += 1
         if frame is None:
             # The invalid bit sequence is not an FCS error. §8.5.4 requires
             # discarding it without taking action; in particular do not
@@ -1042,9 +1202,13 @@ class V42Link:
             # A damaged supervisory frame is not evidence of a missing I frame.
             # Our deframer strips the FCS. Limit optional early REJ to plausible
             # I frames with payload; valid sequence gaps still request REJ.
-            if (not self._rej_sent and len(frame) > 3 and frame[0] in (self.cmd_addr, self.rsp_addr)
-                    and not (frame[1] & 1)):
-                self._need_rej = True
+            if len(frame) > 3 and frame[0] in (self.cmd_addr, self.rsp_addr) and not (frame[1] & 1):
+                # Which frame it was can't be told: its number may be what is wrong. So it may be a copy of one we have, and
+                # its REJ is not repeated by the clock, only for another damaged one after an answer had its time.
+                if self._gap_ahead is None and self._rej_stale():
+                    self._rej_sent = False
+                if not self._rej_sent:
+                    self._need_rej = True
         if addressed and self.state == "lapm" and self._t401_at is None and not self._poll_out:
             self._start_t403()
 
@@ -1123,6 +1287,10 @@ class V42Link:
         self._ack_pending = False
         self._rej_sent = False
         self._need_rej = False
+        self._gap_ahead = None
+        self._gap_ask_at: int | None = None
+        self._gap_asked = 0
+        self._rej_until: int | None = None                         # when the answer to the last REJ is due
         self._clear_break_state()
         self._t401_at: int | None = None
         self._t403_at: int | None = None
@@ -1132,6 +1300,7 @@ class V42Link:
         self._probe = None
         self._xid_done = False
         self._xid_sent = 0
+        self._xid_unanswered = 0                                   # of those, since the physical stream last started
         self._xid_fallback_suppressed = False
         self._renegotiation: dict | None = None
         self._release_tx_snapshot: dict | None = None
@@ -1175,6 +1344,17 @@ class V42Link:
             if self._phase != "detect":
                 return
 
+    def _detect_marks(self, bits, start: int) -> int:
+        """How many ones follow at ``start``, after ten of them: what ``rx_bit`` would do for them, in one go."""
+        try:
+            count = bits.index(0, start) - start
+        except ValueError:
+            count = len(bits) - start
+        self._detect_bit_count += count
+        self._async = [1] * min(9, len(self._async) + count)
+        self._hdlc.ones += count
+        return count
+
     def _on_char(self, ch: int, gap: int | None = None) -> None:
         if self.calling:
             # Do not mistake pre-response noise/text for an ADP, and do not
@@ -1195,6 +1375,7 @@ class V42Link:
                               for n in self._char_gaps[-3:]))
             if valid_gaps and tail == [CHAR_E, CHAR_NULL, CHAR_E, CHAR_NULL]:
                 self._event("ADP: no error control desired")
+                self.adp_refused = True
                 self.state = "unsupported"
             elif valid_gaps and tail == [CHAR_E, CHAR_C, CHAR_E, CHAR_C]:
                 self._event("ADP received")
@@ -1237,6 +1418,8 @@ class V42Link:
 
     _answer_adp = False
 
+    adp_refused = False                 # the far end answered that it wants no error control
+
     # Set by the owning layer: True while T400 should keep waiting for an ADP that may still be in flight.
     detect_hold = None
 
@@ -1262,7 +1445,12 @@ class V42Link:
                 and self.peer_flag_fill and self.rx_frames_ok == 0)
 
     def restart_establishment(self, *, physical_recovery: bool = False) -> bool:
-        """After a physical-layer change (a rate renegotiation): retry establishment now with a fresh N400 count."""
+        """After a physical-layer change (a rate renegotiation): retry establishment now with a fresh N400 count.
+
+        ``physical_recovery``: the bit streams have started again both ways. Where no XID was answered, the peer read
+        none or we did not read it, so begin again with the XID and the whole offer: what the old stream left
+        unanswered says nothing about the new one. Some modems ignore a SABME that comes without an XID, or hang up two
+        seconds into the data mode when none has come (offline, 2026-12-30)."""
         if (physical_recovery and not self.calling and self._phase == 'detect'
                 and self.adp_seen and self._adp_count >= ADP_MIN_REPETITIONS):
             self._begin_protocol()
@@ -1282,6 +1470,13 @@ class V42Link:
             self._hdlc = _Hdlc()
             if self.calling and not (self._xid_sent or self._sabme_sent):
                 self._pace_establishment()
+            elif self.calling:
+                self._tx.extend(FLAG_BITS * ESTABLISH_FLAGS)
+                if self._xid_sent and not self._xid_done:
+                    if self._xid_fallback:
+                        self.tx_k, self.rx_k = self._k_offered
+                    self._xid_unanswered = 0
+                    self._sabme_sent = self._xid_fallback = self._xid_fallback_suppressed = self._rx_n401_open = False
         self._event("establishment restarted after a physical-layer change")
         return True
 
@@ -1297,7 +1492,7 @@ class V42Link:
         # Preserve the original startup pacing (at least 16 flags first,
         # §8.10.2 note). Physical recovery uses the same preamble as startup;
         # 20 octets is the existing implementation choice, not a new timer.
-        self._establish_at = self.bits_sent + 20 * 8
+        self._establish_at = self.bits_sent + ESTABLISH_FLAGS * 8
 
     # -- transmit scheduler -----------------------------------------------------------------------------------
     def _schedule(self) -> None:
@@ -1364,6 +1559,12 @@ class V42Link:
             self._probe_polled(clean=True)
             self._send_status_poll()
             self._start_t401()
+        if (self.state == "lapm" and self._gap_ask_at is not None and now >= self._gap_ask_at
+                and self._rej_sent and not self._local_busy and self._gap_asked < N400):
+            self._gap_asked += 1
+            self._rej_sent, self._need_rej = False, True
+            self.stats["rej_again"] += 1
+            self._gap_quiet()
         if (self._probe == 'asked' and self.state == "lapm" and not self._poll_out and not self._xid_poll_out
                 and not self._xid_pause_tx and self._renegotiation is None):
             # An enquiry of our own (§8.4.8), never beside another one: T401 and N400 keep their owner and their pace.
@@ -1391,6 +1592,10 @@ class V42Link:
         self._tx.extend(FLAG_BITS)
 
     def _send(self, frame: bytes) -> None:
+        native = dsp_native.module("V42_NATIVE", "hdlc_frame")
+        if native is not None:
+            self._tx.extend(native.hdlc_frame(frame))
+            return
         self._tx.extend(FLAG_BITS)
         self._tx.extend(_stuffed(frame))
 
@@ -1411,8 +1616,7 @@ class V42Link:
         if self._local_busy:
             return RNR
         if self._need_rej and not self._rej_sent:
-            self._need_rej = False
-            self._rej_sent = True
+            self._rej_left()
             self._ack_pending = False
             self.stats["rej_tx"] += 1
             self._trace_lapm_event("rej_tx")
@@ -1429,6 +1633,24 @@ class V42Link:
         """Answer a peer's P=1 poll using the current receiver state."""
         self._s(self._status_control(), False, 1)
         self._ack_pending = False
+
+    def _gap_quiet(self) -> None:
+        """A frame is missing and has been asked for. Its sender should come back to it by its own T401 if our REJ was lost
+        (§8.5.1), but not all do: some send flags for the rest of the call. So we ask again, once it has sent
+        no frame for as long as we would wait for an answer ourselves, and each time twice as long."""
+        self._gap_ask_at = self.bits_sent + (self._t401_effective_bits() << min(self._gap_asked, 4))
+
+    def _rej_left(self) -> None:
+        """A REJ goes out now. The time until it is repeated begins here, and not at the gap: it waits while we are busy.
+        It is repeated only for a gap: a later frame arrived."""
+        self._rej_sent, self._need_rej = True, False
+        self._rej_until = self.bits_sent + self._t401_effective_bits()
+        if self._gap_ahead is not None:
+            self._gap_quiet()
+
+    def _rej_stale(self) -> bool:
+        """The last REJ left longer ago than an answer takes: what is missing now is not what it asked for, or it was lost."""
+        return self._rej_until is None or self.bits_sent >= self._rej_until
 
     def _start_t401(self) -> None:
         self._t403_at = None
@@ -1539,6 +1761,7 @@ class V42Link:
 
     def _send_xid_command(self) -> None:
         self._xid_sent += 1
+        self._xid_unanswered += 1
         self.stats["xid_tx"] += 1
         compact = self._xid_compact and self._offer is None
         self._u(XID, True, 0, build_xid(
@@ -1582,8 +1805,11 @@ class V42Link:
             # acknowledgement arrives and Karn's rule never lets a sample through.
             self._rto_backoff = min(self._rto_backoff * 2, 64)
         if self.state == "releasing":
-            if self._tries > N400:
-                self._event("DISC release retries exhausted; entering disconnected state")
+            unanswered = self._release_unanswered()
+            if unanswered or self._tries > N400:
+                self._event(f"no answer to {self.stats['disc_tx']} DISC, and the line does not lose that many; entering "
+                            "disconnected state" if unanswered else
+                            "DISC release retries exhausted; entering disconnected state")
                 self.state = "released"
                 self._t401_at = None
             else:
@@ -1613,18 +1839,19 @@ class V42Link:
             if self.calling:
                 if self._sabme_sent:
                     self._u(SABME, True, 1)
-                elif (self._xid_sent >= XID_ATTEMPTS and self.xid_fallback
+                elif (self._xid_unanswered >= XID_ATTEMPTS and self.xid_fallback
                       and self._xid_fallback_uses_only_defaults()):
                     # Parameter negotiation is optional (V.42 7.2.2); a peer that never answers the XID may not implement it
                     # and wait for the SABME, so ask for the connection with the default parameters instead of repeating
                     # the XID for N400 * T401. Disabling xid_fallback restores
                     # the XID-only behavior.
-                    self._event(f"XID unanswered after {self._xid_sent} commands: sending SABME with default parameters")
+                    self._event(f"XID unanswered after {self._xid_unanswered} commands: sending SABME with default parameters")
                     # The local offer is not an agreement. If the peer ignores
                     # XID, both sides use V.42 defaults after SABME; retaining
                     # a locally configured smaller N401 here makes us reject
                     # a conforming peer's default-size I-frame.
                     self.tx_n401 = self.rx_n401 = DEFAULT_N401
+                    self._k_offered = self.tx_k, self.rx_k
                     self.tx_k = self.rx_k = DEFAULT_K
                     self._t401_bits = int(max(
                         1.5, 2.2 * (self.tx_n401 + 8) * 8 / self.rate + 1.0
@@ -1637,9 +1864,10 @@ class V42Link:
                     self._tries = 0
                     self._sabme_sent = True
                     self._xid_fallback = True
+                    self._rx_n401_open = not self._window_agreed    # we may have answered an XID of the peer's
                     self._u(SABME, True, 1)
                 else:
-                    if (self._xid_sent >= XID_ATTEMPTS and self.xid_fallback
+                    if (self._xid_unanswered >= XID_ATTEMPTS and self.xid_fallback
                             and not self._xid_fallback_uses_only_defaults()
                             and not self._xid_fallback_suppressed):
                         self._event(
@@ -1669,8 +1897,7 @@ class V42Link:
             self._s(REJ, False, 0)
             self.stats["rej_tx"] += 1
             self._trace_lapm_event("rej_tx")
-            self._rej_sent = True
-            self._need_rej = False
+            self._rej_left()
             self._ack_pending = False
             return
         # Advertise receiver-busy before retransmitting or sending I frames.
@@ -1879,6 +2106,13 @@ class V42Link:
                 return
             if is_command:
                 self._event(f"XID command received ({len(f) - 2} info octets): {xid}")
+                if (self.state == "lapm" and not self.calling and not self._establish_confirmed
+                        and self._xid_answer is not None):
+                    # The caller has had neither our UA nor an I or S frame of ours, and begins again on a new physical
+                    # stream (restart_establishment). What we agreed to stands; its SABME gets its UA again too.
+                    self._event("repeated establishment XID answered")
+                    self._u(XID, False, 0, self._xid_answer)
+                    return
                 if self.state == "lapm":
                     # V.42 §8.10.1 requires the negotiation initiator to send
                     # RNR(P=1) before XID. This N401/k API leaves active
@@ -2034,6 +2268,7 @@ class V42Link:
     def _answer_xid(self, x: dict) -> None:
         """Responder chooses values within the initiator-request/default interval (§9.2)."""
         self._window_agreed = True
+        self._rx_n401_open = False
         # The initiator's value is a lower bound, not a maximum. The
         # responder selects a value from [initiator request, V.42 default].
         # Taking min() here made a local 32-octet setting override a peer's
@@ -2084,7 +2319,12 @@ class V42Link:
             include_functions=not connected,
             include_test=self._test_negotiated and not connected,
             include_compression=not connected,
+            # Table 11a says 4 octets, but nearly every modem sends 3, and some leave V.42 for good when the
+            # answer to their 3 has 4.
+            function_octets=3 if x.get("function_octets") == 3 else 4,
         )
+        if not connected:
+            self._xid_answer = response
         if self._answer_adp and self._adp_count < ADP_MIN_REPETITIONS:
             self._deferred_xid_response = response
             self._event(
@@ -2116,6 +2356,7 @@ class V42Link:
 
         self.tx_n401 = selected("rx_n401", pending["tx_n401"])
         self.rx_n401 = selected("tx_n401", pending["rx_n401"])
+        self._rx_n401_open = False
         self.tx_k = selected("rx_k", pending["tx_k"])
         self.rx_k = selected("tx_k", pending["rx_k"])
         self._t401_bits = int(max(
@@ -2160,6 +2401,7 @@ class V42Link:
 
         self.tx_n401 = selected("rx_n401", self.tx_n401, DEFAULT_N401)
         self.rx_n401 = selected("tx_n401", self.rx_n401, DEFAULT_N401)
+        self._rx_n401_open = False
         # A k above both our request and the default is outside the responder's range (9.2.4).
         self.tx_k = selected("rx_k", self.tx_k, DEFAULT_K, max(self.tx_k, DEFAULT_K))
         self.rx_k = selected("tx_k", self.rx_k, DEFAULT_K, max(self.rx_k, DEFAULT_K))
@@ -2213,8 +2455,8 @@ class V42Link:
             # P0: bit 0 = initiator -> responder, bit 1 = responder -> initiator
             tx_dir = 1 if self.calling else 2
             rx_dir = 2 if self.calling else 1
-            self._enc = Encoder(a[1], a[2]) if a[0] & tx_dir else None
-            self._dec = Decoder(a[1], a[2]) if a[0] & rx_dir else None
+            self._enc = encoder(a[1], a[2]) if a[0] & tx_dir else None
+            self._dec = decoder(a[1], a[2]) if a[0] & rx_dir else None
 
     def _ack(self, nr: int, *, received_i: bool = False) -> None:
         """N(R) acknowledges everything before it (§8.4.6)."""
@@ -2429,9 +2671,14 @@ class V42Link:
             n2, n7 = (int(v) for v in spec.split(",")) if "," in spec else (1024, 32)
         except ValueError:
             return
-        self._dec = Decoder(n2, n7)
+        self._dec = decoder(n2, n7)
         self._bis_assumed = True
         self._event(f"V.42bis assumed on receive after SABME without XID (N2={n2}, N7={n7})")
+
+    def _received_before(self, ns: int) -> bool:
+        """Is N(S) one of the frames we already have? The peer has at most k outstanding, so those are the last k before
+        V(R), and a frame still to come is one of the next k. With k over 64 a number can be both; it counts as to come."""
+        return (self.vr - ns - 1) & 0x7F < self.rx_k <= (ns - self.vr) & 0x7F
 
     def _on_i(self, f: bytes) -> None:
         if self.state != "lapm" or len(f) < 3:
@@ -2441,6 +2688,11 @@ class V42Link:
         is_command = f[0] == self.rsp_addr
         self._peer_xid_pause = False
         ns, nr, pf = f[1] >> 1, f[2] >> 1, f[2] & 1
+        if len(f) - 3 > self.rx_n401 and self._rx_n401_open:
+            # Our XID got no answer here, but the peer may have had it and taken its own size from it, and send
+            # 256 octets then. Nothing was agreed, so we take what comes.
+            self.rx_n401 = len(f) - 3
+            self._event(f"no N401 was agreed; the peer sends {self.rx_n401} octets")
         if len(f) - 3 > self.rx_n401:
             self._terminate_for_frame_reject(
                 f"I-frame information length {len(f) - 3} exceeds N401={self.rx_n401}"
@@ -2462,6 +2714,8 @@ class V42Link:
             self.vr = (self.vr + 1) & 0x7F
             self._rej_sent = False
             self._need_rej = False
+            self._gap_ahead = self._gap_ask_at = None
+            self._gap_asked = 0
             self._ack_pending = True
             payload = bytes(f[3:])
             self.stats["i_rx"] += 1
@@ -2492,7 +2746,28 @@ class V42Link:
             if is_command and pf:
                 self._s(RNR if self._local_busy else RR, False, 1)
                 self._ack_pending = False
+        elif self._received_before(ns):
+            # Nothing is missing, so there is nothing to ask for: say again what we have. The peer sends such a copy when
+            # our acknowledgement comes after its timer, or when our answer to an earlier poll (N(R) from before these
+            # frames) sends it back, §8.4.8. A REJ made it go back once more, and it left a REJ exception open that a
+            # frame really lost next could not open again (32 of 45 REJs on 50 recorded calls, 2026-12-28).
+            self.stats["i_copies"] += 1
+            if is_command and pf:
+                self._send_status_final()
+            else:
+                self._ack_pending = True
         else:
+            # §8.5.1, last paragraph: N(S) that no longer goes up says the peer went back over the requested frame and it
+            # was lost again. Ask again then, each time that is seen, and not before: the first REJ may still be on its way.
+            ahead = (ns - self.vr) & 0x7F
+            first = self._gap_ahead is None                        # a REJ that has left was for a damaged frame
+            if self._rej_sent and (self._rej_stale() if first else ahead <= self._gap_ahead):
+                self._rej_sent = False
+                self.stats["rej_again"] += 1
+            self._gap_ahead = ahead
+            self._gap_quiet()
+            if first and self._rej_sent:                           # and counts for this gap: so does its time
+                self._gap_ask_at = self._rej_until
             if not self._rej_sent:
                 if is_command and pf:
                     # V.42 §§8.4.2/8.5.1: a sequence-gap I command with
@@ -2502,8 +2777,7 @@ class V42Link:
                     self._s(REJ, False, 1)
                     self.stats["rej_tx"] += 1
                     self._trace_lapm_event("rej_tx")
-                    self._rej_sent = True
-                    self._need_rej = False
+                    self._rej_left()
                     self._ack_pending = False
                 else:
                     self._need_rej = True

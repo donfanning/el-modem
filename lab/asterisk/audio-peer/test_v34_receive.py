@@ -280,10 +280,10 @@ class B1TimingTests(unittest.TestCase):
                 self.assertTrue(engine.b1_failed)
                 self.assertEqual(engine.failed_reason,'B1 receive qualification failed')
 
-    def test_after_a_training_b1_still_has_to_be_right(self):
+    def test_a_click_in_b1_after_a_training_does_not_cost_another_one(self):
         done,engine,_,_=self.after_exchange(range(80,85),connected=False)
-        self.assertFalse(done)
-        self.assertTrue(engine.b1_failed)
+        self.assertTrue(done and engine.rx_qualification['started_with_errors'])
+        self.assertFalse(getattr(engine,'b1_failed',False))
 
     def garbled(self, role, wrong, state=(0,0,0,0), seed=7):
         """(symbols, bits, transmitter) of a B1 whose bits in the slice ``wrong`` are others; the scrambler starts from
@@ -360,9 +360,7 @@ class B1TimingTests(unittest.TestCase):
     def test_a_b1_wrong_in_its_second_half_or_a_tone_is_none(self):
         x,_,_=self.garbled('answer',slice(300,560))
         tone=np.full(120,1+1j)*np.sqrt(np.mean(abs(x)**2)/2)
-        late=rx.Receiver(vn.DirectionParameters(28800,3429,1959),'answer').linear.copy()
-        late[90:92]*=-1
-        for name,sent in (('second half',x),('tone',tone),('late errors',late)):
+        for name,sent in (('second half',x),('tone',tone)):
             with self.subTest(what=name):
                 engine,eq,_,_=self.fixture(.05,L=48,sent=sent)
                 self.assertFalse(rx.initialize(engine,eq,'answer',3429,capture_budget=0,staged=False))

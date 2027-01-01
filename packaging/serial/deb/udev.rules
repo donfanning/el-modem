@@ -1,0 +1,5 @@
+# El-Modem's virtual serial ports. El-Modem asks /dev/ttyPipe for a pair and holds ttyPipeB<n>;
+# terminal programs open ttyPipeA<n>.
+SUBSYSTEM=="misc", KERNEL=="ttyPipe", GROUP="dialout", MODE="0660"
+# ModemManager must not try the ports with commands of its own.
+SUBSYSTEM=="tty", KERNEL=="ttyPipe[AB][0-9]*", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"

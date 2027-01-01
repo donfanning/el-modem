@@ -20,7 +20,8 @@ class PenaltyProtocolTests(unittest.TestCase):
 
     def test_alpha_matches_actual_production_ridge(self):
         rng = np.random.default_rng(2)
-        matrix = rng.standard_normal((120, 48)) + 1j * rng.standard_normal((120, 48))
+        z = rng.standard_normal(2 * 119 + 48) + 1j * rng.standard_normal(2 * 119 + 48)
+        matrix = np.lib.stride_tricks.sliding_window_view(z, 48)[::2]      # each symbol's row is the last, two samples on
         known = rng.standard_normal(120) + 1j * rng.standard_normal(120)
         receiver = Phase3Rx(3428.5714285714284, 1959.1836734693877, 'answer')
         receiver._design = lambda start, count: matrix

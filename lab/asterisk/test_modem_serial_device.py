@@ -119,6 +119,58 @@ class NativeDteSettingsTests(unittest.TestCase):
             os.close(slave)
 
 
+class KernelMarkTests(unittest.TestCase):
+    """RHEL 9's kernel gives a data byte ff once with PARMRK, others twice."""
+
+    def ask(self, answer):
+        reads = iter([bytes([i]) for i in answer])
+        modem_serial_device.parmrk_is_clear.cache_clear()
+        self.addCleanup(modem_serial_device.parmrk_is_clear.cache_clear)
+        with mock.patch.object(modem_serial_device.os, "openpty", return_value=(3, 4)), \
+                mock.patch.object(modem_serial_device.os, "close"), \
+                mock.patch.object(modem_serial_device.os, "write"), \
+                mock.patch.object(modem_serial_device.os, "read", side_effect=lambda *_: next(reads)), \
+                mock.patch.object(modem_serial_device.tty, "setraw"), \
+                mock.patch.object(modem_serial_device.termios, "tcgetattr", return_value=[0] * 7), \
+                mock.patch.object(modem_serial_device.termios, "tcsetattr"):
+            return modem_serial_device.parmrk_is_clear()
+
+    def test_the_kernel_is_asked(self):
+        self.assertTrue(self.ask(b"\xff\xffx"))
+        self.assertFalse(self.ask(b"\xffx"))
+
+    def test_without_an_answer_the_data_goes_first(self):
+        modem_serial_device.parmrk_is_clear.cache_clear()
+        self.addCleanup(modem_serial_device.parmrk_is_clear.cache_clear)
+        with mock.patch.object(modem_serial_device.os, "openpty", side_effect=OSError(28, "no more ptys")):
+            self.assertFalse(modem_serial_device.parmrk_is_clear())
+
+    def test_a_real_port_never_changes_the_terminals_data(self):
+        """On whatever kernel this runs."""
+        import tty
+        import pty
+        import time
+        data = b"\xff\x00\x00a\xff\xffb\xff" + bytes(range(256))
+        master, slave = pty.openpty()
+        tty.setraw(slave)
+        with mock.patch.object(modem_serial_device.termios, "TIOCEXCL", 0, create=True), \
+                mock.patch.object(modem_serial_device.fcntl, "ioctl", side_effect=OSError(25, "not a line")), \
+                mock.patch.object(modem_serial_device, "normalize_device", side_effect=lambda name: name):
+            try:
+                port = DeviceSerial(os.ttyname(slave), 9600)
+            except (OSError, ValueError):
+                self.skipTest("a pty does not pass for a port here")
+            os.write(master, data)
+            got, breaks, end = b"", 0, time.monotonic() + 2
+            while len(got) < len(data) and time.monotonic() < end:
+                got += port.service([port.fd])[0]
+                breaks += port.take_break_events()
+            os.close(port.fd)
+        os.close(master)
+        os.close(slave)
+        self.assertEqual((got, breaks), (data, 0))
+
+
 class PosixBreakQueueTests(unittest.TestCase):
     def test_output_pending_includes_application_and_tty_queues(self):
         ser = object.__new__(DeviceSerial)
@@ -179,6 +231,101 @@ class PosixBreakQueueTests(unittest.TestCase):
             ser._break_active = False
             ser._flush()
         self.assertEqual(written, [(42, b"after-break")])
+
+    def port(self, queued):
+        """A port with so many bytes still to send, and what is done to it."""
+        ser, done = object.__new__(DeviceSerial), []
+        ser.fd, ser._pending, ser._hardware_flow, ser._break_active = 42, bytearray(), False, False
+        ser._start_break = lambda ms: (done.append(ms), setattr(ser, '_break_active', True))
+        ser._output_sent = lambda: not queued[0]
+        patch = mock.patch.object(modem_serial_device.os, "write", side_effect=lambda fd, data: done.append(bytes(data)) or len(data))
+        return ser, done, patch
+
+    def test_breaks_wait_for_their_place_and_the_modem_does_not(self):
+        queued = [7]
+        ser, done, patch = self.port(queued)
+        with patch:
+            ser._pending += b"one"
+            self.assertTrue(ser.send_break(10))
+            ser._pending += b"two"
+            self.assertTrue(ser.send_break(20))
+            ser._pending += b"three"
+            ser._flush(); ser._flush()
+            self.assertEqual(done, [b"one"])            # its 7 bytes and these are not sent yet
+            queued[0] = 0
+            ser._pass_breaks(); ser._flush()
+            self.assertEqual(done, [b"one", 10])
+            ser._break_active = False
+            ser._flush(); ser._flush()
+            ser._break_active = False
+            ser._flush()
+        self.assertEqual(done, [b"one", 10, b"two", 20, b"three"])
+
+    def test_an_adapter_with_bytes_of_its_own_keeps_only_the_break_waiting(self):
+        import threading
+        import time
+        ser, done, patch = self.port([0])
+        del ser._start_break
+        ser._closing, ser._break_on_line, sent, calls = threading.Event(), False, threading.Event(), []
+
+        def ioctl(_fd, request, *_args):
+            if request == modem_serial_device.SET_BREAK:
+                sent.wait(5)                    # as Linux does with an adapter that is still sending
+            calls.append(request)
+        with patch, mock.patch.object(modem_serial_device.fcntl, "ioctl", side_effect=ioctl), \
+                mock.patch.object(modem_serial_device.os, "dup", return_value=43), \
+                mock.patch.object(modem_serial_device.os, "close"):
+            started = time.monotonic()
+            self.assertTrue(ser.send_break(30))
+            ser._pending += b"behind"
+            ser._flush()
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertEqual((calls, done), ([], []))
+            sent.set()
+            started = time.monotonic()
+            ser._break_thread.join(5)
+            self.assertGreaterEqual(time.monotonic() - started, .02)
+            ser._flush()
+        self.assertEqual(calls, [modem_serial_device.SET_BREAK, modem_serial_device.CLEAR_BREAK])
+        self.assertEqual(done, [b"behind"])
+
+    def test_a_break_that_ends_while_the_next_is_looked_at_changes_no_order(self):
+        ser, done, patch = self.port([0])
+        with patch:
+            ser.send_break(10)
+            ser._pending += b"between"
+            ser.send_break(20)
+            looks = iter([True])                # on the line at the first look, over at the next
+            ser._on_break = lambda: next(looks, False)
+            ser._pass_breaks()
+            self.assertEqual(done, [10])
+            ser._on_break = lambda: False
+            ser._flush()
+        self.assertEqual(done, [10, b"between", 20])
+
+    def test_after_a_break_the_adapter_refused_no_other_is_tried(self):
+        ser, done, patch = self.port([0])
+        with patch:
+            ser.send_break(10)
+            ser.send_break(20)
+            ser._no_break, ser._break_active = True, False          # as the thread leaves it
+            ser._pass_breaks()
+            ser._pending += b"data"
+            ser._flush()
+        self.assertEqual(done, [10, b"data"])
+
+    def test_an_adapter_without_break_says_so_and_goes_on(self):
+        ser, done, patch = self.port([0])
+
+        def refuse(_ms):
+            raise OSError(25, "not supported")
+        ser._start_break = refuse
+        with patch:
+            self.assertFalse(ser.send_break(10))
+            self.assertFalse(ser.send_break(10))
+            ser._pending += b"data"
+            ser._flush()
+        self.assertEqual(done, [b"data"])
 
 
 if __name__ == "__main__":

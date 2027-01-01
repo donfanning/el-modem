@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+name=el-modem-serial
+version=@VERSION@
+headers="apt install linux-headers-"
+
+@READY@
+
+case "$1" in
+configure)
+    # Builds, signs and installs for the installed kernels; the same helper every Debian DKMS package uses.
+    if [ -x /usr/lib/dkms/common.postinst ]; then
+        /usr/lib/dkms/common.postinst "$name" "$version" "/usr/share/$name" "" "$2" || built=no
+    else
+        { dkms add -m "$name" -v "$version" || true; dkms install -m "$name" -v "$version"; } || built=no
+    fi
+    load_driver
+    ;;
+esac
+exit 0

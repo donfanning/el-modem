@@ -9,8 +9,11 @@ carrier at 8 kHz.
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import numpy as np
+
+import dsp_native
 
 FS = 8000
 # Transmit level. V.2 (11/88) 2.3(i): the one-minute mean power on the switched network shall not exceed -13 dBm0,
@@ -130,17 +133,21 @@ def qam_modulate_steps(symbols, baud: float, fc: float, rms: float, beta: float 
     # Bound temporary vectors: full-vector evaluation corrupted startup
     # samples on long (over 32K-sample) waveforms in the pinned NumPy build.
     # The bounded form preserves the same pulse equation and exact prefix.
+    native = dsp_native.module("V34_NATIVE", "v34_pulses")
     for start in range(0, n, block):
         stop = min(n, start + block)
         sample = np.arange(start, stop)
-        t = sample / FS - span * T                 # lead-in for pulse tails
-        base = np.zeros(stop - start, dtype=complex)
-        k0 = np.floor((t * baud) - delay).astype(int)
-        for off in range(-span, span + 1):
-            k = k0 + off
-            ok = (k >= 0) & (k < len(a))
-            tau = t - (k + delay) * T
-            base[ok] += a[k[ok]] * rrc(tau[ok], T, beta)
+        if native is not None:
+            base = native.v34_pulses(np.ascontiguousarray(a), baud, FS, beta, span, delay, start, stop)
+        else:
+            t = sample / FS - span * T                 # lead-in for pulse tails
+            base = np.zeros(stop - start, dtype=complex)
+            k0 = np.floor((t * baud) - delay).astype(int)
+            for off in range(-span, span + 1):
+                k = k0 + off
+                ok = (k >= 0) & (k < len(a))
+                tau = t - (k + delay) * T
+                base[ok] += a[k[ok]] * rrc(tau[ok], T, beta)
         if baseband:
             out[start:stop] = base * scale
         else:
@@ -163,22 +170,38 @@ class Scrambler:
         self.reg = [y] + self.reg[:-1]
         return y
 
+    def run(self, bits) -> list[int]:
+        """``step`` for each of these bits."""
+        return list(self.line(bits))
+
+    def line(self, bits) -> list[int] | bytes:
+        """``run``, as the compiled code gives them and takes them."""
+        native = dsp_native.module("V34_NATIVE", "v34_scramble")
+        if native is None:
+            return [self.step(bit) for bit in bits]
+        line, reg = native.v34_scramble(dsp_native.as_bits(bits), self.reg, self.tap)
+        self.reg = list(reg)
+        return line
+
 
 def s_signal(n: int, bar: bool = False) -> np.ndarray:
     """S: point 0, point 0 rotated CCW 90, ... S-bar: point 0 rotated 180, CCW 270, ... (10.1.3.7)."""
     base = [P0, P0 * 1j]
     if bar:
         base = [-P0, -P0 * 1j]
-    return np.array([base[i % 2] for i in range(n)])
+    return np.resize(np.array(base), n)
 
 
+@lru_cache(maxsize=1)
 def pp_signal() -> np.ndarray:
     out = []
     for k in range(72):
         for i in range(4):
             ang = math.pi * (k * i + 4) / 6 if k % 3 == 1 else math.pi * k * i / 6
             out.append(complex(math.cos(ang), math.sin(ang)))
-    return np.array(out)
+    out = np.array(out)
+    out.setflags(write=False)
+    return out
 
 
 def constellation_points(constellation: int) -> list[complex]:
@@ -195,6 +218,7 @@ def constellation_points(constellation: int) -> list[complex]:
     return out
 
 
+@lru_cache(maxsize=64)
 def rotation_of(p: complex) -> int:
     """Rotation index n (0..3) such that p = C16[q] * ROT_CW[n] for some quarter index q, i.e. the clockwise
     90-degree turns applied to whichever quarter-superconstellation point was selected.  This is the value the
@@ -233,22 +257,12 @@ def trn_symbols(n: int, role: str, constellation: int = 4,
     if sc.tap != expected_tap:
         raise ValueError(f"{role} TRN requires scrambler tap {expected_tap}, got {sc.tap}")
     if constellation == 4:
-        out = []
-        for _ in range(n):
-            i1 = sc.step(1)
-            i2 = sc.step(1)
-            out.append(P0 * ROT_CW[2 * i2 + i1])
-        return np.array(out), sc
-    out = []
-    for _ in range(n):
-        i1 = sc.step(1)
-        i2 = sc.step(1)
-        q1 = sc.step(1)
-        q2 = sc.step(1)
-        q = 2 * q2 + q1
-        p = complex(*C16[q])
-        out.append(p * ROT_CW[2 * i2 + i1])
-    return np.array(out), sc
+        points, weights = np.array([P0 * ROT_CW[turn] for turn in range(4)]), (1, 2)
+    else:                                                                      # I1, I2, Q1, Q2
+        points = np.array([complex(*C16[quarter]) * ROT_CW[turn] for quarter in range(4) for turn in range(4)])
+        weights = 1, 2, 4, 8
+    line = np.frombuffer(bytes(sc.line(b'\1' * (len(weights) * n))), dtype=np.uint8).reshape(n, len(weights))
+    return points[line @ weights], sc
 
 
 def j_symbols(pattern: list[int], reps: int, role: str, sc: Scrambler, z0: int = 0, constellation: int = 4) -> tuple[np.ndarray, int]:
@@ -313,10 +327,33 @@ class StreamQam:
         self._M = None
         self.preemphasis = None
         self.fill: callable | None = None                  # called to obtain more symbols when the queue runs low
+        self._clock, self._before = None, None
+        self.epoch: int | None = None                      # the clock at symbol 0 of the first chunk
 
     @property
     def rendered_symbols(self) -> int:
         return self.rendered_chunks * self.chunk
+
+    def follow(self, clock, before: "StreamQam | None" = None) -> "StreamQam":
+        """Send as one transmitter with ``before``, over the silence between the two: the symbol times and the carrier
+        phase go on as if it had never stopped. ``clock()`` gives the number of the next sample on the line; it is read
+        when the first sample is taken. A far end that keeps the equalizer it trained in phase 3 needs this: one
+        can offer 4800 bit/s on a perfect line, and 33600 only when the two happen to agree."""
+        self._clock, self._before = clock, before
+        return self
+
+    def _join(self) -> int:
+        """Set this transmitter where the one before it would be now. Returns the samples of the first chunk that lie
+        in the past."""
+        now, self._clock = self._clock(), None
+        before, self._before = self._before, None
+        self.epoch = now
+        if before is None or before.epoch is None or (before.baud, before.fc) != (self.baud, self.fc):
+            return 0
+        self.epoch = before.epoch
+        self.rendered_chunks, late = divmod(now - before.epoch, self.samples_per_chunk)
+        self.queue[:0] = [0j] * math.ceil(late * self.baud / FS - 1e-9)       # the symbols that went by in this chunk
+        return late
 
     def set_constellation(self, constellation: int) -> None:
         """Re-normalise for a different constellation, keeping the level continuous.
@@ -364,7 +401,7 @@ class StreamQam:
             self._chunk_rot = np.exp(2j * math.pi * self.fc * n / FS)
         return self._M
 
-    def _render_chunk(self) -> None:
+    def _render_chunk(self) -> np.ndarray:
         need = self.chunk + self.span
         while len(self.queue) < need and self.fill is not None:
             self.fill(self)
@@ -374,20 +411,32 @@ class StreamQam:
         if len(cur) < self.chunk:
             self.underrun_symbols = getattr(self, 'underrun_symbols', 0) + self.chunk - len(cur)   # zero-padded: nothing queued
         cur = cur + [0j] * (self.chunk - len(cur))
-        ctx = np.array(self.history + cur + ahead)
         M = self._matrix()
-        base = M @ ctx
         rot = self._chunk_rot ** self.rendered_chunks
-        out = (base * self._carrier * rot).real * (self.rms / math.sqrt(self.power / 2))
+        scale = self.rms / math.sqrt(self.power / 2)
+        native = dsp_native.module('V34_NATIVE', 'v34_render')
+        if native is not None:
+            out = native.v34_render(M, self._carrier, self.history + cur + ahead, complex(rot * scale))
+        else:
+            out = (M @ np.array(self.history + cur + ahead) * self._carrier * rot).real * scale
         if self.preemphasis is not None:
             out = self.preemphasis.process(out)
         self.history = (self.history + cur)[-self.span:]
         del self.queue[:self.chunk]
         self.rendered_chunks += 1
-        self.buf = np.concatenate([self.buf, out])
+        return out
 
     def read(self, n: int) -> np.ndarray:
-        while len(self.buf) < n:
-            self._render_chunk()
+        if self._clock is not None:
+            late = self._join()
+            if late:
+                self.buf = np.concatenate([self.buf, self._render_chunk()])[late:]
+        held = len(self.buf)
+        if held < n:
+            parts = [self.buf] if held else []
+            while held < n:
+                parts.append(self._render_chunk())
+                held += len(parts[-1])
+            self.buf = parts[0] if len(parts) == 1 else np.concatenate(parts)
         out, self.buf = self.buf[:n], self.buf[n:]
         return out

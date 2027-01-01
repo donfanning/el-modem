@@ -7,8 +7,10 @@ stateful inverse is implemented.
 """
 from __future__ import annotations
 
+import copy
 from collections.abc import Sequence
 
+import dsp_native
 import v34_g711 as g711
 from v90_dil import g711_ucode_codewords
 
@@ -17,12 +19,12 @@ class _GpcDescrambler:
     """Inverse of the encoder's 23-bit self-synchronizing GPC recurrence."""
 
     def __init__(self) -> None:
-        self.history = [0] * 23
+        self.state = 0                  # the last 23 bits, the newest lowest
 
     def step(self, bit: int) -> int:
-        decoded = int(bit) ^ self.history[17] ^ self.history[22]
-        self.history = [int(bit), *self.history[:22]]
-        return decoded
+        state, bit = self.state, int(bit)
+        self.state = ((state << 1) | bit) & 0x7fffff
+        return bit ^ ((state >> 17) & 1) ^ ((state >> 22) & 1)
 
 
 class V90DigitalPhase4Receiver:
@@ -62,14 +64,15 @@ class V90DigitalPhase4Receiver:
                 or profile.get("constellations"))
         if maps is None or len(selectors) != 6:
             raise ValueError("CP profile must define six selected constellations")
-        self.code_sets = []
+        code_sets = []
         for selector in selectors:
             if not 0 <= selector < len(maps):
                 raise ValueError("CP selects a missing constellation")
             points = tuple(sorted({int(v) for v in maps[selector]}, reverse=True))
             if not points or any(not 0 <= point <= 127 for point in points):
                 raise ValueError("CP contains an empty or invalid Ucode set")
-            self.code_sets.append(points)
+            code_sets.append(points)
+        self.code_sets = tuple(code_sets)                     # for good: copies share them
         capacity = 1
         for points in self.code_sets:
             capacity *= len(points)
@@ -86,7 +89,19 @@ class V90DigitalPhase4Receiver:
             self._codeword_to_point[codeword ^ 0x80] = (ucode, 0)
         if len(self._codeword_to_point) != 256:
             raise ValueError("G.711 signed Ucode codewords are not unique")
+        native = dsp_native.module("V92_NATIVE", "V90Frames")
+        self._native = None if native is None else native.V90Frames(
+            [[int(table[point]) for point in points] for points in self.code_sets], self.k)
+        self._peaks: tuple[bytes, ...] | None = None
         self.reset()
+
+    def __deepcopy__(self, memo) -> V90DigitalPhase4Receiver:
+        """A second decoder from the same state on. The tables do not change after the constructor and are shared:
+        copying them took most of a packet's time for every frame of B1d."""
+        other = copy.copy(self)
+        other._gpc = copy.copy(self._gpc)
+        other._pending = list(self._pending)
+        return other
 
     def reset(self) -> None:
         """Reset at a standard-defined B1d or data-block boundary."""
@@ -96,10 +111,18 @@ class V90DigitalPhase4Receiver:
 
     def decode_codewords(self, codewords: bytes | bytearray | Sequence[int]) -> list[int]:
         """Decode complete six-octet mapper frames; retain any partial tail."""
-        values = [int(value) for value in codewords]
-        if any(not 0 <= value <= 255 for value in values):
-            raise ValueError("G.711 codewords must be octets")
-        self._pending.extend(values)
+        if type(codewords) not in (bytes, bytearray):
+            codewords = [int(value) for value in codewords]
+            if any(not 0 <= value <= 255 for value in codewords):
+                raise ValueError("G.711 codewords must be octets")
+        self._pending.extend(codewords)
+        if self._native is not None and len(self._pending) >= 6:
+            whole = len(self._pending) // 6 * 6
+            got = self._native.decode(bytes(self._pending[:whole]), self._gpc.state, self._previous_sign5)
+            if got is not None:                          # None: not all of them are points; below says which is not
+                bits, self._gpc.state, self._previous_sign5 = got
+                del self._pending[:whole]
+                return list(bits)
         output: list[int] = []
         while len(self._pending) >= 6:
             points = []
@@ -115,6 +138,24 @@ class V90DigitalPhase4Receiver:
             output.extend(self._decode_frame(points, signs))
             del self._pending[:6]
         return output
+
+    def peaks(self) -> tuple[bytes, ...]:
+        """The two frames of signal R (8.6.4): the highest level of each interval with the signs +++--- or ---+++."""
+        if self._peaks is None:
+            of = {point: codeword for codeword, point in self._codeword_to_point.items()}
+            self._peaks = tuple(bytes(of[points[0], sign if at < 3 else 1 - sign] for at, points in enumerate(self.code_sets))
+                                for sign in (0, 1))
+        return self._peaks
+
+    def look_ahead(self, frames: bytes):
+        """What whole frames decode to, for ``take``. None: not in one step. Nothing changes yet."""
+        if self._native is None or self._pending:
+            return None
+        return self._native.decode(frames, self._gpc.state, self._previous_sign5)
+
+    def take(self, decoded) -> bytes:
+        bits, self._gpc.state, self._previous_sign5 = decoded
+        return bits
 
     def discard_frame(self) -> None:
         """Drop codewords that would not decode (an RTP erasure, say), so decoding resumes after them.

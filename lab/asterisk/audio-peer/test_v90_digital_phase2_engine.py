@@ -569,10 +569,10 @@ class V90DigitalAnswererPhase2EngineTests(unittest.TestCase):
             engine._apply_measured_info1d_offset([Phase2Action(0, "info1d")])
             rates = [b["max_rate"] for b in engine._signals.info1d_fields["blocks"]]
             # INFO0a still suppresses unsupported intermediate baud rates.
-            self.assertEqual(rates, [12, 0, 0, 0, 0, 12])
+            self.assertEqual(rates, [9, 0, 0, 0, 0, 12])          # Table 8: 21600 at most at 2400 baud
             self.assertIn(("phase2-info1d-projection", {
                 "enabled": False, "probe_snr_db": 20.0,
-                "rates": [12, 0, 0, 0, 0, 12],
+                "rates": [9, 0, 0, 0, 0, 12],
             }), engine.events)
         finally:
             engine.close()

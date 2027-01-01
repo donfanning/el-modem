@@ -9,7 +9,8 @@ Inputs:
   --release DIR        the published archives and their SHA256SUMS
   --previous DIR       the previous source pack, unpacked; --previous-notices DIR likewise
   --previous-release DIR  the previous archives: carried-over upstream sources are accepted only when the NumPy,
-                       Numba and llvmlite binaries are byte-identical to the ones those sources were matched to
+                       Numba and llvmlite binaries are byte-identical to the ones those sources were matched to;
+                       the sources of one that is in no archive any more are left out
   --repo DIR --tag TAG the public repository and the release tag
   --rust VERSION COMMIT   the compiler recorded inside the IAX extension
   --apt-uris FILE      `apt-get --print-uris source --download-only PKG=VERSION` output from a matching Ubuntu
@@ -28,10 +29,36 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 import zipfile
 
-ALL = ('linux-x86_64', 'macos-arm64', 'macos-x86_64', 'windows-x86_64')
+ALL = ('linux-arm64', 'linux-x86_64', 'macos-arm64', 'macos-x86_64', 'windows-x86_64')
 BUILD_TOOLS = ('pyinstaller', 'pyinstaller-hooks-contrib', 'maturin')    # bundled bootloader/hooks, extension builder
 NUMERIC = ('numpy', 'numba', 'llvmlite')
+ONLY_FOR = {'LLVM': 'llvmlite', 'llvmlite-build-recipes': 'llvmlite'}   # carried-over sources that serve one of them alone
 NOTICE = re.compile(r'(licen[cs]es?|copying|copyrights?|notices?|unlicense|authors)([.\-_].*)?$', re.I)
+# A target's first release has no earlier one to compare with: what its numerical files were matched to by hand instead.
+# linux-arm64 (2026-12-31): every file is the one in PyPI's numpy 1.26.4 wheel (sha256 7ab55401...), whose OpenBLAS names
+# the version, build options and compilers of the linux-x86_64 wheel's. Only that one also holds libquadmath (gcc-centos7).
+FIRST_RELEASE = {'linux-arm64': dict(
+    files={'numpy': 'ea17bea9370c62a99e2564c395aa26b9d966848ece1fc5c254f8de7ff20efe2a'},
+    like='linux-x86_64', without=('gcc-centos7',))}
+# The upstream sources no inventory names, which the previous pack hands on: a target whose archive has the library (or
+# which the pack serves with the driver or installer) is not complete without them.
+LINUX = tuple(t for t in ALL if t.startswith('linux'))
+MACOS = tuple(t for t in ALL if t.startswith('macos'))
+UPSTREAM = {                                    # package: (targets, its files under upstream/)
+    'OpenBLAS': (ALL, ('openblas/OpenBLAS-c2f4bdbb.tar.gz',)),
+    'openblas-build-recipes': (ALL, ('openblas-build-recipes/openblas-libs-1949e84a.tar.gz',)),
+    'multibuild': (ALL, ('openblas-build-recipes/multibuild-4eb85568.tar.gz',)),
+    'LLVM': (ALL, ('llvm/llvm-project-15.0.7.src.tar.xz',)),
+    'llvmlite-build-recipes': (ALL, ('llvmlite/llvmlite-v0.44.0-build-recipes.tar.gz',)),
+    'gcc-centos7': (('linux-x86_64',), ('gcc-centos7/gcc-4.8.5-44.el7.src.rpm',)),
+    'serialsim': (LINUX, ('serialsim/serialsim-60c0f40d.tar.gz',)),
+    'gcc-macos': (MACOS, ('gcc-macos/gcc-11.3.0-2-isuruf.tar.gz',)),
+    'gfortran-install': (MACOS, ('openblas-build-recipes/gfortran-install-47bb0df1.tar.gz',)),
+    'ncurses-macos': (MACOS, ('ncurses/ncurses-5.9.tar.gz', 'ncurses/ncurses-5.9-20120616-patch.sh.bz2')),
+    'gcc-windows': (('windows-x86_64',), ('gcc-windows/gcc-10.3.0.tar.xz',)),
+    'rtools-mxe': (('windows-x86_64',), ('rtools-mxe-5164.tar.gz',)),
+    'InnoSetup': (('windows-x86_64',), ('innosetup/InnoSetup-6.7.0.tar.gz',)),
+    'libffi-cpython': (('windows-x86_64',), ('libffi/libffi-3.4.4-cpython-deps.tar.gz',))}
 TEXT = ('.txt', '.md', '.rst', '.rtf', '')
 
 
@@ -53,8 +80,9 @@ def fetch(url):
         return response.read()
 
 
-def read_release(directory):
-    """{target: (inventory, rust inventory, build requirements, manifest)} from archives that match SHA256SUMS."""
+def read_release(directory, first=()):
+    """{target: (inventory, rust inventory, build requirements, manifest)} from archives that match SHA256SUMS.
+    The targets in ``first`` may be missing: this is the release before their first."""
     sums = dict(reversed(line.split()) for line in (directory / 'SHA256SUMS').read_text().splitlines() if line.strip())
     out = {}
     for name, expected in sums.items():
@@ -74,8 +102,9 @@ def read_release(directory):
             req = member('/qualification/build-dependencies.txt')
             out[target] = (json.loads(member('/third-party/inventory.json')), json.loads(rust) if rust else None,
                            req.decode() if req else '', json.loads(member('/MANIFEST.json')))
-    if set(out) != set(ALL):
-        raise ValueError('release archives missing: ' + ', '.join(sorted(set(ALL) - set(out))))
+    missing = set(ALL) - set(out) - set(first)
+    if missing:
+        raise ValueError('release archives missing: ' + ', '.join(sorted(missing)))
     return out, sums
 
 
@@ -86,7 +115,7 @@ def needed(release):
         need.setdefault(key, set()).add(target)
     for target, (inv, rust, req, _manifest) in release.items():
         for dist in inv['python_distributions']:
-            if canon(dist['name']) != 'el-modem-iax':            # our own extension: in the application source
+            if canon(dist['name']) not in ('el-modem-iax', 'el-modem-dsp'):    # ours: in the application source
                 add(('pypi', canon(dist['name']), dist['version']), target)
         pins = dict(line.split('==') for line in req.split() if '==' in line)
         for tool in BUILD_TOOLS:
@@ -104,14 +133,46 @@ def needed(release):
 
 
 def check_numeric_unchanged(release, previous):
-    """The carried-over compiler/OpenBLAS/LLVM sources were matched to these exact binaries."""
+    """The carried-over compiler/OpenBLAS/LLVM sources were matched to these exact binaries. A package that an archive
+    no longer has needs none of them; one that is new, or whose files aren't the ones matched, needs a new review.
+    Returns {target: the numerical packages in its archive}."""
+    shipped = {}
     for target in ALL:
         def natives(inv):
-            return {n['name'].replace('\\', '/'): n['sha256'] for n in inv['native_libraries']
-                    if n['name'].replace('\\', '/').split('/')[0].split('.')[0] in NUMERIC}
-        new, old = natives(release[target][0]), natives(previous[target][0])
-        if not new or new != old:
+            found = {}
+            for n in inv['native_libraries']:
+                name = n['name'].replace('\\', '/')
+                if name.split('/')[0].split('.')[0] in NUMERIC:
+                    found.setdefault(name.split('/')[0].split('.')[0], {})[name] = n['sha256']
+            return found
+        new = natives(release[target][0])
+        if target in previous:
+            old = natives(previous[target][0])
+            same = all(files == old.get(package) for package, files in new.items())
+        else:
+            same = {p: digest(json.dumps(f, sort_keys=True).encode()) for p, f in new.items()} == FIRST_RELEASE[target]['files']
+        if not new or not same:
             raise ValueError(target + ': numerical libraries changed; their upstream sources need a new review')
+        shipped[target] = set(new)
+    return shipped
+
+
+def carried_targets(record, shipped):
+    """The targets a carried-over upstream source is for now."""
+    owner = ONLY_FOR.get(record['package'])
+    targets = record['targets'] + [t for t, new in FIRST_RELEASE.items() if t not in record['targets']
+                                   and new['like'] in record['targets'] and record['package'] not in new['without']]
+    return [t for t in targets if owner is None or t not in shipped or owner in shipped[t]]
+
+
+def check_upstream(records, shipped):
+    """Every file of UPSTREAM is there for every target that needs it."""
+    have = {(r['file'], t) for r in records for t in r['targets']}
+    missing = sorted(f'{file} ({target})' for package, (targets, files) in UPSTREAM.items() for file in files
+                     for target in carried_targets(dict(package=package, targets=list(targets)), shipped)
+                     if ('upstream/' + file, target) not in have)
+    if missing:
+        raise ValueError('the previous pack lacks upstream sources: ' + ', '.join(missing))
 
 
 class Pack:
@@ -230,32 +291,33 @@ def add_ubuntu(pack, name, version, targets, uris):
 def add_rpm(pack, name, version, targets, verified):
     """A source RPM fetched by fetch_rpm_sources.py inside the build distribution, whose signature rpm -K checked."""
     file = f'{name}-{version}.src.rpm'
-    if pack.reuse(f'rpm/{file}', targets):
-        return
     record = verified.get(file)
+    old = pack.old.get(f'rpm/{file}')
+    if old is not None and (record is None or record['sha256'] == old['sha256']) and pack.reuse(f'rpm/{file}', targets):
+        return                                              # one checked for this release goes before the previous pack's
     if record is None:
         raise ValueError(f'{file} is not among the signature-checked source RPMs (run fetch_rpm_sources.py)')
-    data = (verified['__dir__'] / file).read_bytes()
+    data = (record['directory'] / file).read_bytes()
     if digest(data) != record['sha256']:
         raise ValueError('source RPM changed after its signature check: ' + file)
     pack.write(f'rpm/{file}', data, package=name, version=version, targets=sorted(targets), url=record.get('url'),
                verification=record['verification'], status='SIGNATURE_VERIFIED')
 
 
-def read_rpm_sources(directory, release=None, sums=None):
-    """{file: record} from fetch_rpm_sources.py's VERIFIED.json, which the Linux CI job wrote beside the build it
-    checked; empty without a directory. With the release, the file must belong to the Linux archive in it."""
+def read_rpm_sources(directory, release=None, sums=None, target='linux-x86_64'):
+    """{file: record} from fetch_rpm_sources.py's VERIFIED.json, which a Linux CI job wrote beside the build it
+    checked; empty without a directory. With the release, the file must belong to ``target``'s archive in it."""
     if directory is None:
         return {}
     verified = json.loads((directory / 'VERIFIED.json').read_text())
     binding, sources = verified['binding'], verified['sources']
     if release is not None:
-        manifest = release['linux-x86_64'][3]
+        manifest = release[target][3]
         if binding.get('executable_sha256') != manifest.get('artifact_sha256'):
             raise ValueError('source RPMs were checked for a different Linux executable')
         if binding.get('revision') is None or binding.get('revision') != manifest.get('source_revision'):
             raise ValueError('source RPMs were checked for a different revision')
-        archives = [name for name in sums if name.endswith('-linux-x86_64.zip')]
+        archives = [name for name in sums if name.endswith(f'-{target}.zip')]
         if len(archives) != 1 or binding.get('archive') != archives[0] or not binding.get('archive_sha256') \
                 or binding['archive_sha256'] != sums[archives[0]]:
             raise ValueError('source RPMs are not bound to the released Linux archive')
@@ -265,7 +327,17 @@ def read_rpm_sources(directory, release=None, sums=None):
     for file in sources:
         if PurePosixPath(file).name != file or not file.endswith('.src.rpm'):
             raise ValueError('unsafe source RPM name: ' + file)
-    return dict(sources, __dir__=directory)
+    return {file: dict(record, directory=directory) for file, record in sources.items()}
+
+
+def read_all_rpm_sources(directories, release, sums):
+    """``read_rpm_sources`` of each Linux target, {target: directory}, in one. Both builds may name the same file."""
+    out = {}
+    for target, directory in directories.items():
+        for file, record in read_rpm_sources(directory, release, sums, target).items():
+            if out.setdefault(file, record)['sha256'] != record['sha256']:
+                raise ValueError('the Linux builds have different source RPMs of one name: ' + file)
+    return out
 
 
 def add_application(pack, repo, tag, release):
@@ -301,7 +373,7 @@ def add_application(pack, repo, tag, release):
 
 
 def add_rust_standard_library(pack, version, commit):
-    """Rust links its standard library into the IAX extension; its own Cargo.lock names the crates inside it."""
+    """Rust links its standard library into our compiled modules; its own Cargo.lock names the crates inside it."""
     url = f'https://static.rust-lang.org/dist/rust-src-{version}.tar.xz'
     data = fetch(url)
     if digest(data) != fetch(url + '.sha256').decode().split()[0]:
@@ -368,6 +440,17 @@ def notices_from(path):
                     yield str(name), bundle.extractfile(member).read()
 
 
+def carried_notice(name, kept):
+    """Whether a file of the previous notice pack still belongs in this one. ``kept``: the component/version pairs whose
+    sources were reused."""
+    parts = name.split('/')
+    if name in ('MANIFEST.json', 'component-notices/inventory.json'):
+        return False                                                  # written anew
+    if parts[0] == 'system-notices':
+        return False                                                  # this release's archives bring theirs: system_notices
+    return parts[0] != 'component-notices' or canon(parts[1]) + '/' + parts[2] in kept
+
+
 def system_notices(directory, sums):
     """{target: {path: bytes}}: the system package licence files each released archive carries."""
     out = {}
@@ -393,22 +476,24 @@ def main():
     parser.add_argument('--rust', nargs=2, metavar=('VERSION', 'COMMIT'), required=True,
                         help='from `strings` on the extension: "rustc version ..." and the /rustc/<commit> paths')
     parser.add_argument('--version', required=True)
-    parser.add_argument('--rpm-sources', type=Path,
-                        help='source RPMs from fetch_rpm_sources.py (needed when a build ran on an RPM distribution)')
+    for target in LINUX:
+        parser.add_argument(f'--rpm-sources-{target}', type=Path,
+                            help=f"the {target} build's source RPMs from fetch_rpm_sources.py")
     args = parser.parse_args()
     root = args.out / 'source'
     if root.exists():
         raise SystemExit('output exists: ' + str(root))
     release, sums = read_release(args.release)
-    check_numeric_unchanged(release, read_release(args.previous_release)[0])
+    shipped = check_numeric_unchanged(release, read_release(args.previous_release, FIRST_RELEASE)[0])
     uris = [(m[1], m[2], m[3], m[4], m[5]) for m in
             re.finditer(r"^'([^']+)' (\S+) (\d+) (SHA256|SHA512):([0-9a-f]+)$",
                         args.apt_uris.read_text() if args.apt_uris else '', re.M)]
     pack = Pack(root, args.previous)
-    rpm_sources = read_rpm_sources(args.rpm_sources, release, {k.lstrip('*'): v for k, v in sums.items()})
+    rpm_sources = read_all_rpm_sources({t: getattr(args, 'rpm_sources_' + t.replace('-', '_')) for t in LINUX}, release,
+                                       {k.lstrip('*'): v for k, v in sums.items()})
     revision, bindings, tagged = add_application(pack, args.repo, args.tag, release)
-    lock = {(p['name'], p['version']): p['checksum'] for p in
-            tomllib.loads(tagged['native/iax/Cargo.lock'].decode())['package'] if 'checksum' in p}
+    lock = {(p['name'], p['version']): p['checksum'] for crate in ('iax', 'equalizer')
+            for p in tomllib.loads(tagged[f'native/{crate}/Cargo.lock'].decode())['package'] if 'checksum' in p}
     need = needed(release)
     for (kind, name, version), targets in sorted(need.items()):
         print(kind, name, version, flush=True)
@@ -423,8 +508,9 @@ def main():
         else:
             add_crate(pack, name, version, targets, lock)
     for name, record in pack.old.items():
-        if name.startswith('upstream/'):
-            pack.reuse(name, record['targets'])
+        if name.startswith('upstream/') and carried_targets(record, shipped):
+            pack.reuse(name, carried_targets(record, shipped))
+    check_upstream(pack.records, shipped)
     add_rust_standard_library(pack, *args.rust)
     add_driver_baseline(pack, tagged)
 
@@ -441,12 +527,8 @@ def main():
     kept = {canon(pack.old[f]['package']) + '/' + str(pack.old[f].get('version')) for f in reused}
     for path in sorted(args.previous_notices.rglob('*')):
         name = path.relative_to(args.previous_notices).as_posix()
-        if not path.is_file() or name in files or name in ('MANIFEST.json', 'component-notices/inventory.json'):
-            continue
-        parts = name.split('/')
-        if parts[0] == 'component-notices' and canon(parts[1]) + '/' + parts[2] not in kept:
-            continue                                                  # a component version this release does not use
-        files[name] = path.read_bytes()
+        if path.is_file() and name not in files and carried_notice(name, kept):
+            files[name] = path.read_bytes()
     for target, files_in in system_notices(args.release, sums).items():   # source RPMs are not unpacked
         for name, data in files_in.items():
             files[f'system-notices/{target}/{name}'] = data

@@ -1,5 +1,7 @@
 import os
+import random
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +49,24 @@ class RealtimeStatsTests(unittest.TestCase):
         self.assertEqual(report['combined_data_processing_seconds']['mean'], .008)
         self.assertIn('p99_upper_budget', report['combined_data_processing_seconds'])
         self.assertFalse(report['thread_cpu_timing_enabled'])
+
+    def test_values_sorted_in_by_the_batch(self):
+        """The same as one by one, also where a batch goes round the end of what is kept."""
+        rng, one, many = random.Random(1), _Samples(100), _Samples(100)
+        for size in (1, 30, 69, 3, 97, 100, 250, 7):
+            values = [rng.random() for _ in range(size)]
+            for value in values:
+                one.add(value)
+            many.add_all(values)
+            self.assertEqual((one.values, one.next, one.count, one.maximum), (many.values, many.next, many.count, many.maximum))
+            self.assertAlmostEqual(one.total, many.total, 9)
+        stats = RealtimeStats(thread_timing=False)
+        threads = [threading.Thread(target=lambda: [stats.add('x', 1, data=True) for _ in range(5000)]) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(stats.values['data_x'].count, 15000)
 
     def test_thread_cpu_timing_can_be_enabled_from_environment(self):
         with patch.dict(os.environ, {'EL_MODEM_THREAD_TIMING': '1'}):

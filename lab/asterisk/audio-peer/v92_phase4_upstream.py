@@ -66,25 +66,18 @@ class SymbolCoder:
     def decode(self, symbols) -> list[int]:
         """Inverse of ``encode`` on unit-LU symbols: nearest level, undo the sign differential
         and the scrambler. State carries across calls (the stream is continuous)."""
-        labels = sorted(self._levels)
-        table = np.array([self._levels[label] for label in labels])
-        tap = 5
-        out = []
-        reg = getattr(self, "_rx_reg", [0] * 23)
-        msb = self.bits - 1
-        previous = getattr(self, "_rx_sign", 0)
-        for value in np.asarray(symbols, dtype=float):
-            label = labels[int(np.argmin(np.abs(table - value)))]
-            sign = (label >> msb) & 1
-            diff = sign ^ previous
-            previous = sign
-            label = (label & ~(1 << msb)) | (diff << msb)
-            for position in range(self.bits):
-                y = (label >> position) & 1
-                out.append(y ^ reg[tap - 1] ^ reg[22])
-                reg = [y] + reg[:-1]
-        self._rx_reg, self._rx_sign = reg, previous
-        return out
+        values = np.asarray(symbols, dtype=float)
+        if not len(values):
+            return []
+        labels = np.array(sorted(self._levels))
+        table = np.array([self._levels[label] for label in labels.tolist()])
+        labels = labels[np.argmin(np.abs(table - values[:, None]), axis=1)]
+        bits = labels[:, None] >> np.arange(self.bits) & 1
+        signs = np.concatenate(([getattr(self, "_rx_sign", 0)], bits[:, -1]))
+        bits[:, -1] ^= signs[:-1]
+        line = np.concatenate((getattr(self, "_rx_reg", [0] * 23)[::-1], bits.ravel()))
+        self._rx_reg, self._rx_sign = line[:-24:-1].tolist(), int(signs[-1])
+        return (line[23:] ^ line[18:-5] ^ line[:-23]).tolist()
 
 
 def build_burst(frames, *, points: int = 4, lu: float = 2000.0, trn_symbols: int = 240,

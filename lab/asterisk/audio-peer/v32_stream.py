@@ -26,18 +26,23 @@ echo cancel (complex NLMS on the baseband) -> T/2 LMS equaliser -> slicer/PLL ->
 from __future__ import annotations
 
 import cmath
+import copy
 import math
 import os
 import struct
 from collections import deque
+from functools import lru_cache
 from itertools import zip_longest
 
-from v32_caller import (is_e_word,
+from v32_caller import (NOMINAL_TX_RMS, is_e_word,
     A, GPA, GPC, NR_DIFF, POINTS, RATE_BITS, RATE_WORD_BASE, TCM_BITS, V32CallerTx, V32_TCM, ZTAB4,
     Scrambler,
 )
 from v42_layer import V42Layer
+import v32_native
+from v32_rate_session import RateSession, RateWatch, decoder_seed, last_bits, tone_start
 from v32_rx import (
+    TLEN,
     TRN_AC, Equalizer, ViterbiStream, expected_trn, slice4, slice_to,
 )
 
@@ -112,7 +117,21 @@ R3_WORD_BUDGET = 2.5                 # seconds of rate-word-only reading before 
 # signal and never recovered. The rise must also be several times this call's own settled level, so a line that was
 # always marginal is not retrained over and over.
 SYNC_LOSS_NORMALISED_MSE = 0.5
+# What the error in data may be of it at a higher rate for us to go back up to that one. Measured, 2026-12-31: V.32bis
+# with V.42, 69 calls with one or both ends hit at 15 to 26 dB. At .5 twelve calls carried more, at .7 sixteen, and
+# none less at either.
+ROOM_TO_GO_UP = 0.7
 SYNC_LOSS_OVER_FLOOR = 3.0
+# How far the error in data lies above the error the training ended with, until the call has measured it, and how far
+# above its usual level a loss of sync is something that happened to the line rather than the line itself. Simulated
+# calls 2026-12-31, 13 to 30 dB: data 1.05 to 2.7 times the training; a rate the noise was too much for was lost at 1.1
+# to 1.8 times its usual level, one a burst of noise took away at 2.6 to 30 times.
+DATA_OVER_TRAINING = 2.0
+
+
+@lru_cache(maxsize=32)
+def _decision_gate(points: tuple) -> float:
+    return (min(abs(a - b) for i, a in enumerate(points) for b in points[i + 1:]) / 2) ** 2
 
 
 def rate_points(rate: int):
@@ -120,6 +139,35 @@ def rate_points(rate: int):
     if rate == 4800:
         return POINTS
     return ZTAB4 if rate == 7200 else list(V32_TCM[rate].values())
+
+
+@lru_cache(maxsize=4)
+def _low_pass_table(fs: float, half: int, phases: int):
+    """Baseband's filter at every phase between two samples."""
+    fc = 1500.0
+    table = []
+    for p in range(phases):
+        frac = p / phases
+        w = []
+        for j in range(-half + 1, half + 1):
+            d = j - frac
+            x = 2 * fc * d / fs
+            h = 2 * fc / fs if abs(x) < 1e-12 else (2 * fc / fs) * math.sin(math.pi * x) / (math.pi * x)
+            ham = 0.54 + 0.46 * math.cos(math.pi * d / half)
+            w.append(h * ham)
+        s = sum(w)
+        table.append(tuple(2.0 * v / s for v in w))  # DC gain 2: mixing halves the amplitude
+    return tuple(table)
+
+
+def prewarm_v32_tables(fs: int = 8000) -> None:
+    """The tables a V.32 modem builds on first use, before there is a call."""
+    from v32_caller import V32CallerTx
+    Baseband(fs)
+    V32CallerTx(sample_rate=fs, rolloff=0.3, span=12)
+    for tap in (GPA, GPC):
+        for count in (300, 7000):                   # to find a TRN, and to train on it
+            expected_trn(count, tap)
 
 
 class Baseband:
@@ -130,19 +178,7 @@ class Baseband:
     def __init__(self, fs: float, half: int = 12, phases: int = 64):
         self.fs, self.half, self.nph = fs, half, phases
         self.step = fs / (2.0 * BAUD)
-        fc = 1500.0
-        self.table = []
-        for p in range(phases):
-            frac = p / phases
-            w = []
-            for j in range(-half + 1, half + 1):
-                d = j - frac
-                x = 2 * fc * d / fs
-                h = 2 * fc / fs if abs(x) < 1e-12 else (2 * fc / fs) * math.sin(math.pi * x) / (math.pi * x)
-                ham = 0.54 + 0.46 * math.cos(math.pi * d / half)
-                w.append(h * ham)
-            s = sum(w)
-            self.table.append([2.0 * v / s for v in w])      # DC gain 2: mixing halves the amplitude
+        self.table = _low_pass_table(fs, half, phases)
         self.rot = 1 + 0j
         self.w = cmath.exp(-2j * math.pi * CARRIER / fs)
         self.buf: list[complex] = []
@@ -208,6 +244,12 @@ class Baseband:
     def shift(self, delta: float) -> None:
         """Move the sampling instants by ``delta`` input samples (symbol-clock correction)."""
         self.pos += delta
+
+
+def baseband(fs: float):
+    """A Baseband, compiled where that is installed."""
+    python, native = Baseband(fs), v32_native.module()
+    return python if native is None else native.Fir(python.table, python.w, python.step)
 
 
 class EchoCanceller:
@@ -361,10 +403,14 @@ class EchoCanceller:
 
     def follow(self, m: int, span: int, trouble: bool = False) -> int:
         """_follow() over the last quarter second and, when data is being received worse than before (``trouble``),
-        over half a second and a second as well. A move is placed with what little had arrived since; it is placed
-        again when there is half a second of it, and a second."""
+        over half a second and a second as well, and at least a quarter second either side: ``span`` is from the gaps
+        on our own path, and the delay can change further on. (Stellar Darkness, 2026-12-31: no gap over 40 ms, so 80 ms
+        was searched, and the echo had moved by 85 ms: it was never found, and retrain followed retrain.) A move is
+        placed with what little had arrived since; it is placed again when there is half a second of it, and a second."""
         if self._again and m >= self._again[0][0]:
             self._place(m, 0, self._again.pop(0)[1])
+        if trouble:
+            span = max(span, self.FOLLOW_WINDOW)
         for window in (self.FOLLOW_WINDOW, 2 * self.FOLLOW_WINDOW, self.FOLLOW_LONGEST)[:3 if trouble else 1]:
             shift = self._follow(m, span, window)
             if shift:
@@ -410,21 +456,36 @@ class EchoCanceller:
         if not self.enabled or len(self._raw) < W:
             return 0
         c0 = self.delay + self._pk                               # the echo's lag at the strongest tap
-        lo, hi = max(0, c0 - span), c0 + span
-        a, b = m - W + 1 - hi - self.base, m - lo - self.base + 1   # tx list indices covering every candidate lag
-        if a < 0 or b > len(self.tx):
+        # As far as our transmit history goes: a wide search must not fail where a narrow one works.
+        lo, hi = max(0, c0 - span, m - self.base + 1 - len(self.tx)), min(c0 + span, m - W + 1 - self.base)
+        if not lo <= c0 <= hi:
             return 0
+        a, b = m - W + 1 - hi - self.base, m - lo - self.base + 1   # tx list indices covering every candidate lag
         seg = np.asarray(self.tx[a:b])
         r = np.asarray(self._raw)[-W:]
-        scores = np.abs(np.correlate(seg, r, 'valid'))           # scores[n]: lag hi - n
-        energy = np.convolve(np.abs(seg) ** 2, np.ones(W), 'valid')
-        if len(scores) != hi - lo + 1 or not np.all(energy > 0):
+        size = 1 << (len(seg) - 1).bit_length()                  # no wrapping round in the places that are kept
+        found = lambda of, by: np.fft.ifft(np.fft.fft(of, size) * np.conj(np.fft.fft(by, size)))[:len(of) - len(by) + 1]
+        scores = np.abs(found(seg, r))                           # scores[n]: lag hi - n
+        # Lost audio says nothing about the echo: a lag is judged by what was heard, and there must be as much of that as
+        # arrives between two checks. 50 ms of the caller's signal after a gap of 200 ms looked like an echo that had
+        # moved by 38 ms, and it took 4 s to come back (simulated, 2026-12-26).
+        heard = np.abs(r) >= DIGITAL_SILENCE
+        if 2 * np.count_nonzero(heard) < W:
             return 0
-        scores = scores / np.sqrt(energy)
-        n = int(np.argmax(scores))
+        energy = found(np.abs(seg) ** 2, heard.astype(float)).real
+        # A lag at which we were silent takes no part: what was heard is no echo from there.
+        sent = energy > 0.01 * np.max(energy)
+        if len(scores) != hi - lo + 1 or not np.any(sent):
+            return 0
+        scores = np.where(sent, scores / np.sqrt(np.where(sent, energy, 1.0)), 0.0)
+        # Where what we send repeats, several lags are as good: the nearest of them, at its own peak.
+        good = np.flatnonzero(scores >= 0.9 * np.max(scores))
+        n = int(good[np.argmin(abs(good - (hi - c0)))])
+        near = max(0, n - 2)
+        n = near + int(np.argmax(scores[near:n + 3]))
         lag = hi - n
         here = float(scores[hi - c0])
-        med = float(np.median(scores)) + 1e-12
+        med = float(np.median(scores[sent])) + 1e-12
         outside = not (self.delay <= lag < self.delay + self.L)
         if not (outside and scores[n] >= 2.5 * here and scores[n] >= 4 * med):
             self._follow_pending.pop(W, None)
@@ -534,13 +595,14 @@ def find_echo_delay(tx, rx, max_lag: int, threshold: float = 6.0):
     tx, rx = np.asarray(tx[:n]), np.asarray(rx[:n])
     level = _heard_level(rx)
     heard = level > 0
-    size = 1 << math.ceil(math.log2(2 * n))
+    size = min(part << max(0, math.ceil(math.log2((n + max_lag) / part))) for part in (4, 5, 6, 9))     # quick to transform
 
-    def compare(a, b):
-        return np.fft.ifft(np.fft.fft(a, size) * np.fft.fft(b, size).conj())[:max_lag]
-    scores = np.abs(compare(np.where(heard, rx / np.where(heard, level, 1), 0), tx))
-    energy = compare(heard.astype(float), np.abs(tx) ** 2).real      # of what we sent, where its echo was heard
-    enough = energy >= 400 * max(float(np.mean(np.abs(tx) ** 2)), 1e-12)
+    def compare(a, b, there, back):
+        return back(there(a, size) * there(b, size).conj(), size)[:max_lag]
+    power = np.abs(tx) ** 2
+    scores = np.abs(compare(np.where(heard, rx / np.where(heard, level, 1), 0), tx, np.fft.fft, np.fft.ifft))
+    energy = compare(heard.astype(float), power, np.fft.rfft, np.fft.irfft)      # of what we sent, where its echo was heard
+    enough = energy >= 400 * max(float(np.mean(power)), 1e-12) * (1 - 1e-13)      # 400 are: the transforms round by 2e-14
     if not enough.any():
         return None
     scores = np.where(enough, scores / np.sqrt(math.log(2) * np.where(enough, energy, 1)), 0)    # Rayleigh's median: 1
@@ -616,15 +678,20 @@ class V32Modem(V42Layer):
     ACTIVE_FRAC = 0.3             # of the answerer's training power: far end is transmitting
     SILENT_FRAC = 0.04            # below this: silent (echo residue counts as silence)
 
-    def __init__(self, fs: int = 8000, my_rates=(14400, 12000, 9600, 7200, 4800), amplitude: float = 900.0,
+    def __init__(self, fs: int = 8000, my_rates=(14400, 12000, 9600, 7200, 4800), amplitude: float | None = None,
                  echo: bool = True, debug: bool = False, tx_rolloff: float = 0.3, use_v8=None,
                  s_length: int = None, trn_length: int = None, capture: bool = True):
-        from threading import RLock
+        from threading import Event, RLock
         from v32_retrain import RequestTone
         self._line_lock = RLock()
+        self._sender_waits, self._sender_in = False, Event()          # see _sender_first
+        self._heard_left = 0.0, 0.0     # power of the last 4 ms or so, before and after our echo is taken off
         self._request_tone = RequestTone("call", fs)
         self._retraining = False
         self._rrp = None
+        self._speed_looks = None            # for the far end's request for another speed, see _speed_watch
+        self._late = deque()                # bits of the last symbols at 4800, until they can be no request: no decoder holds them
+        self._speed_trouble = None          # why an exchange it asked for came to nothing
         self._rate_changes_enabled = False
         self._rate_change_history = []
         self._retrain_attempts = 0
@@ -639,6 +706,7 @@ class V32Modem(V42Layer):
         self._retrain_counts = dict(local_started=0, peer_started=0, automatic_started=0,
                                     completed=0, failed=0)
         self._retrain_rx_hold = []
+        self._before_tone = None            # of those, what came before the tone
         self._event_offset = 0.0
         # loss-of-sync watch (see SYNC_LOSS_NORMALISED_MSE); all of it restarts with the line on a retrain
         self._sync_points = None
@@ -653,14 +721,9 @@ class V32Modem(V42Layer):
         self.my_rate_word = RATE_WORD_BASE
         for r in self.my_rates:
             self.my_rate_word |= RATE_BITS[r]
-        amplitude = float(os.environ.get("V32_AMP", amplitude))
-        # Opt-in transmit gain for the handshake tones and the data signal. We send AA/CC at -18.3 dBm0, the
-        # Patton's AC arrives at -12.8; real PSTN modems sit nearer -10..-14 (Gough Lui's V.92 set: CM median
-        # -14.5). A network echo canceller's NLP clipping our quieter tone would look like the amplitude drop the
-        # Patton answers with silence (2026-11-21, hypothesis).
-        gain = 10 ** (float(os.environ.get("EL_MODEM_V32_TX_GAIN_DB", "0")) / 20)
-        amplitude *= gain
-        self._tone_amp = 2700 * gain
+        if os.environ.get("V32_AMP"):
+            amplitude = float(os.environ["V32_AMP"])
+        self._tone_amp = math.sqrt(2.0) * NOMINAL_TX_RMS
         if os.environ.get("V32_RATES"):
             my_rates = tuple(int(r) for r in os.environ["V32_RATES"].split(","))
             self.my_rates = tuple(r for r in my_rates if r in IMPLEMENTED_RATES)
@@ -675,10 +738,17 @@ class V32Modem(V42Layer):
                               rolloff=tx_rolloff, span=12, s_length=s_length, trn_length=trn_length)
         self._configured_rates = self.my_rates
         self._rate_cap = None                # lowered by a step-down; held until a later training measures more
+        self._far_rates = 0                  # every rate the far end's words have named in this call
+        self._more_for = 0                   # samples of data in which the error has left room for a higher rate
+        self._more_tries = 0                 # trainings asked for to get there, since one last held
+        self._more_since = None              # the last of them: the call's seconds then, and how many it had waited for
+        self._we_limit = False               # the last training gave the highest rate this side would take
+        self._data_over_training = None      # the error in data over the training's, where a rate was lost in data
         self._retrain_kwargs = dict(fs=fs, echo=echo, debug=debug,
             amplitude=amplitude, tx_rolloff=tx_rolloff, s_length=s_length)
-        self.bb = Baseband(fs)
-        self.bbtx = Baseband(fs)
+        self._native = v32_native.module() is not None
+        self.bb = baseband(fs)
+        self.bbtx = baseband(fs)
         self.ec = EchoCanceller()
         self.use_echo = echo
         self._echo_safe = os.environ.get('V32_ECHO_SAFE') == '1'
@@ -813,6 +883,8 @@ class V32Modem(V42Layer):
         self._tx_out = 0
         self._ref_from_train = True
         self._ref_power = 8.0e6
+        self._trained_floor = None      # the error the last training ended with; None: it taught nothing
+        self._first_training = None     # equaliser, its slip and training error, as the answerer's first TRN left them
         self._echo_state = "idle"       # idle | collect | done
         self._centroid0 = None
         self._sym_count = 0
@@ -829,13 +901,17 @@ class V32Modem(V42Layer):
         self._r3_deadline = None
         self._rate = 0
         self._e3_word = None
+        self._r1 = None                     # the answerer's first rate word; None: not read, and we went on without it
+        self._four_points = None             # the receiver while it reads rate words, see _not_a_rate_word
+        self._e_repeated = False             # our E has been sent a second time in this training
         self._e_deadline = None              # receive sample by which the answerer's E should have arrived
         self._trellis = None
         self._dd_points = POINTS
         self._deframe = _AsyncDeframer()
         self._out = bytearray()
         self._v42_setup()
-        self.tx.bit_source = self.v42_tx_bit
+        self._connect_tx()
+        self.tx.waits_for_e = True
 
     # -- the surface the DCE session expects from an engine ----------------------------
     is_v32 = True
@@ -884,6 +960,9 @@ class V32Modem(V42Layer):
     def _plain_tx_bit(self) -> int:
         return self.tx._frame_bit()
 
+    def _plain_tx_bits(self, count: int) -> list[int]:
+        return self.tx._frame_bits(count)
+
     def _plain_feed_bytes(self, data: bytes) -> None:
         self.tx.feed_bytes(data)
 
@@ -920,10 +999,33 @@ class V32Modem(V42Layer):
             if self.state != 'data' or not self.connected or self.v42_mode != 'lapm':
                 return False
             if self._rrp is None:
-                from v32_rate_session import RateSession
                 self._rrp = RateSession(self)
             self._rate_changes_enabled = True
             return True
+
+    def _speed_watch(self):
+        """What looks for the far end's request for another speed (V.32bis section 8) in the data, or None. It may ask at
+        any time, as our rate words say we can do that. Stellar Darkness 2026-12-31: after a retrain at 12000 it asked
+        for 14400, all that followed read as damaged frames, and we went down a speed, four times over."""
+        if self._retraining or not self.connected or self.state != 'data' or self._rrp:
+            return None
+        if self._speed_looks is None:
+            self._speed_looks = v32_native.rate_watch(self._rx_tap == GPA)
+        return self._speed_looks
+
+    def _speed_asked(self) -> None:
+        """The last symbols may be the beginning of such a request: a session reads on from there, and goes again when
+        they were not, or when the new speed is in use."""
+        if not self._holds_rx():
+            self._release_rx_hold()                 # older than anything the session will hold
+        self._rrp = RateSession(self, seen=self._speed_looks.take())
+
+    def _watch_speed(self) -> None:
+        """Start over when an exchange the far end asked for came to nothing: we don't know what it sends now."""
+        if self._speed_trouble and self.state == 'data' and self.connected and not self._retraining:
+            why, self._speed_trouble = self._speed_trouble, None
+            self._rrp = None
+            self._restart_line(why)
 
     def request_rate_change(self, rate):
         with self._line_lock:
@@ -945,10 +1047,11 @@ class V32Modem(V42Layer):
             self._rrp.events[-1].update(status='interrupted', reason='fresh line DSP')
             self._rrp.active = False
         keep = {k:v for k,v in self.__dict__.items() if k.startswith('_v42') or k.startswith('v42_')}
-        keep.update({k:self.__dict__[k] for k in ('_line_lock','_cap_rx','_cap_tx',
+        keep.update({k:self.__dict__[k] for k in ('_line_lock','_sender_waits','_sender_in','_cap_rx','_cap_tx',
             'events','_out','_blockbuf','_configured_rates','_retrain_kwargs',
             '_retrain_history','_retrain_budget','_call_ladder','_retrain_untrusted_samples',
-            '_retrain_counts', 'call_measurements', '_answerer_restarts', '_rate_cap', '_far_tone',
+            '_retrain_counts', 'call_measurements', '_answerer_restarts', '_rate_cap', '_data_over_training', '_far_tone',
+            '_far_rates', '_more_tries', '_more_since',
             '_rate_changes_enabled','_rate_change_history') if k in self.__dict__})
         keep['v42_mode'] = self.v42_mode
         keep['_event_offset'] = self._event_offset+self._t/self.fs
@@ -960,7 +1063,16 @@ class V32Modem(V42Layer):
         state = dict(fresh.__dict__)
         state.update(keep)
         self.__dict__ = state
+        self._connect_tx()
+
+    def _connect_tx(self) -> None:
+        """Our transmitter takes its data from the V.42 layer."""
         self.tx.bit_source = self.v42_tx_bit
+        self.tx.batch_bit_source = self.tx.bit_source, self.v42_tx_bits
+        self.tx.asks_early = self._v42_asks
+
+    def _v42_asks(self) -> bool:
+        return self.v42_mode in ('detect', 'recovering')
 
     def _restart_line(self, reason, cap=None, connected=True, stepdown=None):
         """Full retrain on a fresh line. ``connected`` is the carrier state the fresh line keeps: True for a retrain
@@ -972,12 +1084,20 @@ class V32Modem(V42Layer):
         only the rate words that follow show (both modems count against the same number of lower rates)."""
         if stepdown is not None:
             self._rate_cap = stepdown
+            if self._more_since is not None:
+                at, waited = self._more_since
+                if self._event_offset + self._t / self.fs - at > waited:
+                    self._more_tries = 0                   # it has paid for itself
+        elif reason == 'peer request' and self._rate_cap is not None and self._more_for >= self._sync_window_samples():
+            self._rate_cap = self._rate_with_room() or self._rate_cap      # it trains again anyway: no need to ask for that
         for limit in (cap, self._rate_cap):
             if limit is not None:
                 cap = limit if cap is None else min(cap, limit)
         rates = tuple(r for r in self._configured_rates if cap is None or r <= cap)
         if not rates:
             return False
+        if reason in ('local request', 'peer request'):
+            self._let_go_rx()
         from call_ladder import ladder_of
         lower = sum(1 for r in self._configured_rates if r < max(self._configured_rates))
         if ladder_of(self).admit_retrain(reason, t=self._t / self.fs,
@@ -1006,25 +1126,75 @@ class V32Modem(V42Layer):
         self._ev('V32 full retrain: '+reason+' (carrier and application link retained)')
         return True
 
+    def _holds_rx(self) -> bool:
+        """Whether received bits wait until it is known that the far end doesn't ask to train again. Without V.42 nothing
+        else keeps what is read of its tone from the terminal, so there a block that only ends in it waits for the next
+        one. A tone that began later than 5 ms before the end is not in the bits yet: the decoder is further behind."""
+        tone = self._request_tone
+        return not self._retraining and bool(tone.run or tone.begins and self.v42_mode in ('off', 'failed'))
+
+    def _release_rx_hold(self) -> None:
+        if self._retrain_rx_hold:
+            bits, self._retrain_rx_hold = self._retrain_rx_hold, []
+            self._out += self.v42_rx_bits(bits)
+
+    def _let_go_rx(self) -> None:
+        """A training begins: what has come before it goes to the terminal, not what may be the far end's request."""
+        if self._holds_rx():
+            bits = self._bits_before_tone() if self._before_tone is None else self._before_tone
+            self._retrain_rx_hold, self._before_tone = [], []
+            self._out += self.v42_rx_bits(bits)
+            return
+        if self._rrp:
+            self._rrp.let_go()
+        self._release_rx_hold()
+        while self._late:
+            self._out += self.v42_rx_bits(self._late.popleft())
+
+    def _bits_before_tone(self) -> list:
+        """Of the bits that wait, and of those the decoder still has, what came before the far end's request to train
+        again. Without V.42 nobody sends that again, and 20 ms of it at 14400 are 28 characters."""
+        session, trellis, bits = self._rrp, self._trellis, list(self._retrain_rx_hold)
+        if session:
+            if session.mode != 'data':
+                return bits
+            bits += [bit for _, group in session.hold for bit in group]
+            symbols = [yr for _, yr in session.history]
+        else:
+            symbols = self._speed_looks.symbols() if self._speed_looks is not None else []
+        start = tone_start(symbols, self._rx_tap == GPA, abs(POINTS[0]) ** 2)
+        if start is None:
+            return bits
+        tone = len(symbols) - start
+        if trellis is None:
+            bits += [bit for group in self._late for bit in group]
+            return bits[:max(0, len(bits) - 2 * tone)]
+        # The decoder is TLEN - 1 symbols behind, and what it says of the last ones was guided by the tone.
+        each, wrong = trellis.rate // 2400, tone - (TLEN - 1)
+        cut = min(max(0, wrong + RateSession.LAST), len(bits) // each)
+        again = cut - wrong
+        if again <= 0 or start < RateSession.RUN_IN + again:
+            return bits[:max(0, len(bits) - max(0, wrong + 4) * each)]
+        groups = last_bits(trellis.rate, self._desc.tap, symbols[start - RateSession.RUN_IN - again:start], again)
+        return bits[:len(bits) - cut * each] + [bit for group in groups for bit in group]
+
     def _retrain_block(self, block):
         if self.state == 'data' and not self._retraining:
-            if self._request_tone.feed(block):
+            asked, tone = self._request_tone.feed(block), self._request_tone
+            if tone.run == 2 and self.v42_mode in ('off', 'failed'):
+                self._before_tone = self._bits_before_tone()        # while the beginning of the tone is at hand
+            if asked:
                 self._restart_line('peer request')
-            elif not self._request_tone.run and self._retrain_rx_hold:
-                bits, self._retrain_rx_hold = self._retrain_rx_hold, []
-                self._out += self.v42_rx_bits(bits)
+            elif not tone.run:
+                self._before_tone = None
+                self._release_rx_hold()
         if self._retraining and self._t >= 45*self.fs:
             self._fail('V32 full retrain timed out')
             self.connected = False
 
     def _decision_gate(self, points) -> float:
         """(d_min / 2)^2 of a constellation: the squared error beyond which a decision is probably wrong."""
-        cache = self.__dict__.setdefault("_gate_cache", {})
-        hit = cache.get(id(points))
-        if hit is None or hit[0] is not points:            # the list itself is kept, so its id is never reused
-            dmin = min(abs(a - b) for i, a in enumerate(points) for b in points[i + 1:])
-            hit = cache[id(points)] = (points, (dmin / 2) ** 2)
-        return hit[1]
+        return _decision_gate(tuple(points))
 
     def _sync_window_samples(self) -> int:
         """How long a loss of sync must last before it is acted on: twice the time this call's equaliser took to
@@ -1062,17 +1232,56 @@ class V32Modem(V42Layer):
         lost = (carrier and level >= SYNC_LOSS_NORMALISED_MSE
                 and (self._sync_floor is None or can_step or level >= SYNC_LOSS_OVER_FLOOR * self._sync_floor))
         if lost:
+            self._more_for = 0
             self._sync_bad += samples
             if self._sync_bad >= window:
                 floor = "no working stretch yet" if self._sync_floor is None else f"this call settled at {self._sync_floor:.2f}"
                 lower = self._stepdown_rate(level)
+                self._note_lost_in_data(level)
                 self._restart_line(f"receive sync lost: error {level:.2f} of the decision distance "
                                    f"({floor}) for {self._sync_bad / self.fs:.1f} s"
                                    + (f"; offering {lower} bps and below" if lower else ""), stepdown=lower)
         else:
             self._sync_bad = 0
+            if carrier:
+                self._watch_for_more(samples)
             if carrier and level < SYNC_LOSS_NORMALISED_MSE:
                 self._sync_floor = level if self._sync_floor is None else min(self._sync_floor, level)
+
+    def _rate_with_room(self):
+        """The highest rate, above the present one, at which the error in the data as it is now would stay well under
+        what loses sync (ROOM_TO_GO_UP). None: there is none."""
+        rates = [r for r in self._configured_rates if r > self.bit_rate and (self._far_rates & RATE_BITS[r] or not self._far_rates)
+                 and self._mse / self._decision_gate(rate_points(r)) < SYNC_LOSS_NORMALISED_MSE * ROOM_TO_GO_UP]
+        return max(rates, default=None)
+
+    def _watch_for_more(self, samples: int) -> None:
+        """Go back up when the line has room again. A step-down caps the call, and what caused it may be over in a second:
+        with both ends hit, or the two trainings of a call used, 14400 stayed at 9600 to the end (simulated, 2026-12-31).
+
+        Only where our side is what limits the rate, and only with error correction: a training in the middle of data
+        costs characters without it. It has to pay: the line must have had room for as long as the higher rate takes to
+        make up for a training as long as the last one, twice as long after every try that did not last. And both of the
+        call's trainings must be there, here and so most likely at the far end, for the way back down."""
+        rate = self._rate_with_room()
+        if rate is None:
+            self._more_for = 0
+            return
+        self._more_for += samples
+        took = [h['completed_seconds'] - h['start_seconds'] for h in self._retrain_history if 'completed_seconds' in h]
+        if not (took and self._we_limit and self.v42_mode == 'lapm') or self._retrain_budget.used:
+            return
+        pays = took[-1] * rate / (rate - self.bit_rate)
+        if self._rx_tap != GPA:
+            pays += took[-1]                                # of two that could ask, the calling modem does first
+        pays *= 2 ** self._more_tries
+        if self._more_for < pays * self.fs:
+            return
+        self._more_tries += 1
+        self._more_since = self._event_offset + self._t / self.fs, pays
+        self._rate_cap = rate if rate < max(self._configured_rates) else None
+        self._restart_line(f"error {self._mse / self._sync_dmin2:.2f} of the decision distance for "
+                           f"{self._more_for / self.fs:.0f} s leaves room for {rate} bps")
 
     def _watch_frames(self) -> None:
         """Retrain a rate lower when every frame from the peer fails its FCS on an established link (V42Layer's
@@ -1084,10 +1293,42 @@ class V32Modem(V42Layer):
             return
         lost = self.v42_receive_lost()
         if not lost:
+            deaf = self._retrain_budget.used < self._retrain_budget.limit and self.v42_unheard()
+            if deaf:                                            # no reason to end the call when none is left
+                self._restart_line(deaf)
             return
         level = self._mse / self._sync_dmin2 if self._sync_dmin2 else 0.0
         lower = self._stepdown_rate(level)
+        self._note_lost_in_data(level)
         self._restart_line(lost + (f"; offering {lower} bps and below" if lower else ""), stepdown=lower)
+
+    def _note_lost_in_data(self, level: float) -> None:
+        """Before a step-down: how far the error in data, now ``level`` of the decision distance, lies above the error
+        this rate's training ended with. That tells a later training what its own error means in data (see
+        _rates_training_restores). When the level is far above what it was while the rate worked, something happened
+        to the line, and the level from before counts. Frames can all fail from noise before the sync is lost, and then
+        the rate is as good as lost; at less than half that level a rate holds, and the cause is another."""
+        if not self._sync_dmin2 or not self._trained_floor:
+            return
+        trained = self._trained_floor / self._sync_dmin2
+        usual = (self._sync_floor if self._sync_floor is not None
+                 else (self._data_over_training or DATA_OVER_TRAINING) * trained)
+        if level >= DATA_OVER_TRAINING * usual:
+            level = usual
+        elif level >= SYNC_LOSS_NORMALISED_MSE / 2:
+            level = max(level, SYNC_LOSS_NORMALISED_MSE)
+        ratio = level / trained
+        self._data_over_training = max(ratio, self._data_over_training or 0.0)
+
+    def _rates_training_restores(self):
+        """The rates at which the last training's error, as much worse in data as this call has shown it to be, leaves
+        sync: those worth going back up to after a step-down. The training alone can't say so: it runs on four points,
+        and after noise took 14400 away in data it still read 14400 as possible, call after call (2026-12-31)."""
+        if self._trained_floor is None:
+            return ()
+        error = self._trained_floor * (self._data_over_training or DATA_OVER_TRAINING)
+        return tuple(r for r in self._configured_rates
+                     if error / self._decision_gate(rate_points(r)) < SYNC_LOSS_NORMALISED_MSE)
 
     def _stepdown_rate(self, level: float):
         """The rate to retrain at after losing sync at this one with error ``level`` (of its decision distance):
@@ -1143,7 +1384,6 @@ class V32Modem(V42Layer):
             self._retrain_counts['completed'] += 1
             self._ev('V32 full retrain complete at '+str(self.bit_rate))
             if self._rate_changes_enabled:
-                from v32_rate_session import RateSession
                 self._rrp = RateSession(self)
 
     V42_RX_LAG_MARGIN_S = 1.0                                # as V34Modem: receive path behind real time, plus slack
@@ -1213,8 +1453,25 @@ class V32Modem(V42Layer):
         self._ev("FAILED: " + why)
 
     # -- transmit ------------------------------------------------------------------
+    def _sender_first(self) -> None:
+        """In long work on what was received, between two symbols: let our sender have the line, if it waits for it.
+
+        A training is found when a thousand symbols of it have come, and learning them took 45-83 ms in one go. Our
+        packets left that much late, the network made up for it with more delay, and our echo came back 100 ms, or 5,
+        from where the canceller had it: 14400 decoded garbage (Stellar Darkness, 2026-12-27)."""
+        if self._sender_waits:
+            self._line_lock.release()
+            try:
+                self._sender_in.wait(self.blk / self.fs)        # no longer than it has to send: the thread may be gone
+            finally:
+                self._line_lock.acquire()
+
     def tx_samples(self, count: int) -> list[int]:
+        self._sender_in.clear()
+        self._sender_waits = True
         with self._line_lock:
+            self._sender_waits = False
+            self._sender_in.set()
             if self.state == 'failed':
                 return self._finish_tx([0] * count, count)
             try:
@@ -1268,10 +1525,10 @@ class V32Modem(V42Layer):
         if self._cap_tx:
             self._cap_tx.write(struct.pack(f"<{len(out)}h", *out))
         if self.use_echo:
-            for pos, v in self.bbtx.feed(out):
+            for _, v in self.bbtx.feed(out):
                 self.ec.push_tx(v)
                 self._tx_out += 1
-                if self._echo_state == "collect" and self._echo_search is not None:
+                if self._echo_search is not None:
                     self._echo_search["tx"].append(v)
         return out
 
@@ -1325,6 +1582,7 @@ class V32Modem(V42Layer):
             before = len(self._out)
             self._retrain_block(block)
             self._rx_block(block)
+            self._watch_speed()
             self._watch_sync(len(block))
             self._retrain_completed()
             self._out += self.v42_read()
@@ -1343,8 +1601,7 @@ class V32Modem(V42Layer):
             self._handshake_tones(x)
         else:
             waiting = (self.state == "train1" and self._rx_mode == "locate1") or self._awaiting_second_leg()
-        for pos, v in self.bb.feed(x):
-            self._on_baseband(pos, v)
+        self._feed_baseband(x)
         if waiting:
             self._watch_answerer_restart(x)
         self._step()
@@ -1408,7 +1665,7 @@ class V32Modem(V42Layer):
         A Patton dial-in line restarted with AC here instead (2026-11-22, 1774 over a 1.35 s round trip): 4.7 s of
         AC read as its S, then searched for a TRN and a rate word that never came."""
         return (self.state == "tx" and self._r3 is None
-                and (self._rx_mode in ("wait_resume", "locate2")
+                and (self._rx_mode in ("wait_resume", "locate2", "reread")
                      or (self._rx_mode == "dd" and self._phase == "r3")))
 
     def _watch_answerer_restart(self, x) -> None:
@@ -1432,7 +1689,12 @@ class V32Modem(V42Layer):
             return
         if self._restart_gap < self._restart_break_blocks(len(x)):    # still the AC it holds until it hears us stop
             self._restart_gap = 0                                     # one break, not single lost packets added up
-            return
+            # A whole round trip after that must have ended, and what an answerer that counted its own through a gap
+            # waits longer (_s_extra), it is waiting for our AA, and we for its training: both did for 9 s (Stellar
+            # Darkness, 2026-12-27).
+            if (under_echo or held_end is None
+                    or self._t <= 2 * held_end - (self._quiet_at or self._rev2_at) + self._s_extra):
+                return
         if under_echo:
             self._restart_ac = 0
             return
@@ -1675,8 +1937,26 @@ class V32Modem(V42Layer):
             self._s_extra += self._t - self._asked_at
             self._send_cc(f"our CC not answered for {waited:.1f} s: reversing again")
 
-    def _on_baseband(self, pos: float, v: complex) -> None:
-        mu = 0.0
+    def _feed_baseband(self, x) -> None:
+        if not self._native:
+            for pos, v in self.bb.feed(x):
+                self._on_baseband(pos, v)
+            return
+        positions, values = self.bb.run(x)
+        while values:
+            done = v32_native.receive(self, positions, values)
+            if not done:
+                self._on_baseband(positions[0], values[0])
+                done = 1
+            del positions[:done], values[:done]
+
+    SILENCE = DIGITAL_SILENCE
+
+    ECHO_STEP = 0.1
+
+    def _echo_learns(self) -> float | None:
+        """Whether the echo canceller may adapt to samples received now: None: no; else how much of the power it may
+        leave to go on."""
         if self._echo_state == "done" and self._tx_started:
             # Adapt only while nothing but our echo can arrive: our training, and one echo delay after it (the
             # answerer answers our R2 no sooner than a round trip, and a far echo is still returning our TRN until
@@ -1685,17 +1965,30 @@ class V32Modem(V42Layer):
             # 0.040 (-24 dB) under a -20 dB echo and its 14400 data corrupt, against 0.000 and exact data frozen
             # (2026-12-14). The echo path does not change shape in a call (one clock both ways); its bulk moves are
             # follow()'s job.
-            echo_s = (self._echo_detected_delay or 0) / (2 * BAUD)
-            training = (self._txn - self._tx_tm0) / self.fs < self._tx_train_symbols / BAUD + echo_s
-            mu = 0.1 if training and abs(v) >= DIGITAL_SILENCE else 0.0      # lost audio is not our echo gone
+            sent = (self._txn - self._tx_tm0) / self.fs - self._tx_train_symbols / BAUD
+            # An echo from further than the far end returns after its answer has begun. That is then most of what we
+            # hear, and the canceller does not take it off. (Echo 150 ms late: an error of 0.1 in the second training.)
+            if sent < 0:
+                return math.inf
+            if sent < (self._echo_detected_delay or 0) / (2 * BAUD):
+                return ECHO_ALONE
+        return None
+
+    def _on_baseband(self, pos: float, v: complex) -> None:
+        limit, (heard, left), mu = self._echo_learns(), self._heard_left, 0.0
+        if limit is not None and abs(v) >= DIGITAL_SILENCE and (limit == math.inf or left <= limit * heard):
+            mu = self.ECHO_STEP                         # lost audio is not our echo gone
         # Cancel our echo before correcting the far end's carrier offset. The offset belongs to the far transmitter;
         # our own echo comes back on our carrier, so derotating first spun the echo at the far offset and the
         # canceller chased that rotation instead of the path (NIST ACTS 2026-12-14: -0.07 Hz turned a static
         # 31 dB echo path into 2 dB of cancellation, and the answerer's second TRN trained under our own echo).
         clean = self.ec.process(v, self.ubase + len(self.u), mu) if self.ec.enabled else v
+        self._heard_left = tuple(.95 * old + .05 * abs(new) ** 2 for old, new in zip(self._heard_left, (v, clean)))
         if self._fcorr_step:
             clean *= cmath.exp(-1j * self._phi)
             self._phi += self._fcorr_step
+        if abs(v) < DIGITAL_SILENCE:
+            clean = 0j          # lost audio: our echo is lost with it, and its estimate alone is no signal to learn from
         if self.ec.enabled and (self.ubase + len(self.u)) % 256 == 0:
             self.ec.recenter()
         if self.ec.enabled and self._echo_state == "done" and (self.ubase + len(self.u)) % (EchoCanceller.FOLLOW_WINDOW // 2) == 0:
@@ -1708,8 +2001,19 @@ class V32Modem(V42Layer):
         self.u.append(clean)
         self.upos.append(pos)
         self._rx_power = 0.995 * self._rx_power + 0.005 * (clean.real ** 2 + clean.imag ** 2)
-        if self._echo_state == "collect" and self._echo_search is not None:
-            self._echo_search["rx"].append(v)
+        if self._echo_search is not None:
+            self._echo_searched([v], [clean])
+
+    def _echo_searched(self, heard, clean) -> None:
+        """Keep what an echo search wants of these samples, before and after cancelling."""
+        self._echo_search["rx"] += heard
+        if self._echo_state == "done":
+            check = self._echo_search["check"]
+            for v, c in zip(heard, clean):
+                if abs(v) >= DIGITAL_SILENCE:
+                    check[0] += 1
+                    check[1] += abs(v) ** 2
+                    check[2] += abs(c) ** 2
 
     def _retune(self, df_hz: float) -> None:
         """Add ``df_hz`` to the carrier-offset correction: derotate what is already buffered from a
@@ -1772,6 +2076,8 @@ class V32Modem(V42Layer):
             self._locate2()
         elif mode == "train2":
             self._train_known(self._rx_tap, 7000, next_mode="dd")
+        elif mode == "reread":
+            self._begin_reread()
         elif mode == "dd":
             self._dd()
         self._trim()
@@ -1891,13 +2197,14 @@ class V32Modem(V42Layer):
             # packet loss inside the segment gives y = 0, which then adds nothing to either sum, where dividing by a
             # gain fitted against every reference symbol attenuated the estimate (a paired call with 90 ms concealed at the
             # start of a paired second TRN measured |g| 0.15 and the caller decoded 1855 bytes of 21).
-            num, den = 0j, 0.0
-            for i in range(span):
-                end = self._uidx(c + 2 * (self._s0 + i))
-                x = self.u[end - n + 1: end + 1][::-1]
-                y = sum(w * v for w, v in zip(self.eq.w, x))
-                num += y.conjugate() * trn[i]
-                den += abs(y) ** 2
+            import numpy as np
+            newest = self._uidx(c + 2 * self._s0)
+            early = max(0, -(-(n - 1 - newest) // 2))        # symbols whose window begins before the buffer
+            y = np.zeros(max(0, span - early), dtype=complex)
+            if len(y):
+                heard = np.array(self.u[newest + 2 * early - n + 1: newest + 2 * span - 1], dtype=complex)
+                y = np.lib.stride_tricks.sliding_window_view(heard, n)[::2] @ np.array(self.eq.w[::-1])
+            num, den = complex(np.vdot(y, trn[span - len(y):span])), float(np.vdot(y, y).real)
             self._train_acquire = False
             corr = num / den if den > 0 else 0j
             if corr != 0 and math.isfinite(abs(corr)):
@@ -1914,6 +2221,9 @@ class V32Modem(V42Layer):
             if len(found) >= n:
                 self.eq._norm_avg = float(np.quantile(found[:len(found) // n * n].reshape(-1, n).sum(axis=1), .9))
         while self._k - self._s0 < upto:
+            self._sender_first()
+            if self._native and v32_native.train(self, trn):
+                continue
             c = self._ph + n // 2 + self._cofs
             end = self._uidx(c + 2 * self._k)
             if end >= len(self.u):
@@ -1928,7 +2238,7 @@ class V32Modem(V42Layer):
                 if pending is not None:
                     pending["at"] += 1
                 continue
-            y = sum(w * v for w, v in zip(self.eq.w, x))
+            y = self.eq.filter(x)
             # The carrier offset measured where TRN was located is biased on a strongly distorted line: ISI enters
             # the block correlations it is taken from. V.56bis 7a and 8a (AD-9 with EDD-3) read 0.4 Hz where there
             # was none, and the equaliser, left to follow that rotation alone, diverged through training (error
@@ -1960,10 +2270,6 @@ class V32Modem(V42Layer):
                     self._ev(f"   TRN ended after {done} symbols (training error jumped)")
                     self._k = pending["at"] - 40          # the jump lags the end by about the averaging span
                     break
-            if self._trn_clock is not None:
-                fit = self._trn_clock.feed(self,self._k-self._s0+1)
-                if fit is not None and fit['applied']:
-                    self._ev(f"TRN clock correction {fit['residual_clock_ppm']:+.2f} ppm")
             self._k += 1
             done = self._k - self._s0
             self._tmse = 0.98 * self._tmse + 0.02 * abs(err) ** 2
@@ -1974,19 +2280,20 @@ class V32Modem(V42Layer):
             self._tmse_hist.append(self._tmse)
             self._tmse_min = min(self._tmse_hist)
             self._tmse_hot = self._tmse_hot + 1 if self._tmse > 5.0 * self._tmse_min + 1.0 else 0
-            if self._tmse_hot >= 2 and done > TRN_SETTLE and getattr(self, "_trn_jump", None) is None:
-                self._trn_jump = {"at": self._k, "floor": self._tmse_min, "recent": deque(maxlen=TRN_RECOVER_SPAN)}
-            if done % 100 == 0:
-                self._tmse_traj.append((done, self._tmse))
-            if self.debug and done % 1000 == 0:
-                self._ev(f"   training {done}: mse {self._tmse:.3f} centroid {self._centroid():.2f}")
-            if done >= 1500 and self._centroid0 is None:
-                self._centroid0 = self._centroid()          # reference once the taps have formed
-            elif done > 1500 and done % self._track_every == 0:
-                self._track_timing()
+            self._watch_trn_end(done)
+            self._look_at_training(done)
         self._trained_floor = self._tmse_min if self._tmse_min < 1e8 else None
         self._ev("equaliser trained" + (f" (error floor {self._trained_floor:.3f})" if self._trained_floor is not None else "")
                  + (f", {self._trn_lost} symbols of it did not arrive" if self._trn_lost else ""))
+        if self._trn_lost and next_mode == "dd" and self._first_training is not None:
+            # The second training, partly lost: if it rules out rates that the first one did not, the first one's taps
+            # are the better ones, and read on.
+            second = self._rates_training_allows(self._configured_rates) if self._trained_floor is not None else ()
+            learned = self.eq.w, self._cofs, self._trained_floor
+            self.eq.w, self._cofs, self._trained_floor = self._first_training
+            if len(self._rates_training_allows(self._configured_rates)) > len(second):
+                return self._reread(2 * self._k + self._ph, "too little of the second TRN arrived")
+            self.eq.w, self._cofs, self._trained_floor = learned
         if not self._learned():
             # Taps from a lost training are worse than none: the next one started from them and failed as well.
             self._ev("   nothing learned from it: beginning with a fresh equaliser")
@@ -2020,6 +2327,30 @@ class V32Modem(V42Layer):
                 self._r3_after_trn = True
         else:
             self._rx_mode = next_mode
+
+    def _look_due(self, done: int) -> bool:
+        """Whether ``_look_at_training`` has something to do after this symbol."""
+        return (not all(done % every for every in (100, 256, self._track_every))
+                or done >= 1500 and self._centroid0 is None)
+
+    def _look_at_training(self, done: int) -> None:
+        """After a training symbol that arrived: the far end's clock, the error, and where the taps are."""
+        if self._trn_clock is not None:
+            fit = self._trn_clock.feed(self, done)
+            if fit is not None and fit['applied']:
+                self._ev(f"TRN clock correction {fit['residual_clock_ppm']:+.2f} ppm")
+        if done % 100 == 0:
+            self._tmse_traj.append((done, self._tmse))
+        if self.debug and done % 1000 == 0:
+            self._ev(f"   training {done}: mse {self._tmse:.3f} centroid {self._centroid():.2f}")
+        if done >= 1500 and self._centroid0 is None:
+            self._centroid0 = self._centroid()          # reference once the taps have formed
+        elif done > 1500 and done % self._track_every == 0:
+            self._track_timing()
+
+    def _watch_trn_end(self, done: int) -> None:
+        if self._tmse_hot >= 2 and done > TRN_SETTLE and getattr(self, "_trn_jump", None) is None:
+            self._trn_jump = {"at": self._k, "floor": self._tmse_min, "recent": deque(maxlen=TRN_RECOVER_SPAN)}
 
     def _arrived(self, x) -> bool:
         """Is this equaliser window whole? Not where it reaches back before the buffer (that left the equaliser without
@@ -2084,17 +2415,7 @@ class V32Modem(V42Layer):
             # leg's TRN, five seconds and one silent gap back, so re-anchor it on the prediction
             # _locate just searched around -- the rate word starts within a few tens of ms of the
             # line coming back up.
-            pred_m = int(predicted * 2 * BAUD)
-            self._k = pred_m // 2
-            self._ph = pred_m % 2
-            self._centroid0 = None
-            self._reset_training_error()
-            self._begin_dd()
-            self._phase = "r3"
-            self._rx_mode = "dd"
-            self._r3_deadline = self._t + R3_WORD_BUDGET * self.fs
-            self._ev(f"no second TRN: reading R3 from the rate word from {self._time_of_m(pred_m) / self.fs:.3f}s")
-            return
+            return self._reread(int(predicted * 2 * BAUD), "no second TRN")
         score, self._s0, self._ph, f_hz = loc
         self._k = self._s0
         self._centroid0 = None
@@ -2102,7 +2423,60 @@ class V32Modem(V42Layer):
         self._retune(f_hz)
         self._ev(f"second TRN located (corr {score:.2f})")
         self._train_acquire = True          # reused taps meet a restarted transmitter (_train_known)
+        if self._trained_floor is not None:      # else it taught nothing, and there is nothing to go back to
+            self._first_training = list(self.eq.w), self._cofs, self._trained_floor
         self._rx_mode = "train2"
+
+    def _reread(self, m: int, why: str) -> None:
+        """Read R3 from T/2 sample ``m`` on with the equaliser the answerer's first training left."""
+        self._read_from = m
+        self._r3_deadline = self._t + R3_WORD_BUDGET * self.fs
+        self._rx_mode = "reread"
+        self._ev(f"{why}: reading R3 from the rate word from {self._time_of_m(m) / self.fs:.3f}s")
+        self._begin_reread()
+
+    def _begin_reread(self) -> None:
+        """Begin a whole number of symbols after ``m`` or after the T/2 sample next to it, whichever the taps read better,
+        and take the gain and the turn of the answerer's new transmission out of them. It repeats R3 until it has our E:
+        there is time to hear enough, and the newest of it will do, whatever gaps have left waiting.
+
+        Half a symbol off, they read the four points of a rate word and nothing denser: a caller that had lost the
+        answerer's second training connected at 14400 and decoded garbage until it retrained (simulated, 2026-12-26)."""
+        import numpy as np
+        n, w = self.eq.n, np.asarray(self.eq.w)
+        four = np.asarray(POINTS)
+        turn, size = np.angle(np.mean(four ** 4)), np.mean(np.abs(four))
+        found = []
+        for m in (self._read_from, self._read_from + 1):
+            at = self._uidx(m + n // 2 + self._cofs) - n + 1    # where the first window begins
+            if at < 0:                                          # it has left the buffer: whole symbols on
+                at, m = at % 2, m + at % 2 - at
+            heard = np.asarray(self.u[at:])
+            seen = np.lib.stride_tricks.sliding_window_view(heard, n)[::2, ::-1] if len(heard) >= n else np.empty((0, n))
+            power, part = np.abs(seen) ** 2, n // 4          # which of them are whole: see _arrived
+            whole = np.flatnonzero(np.minimum(power[:, :part].sum(axis=1), power[:, -part:].sum(axis=1))
+                                   >= LOST_AUDIO * (self.eq._norm_avg or 0) / 4)[-TRN_AC:]
+            if len(whole) < TRN_AC or whole[-1] < len(seen) - 1:    # too few yet, or it is missing just now
+                if self._t > self._r3_deadline:
+                    self._begin_again("answerer's rate word R3 did not arrive")
+                return
+            y = seen[whole] @ w                              # few enough for the carrier not to turn meanwhile
+            gain = size / max(np.mean(np.abs(y)), 1e-9) * cmath.exp(1j * (turn - np.angle(np.sum(y ** 4))) / 4)
+            error = float(np.mean(np.min(np.abs(y[:, None] * gain - four) ** 2, axis=1)))
+            breaks = np.flatnonzero(np.diff(whole) > 1)      # read on from the last of them: nothing waits but what
+            start = whole[breaks[-1] + 1 if len(breaks) else 0]     # is measured here, however long the gaps were
+            found.append((error, m + 2 * int(start), gain))
+        error, m, gain = min(found, key=lambda f: f[0])
+        if error / self._decision_gate(POINTS) < SYNC_LOSS_NORMALISED_MSE:
+            self.eq.w = [complex(v * gain) for v in self.eq.w]
+        else:
+            m = found[0][1]
+        self._k, self._ph = m // 2, m % 2
+        self._centroid0 = None
+        self._reset_training_error()
+        self._begin_dd()
+        self._phase = "r3"
+        self._rx_mode = "dd"
 
     # -- decision-directed decode -------------------------------------------------------
     def _begin_dd(self) -> None:
@@ -2115,6 +2489,7 @@ class V32Modem(V42Layer):
         self._trellis = None
         self._rate = 0
         self._sym_count = 0
+        self._late.clear()
 
     def _dd(self) -> None:
         if self._phase == "r1" and self._tx_start_sample is None and self._tx_fallback is not None \
@@ -2128,45 +2503,11 @@ class V32Modem(V42Layer):
             c = self._ph + n // 2 + self._cofs
             end = self._uidx(c + 2 * self._k)
             if end >= len(self.u):
+                if self._e_deadline is not None and self._t > self._e_deadline:
+                    self._e_overdue()
                 return
-            x = self.u[end - n + 1: end + 1][::-1]
-            y = sum(w * v for w, v in zip(self.eq.w, x))
-            yr = y * cmath.exp(-1j * self._ph_acc)
-            gain = self._rrp.gain if self._rrp else 1
-            if self._rrp:
-                yr /= gain
-            trellis_metrics = None
-            if self._rrp and self._rrp.mode in ('control', 'cleardown'):
-                points = POINTS
-                d = slice_to(yr, POINTS)
-            elif self._trellis is not None and self._trellis.backend == "numpy":
-                points = self._dd_points
-                trellis_metrics, d = self._trellis.metrics_and_decision(yr)
-            else:
-                points = self._dd_points
-                d = slice_to(yr, self._dd_points)
-            perr = (yr * d.conjugate()).imag / (abs(d) ** 2 + 1e-9)
-            if not self._no_pll:
-                self._freq += self._pll_ki * perr
-                self._ph_acc += self._pll_kp * perr + self._freq
-            self._mse = 0.99 * self._mse + 0.01 * abs(d - yr) ** 2
-            if self.state == 'data':
-                self._good.symbol(self)
-            if self.debug:
-                a_err = cmath.phase(yr * d.conjugate()) if abs(d) > 0 else 0.0
-                self._dbg.append((a_err, abs(yr) / (abs(d) + 1e-9)))
-            # Adapt only on decisions that are probably right: an error past half the decision distance means the
-            # decision itself is likely wrong, and adapting on it drags the taps away. Without this gate a 60 ms
-            # noise burst left the equaliser at 0.7 of the decision distance for good (2026-11-23, the 1772 failure
-            # signature); with it, bursts up to 300 ms are ridden out. The loss-of-sync watch covers what is left.
-            if abs(d - yr) ** 2 < self._decision_gate(points):
-                self.eq.adapt(x, (d - yr) * gain * cmath.exp(1j * self._ph_acc), self._mu_dd, self._leak)
-            self._k += 1
-            self._sym_count += 1
-            if self._rrp:
-                self._rrp.symbol(yr, self._k-1, trellis_metrics)
-            else:
-                self._symbol(yr, trellis_metrics)
+            if not (self._native and v32_native.symbols(self, end)):
+                self._symbol_at(end)
             if self._rx_mode != "dd":                # a state change inside _symbol (e.g. R1 seen)
                 return
             if self._sym_count % self._track_every == 0:
@@ -2182,6 +2523,113 @@ class V32Modem(V42Layer):
                          f"{(self._centroid() - (self._centroid0 or 0)):+.2f}, freq {self._freq:+.5f}, ec in {self.ec.p_in:.2g} out {self.ec.p_out:.2g} D {self.ec.delay}")
             if self.state == "failed":
                 return
+
+    def _symbol_at(self, end: int) -> None:
+        """One symbol, whose newest equaliser input is ``u[end]``: equalise, decide, follow, decode."""
+        x = self.u[end - self.eq.n + 1: end + 1][::-1]
+        y = self.eq.filter(x)
+        yr = y * cmath.exp(-1j * self._ph_acc)
+        gain = self._rrp.gain if self._rrp else 1
+        if self._rrp:
+            yr /= gain
+        trellis_metrics = None
+        if self._rrp and self._rrp.mode in ('control', 'cleardown'):
+            points = POINTS
+            d = slice_to(yr, POINTS)
+        elif self._trellis is not None and self._trellis.backend == "numpy":
+            points = self._dd_points
+            trellis_metrics, d = self._trellis.metrics_and_decision(yr)
+        else:
+            points = self._dd_points
+            d = slice_to(yr, self._dd_points)
+        perr = (yr * d.conjugate()).imag / (abs(d) ** 2 + 1e-9)
+        held = self._not_a_rate_word(yr, abs(d - yr) ** 2)          # sets the carrier phase itself when it is
+        if held:
+            pass
+        elif not self._no_pll:
+            self._freq += self._pll_ki * perr
+            self._ph_acc += self._pll_kp * perr + self._freq
+        self._mse = 0.99 * self._mse + 0.01 * abs(d - yr) ** 2
+        if self.state == 'data':
+            self._good.symbol(self)
+        if self.debug:
+            a_err = cmath.phase(yr * d.conjugate()) if abs(d) > 0 else 0.0
+            self._dbg.append((a_err, abs(yr) / (abs(d) + 1e-9)))
+        # Adapt only on decisions that are probably right: an error past half the decision distance means the
+        # decision itself is likely wrong, and adapting on it drags the taps away. Without this gate a 60 ms
+        # noise burst left the equaliser at 0.7 of the decision distance for good (2026-11-23, the 1772 failure
+        # signature); with it, bursts up to 300 ms are ridden out. The loss-of-sync watch covers what is left.
+        if not held and abs(d - yr) ** 2 < self._decision_gate(points):
+            self.eq.adapt(x, (d - yr) * gain * cmath.exp(1j * self._ph_acc), self._mu_dd, self._leak)
+        self._k += 1
+        self._sym_count += 1
+        if self._rrp:
+            self._rrp.symbol(yr, self._k-1, trellis_metrics)
+            return
+        self._symbol(yr, trellis_metrics)
+        if self.state == 'data' and self._rx_mode == 'dd' and (watch := self._speed_watch()) is not None:
+            if watch.feed(yr, decoder_seed(self._trellis)):
+                self._speed_asked()
+
+    def _not_a_rate_word(self, yr: complex, error: float) -> bool:
+        """Waiting for E, and what arrives are not the four points of a rate word: audio was lost, or the far end's E was
+        and its data has begun. It sends E again when it hears that we go on (_e_overdue), and 50 ms of decisions
+        between four points on 14400's 128 turned the equaliser so far that the data after that E was lost too. So go
+        back to how it was while the rate words were read, and learn nothing until rate words are read again: that, and
+        not how near to the points they are, as the level may have changed meanwhile and has to be learnt. The
+        carrier phase, which may have changed too, is that of the last word's length of points: their fourth power has it
+        without a decision, and data in between leaves nothing behind in it."""
+        if self.state == "data" or self._e_deadline is None and self._phase != "e":
+            self._four_points = None
+            return False
+        gate, eq = self._decision_gate(POINTS), self.eq
+        if self._four_points is None:                       # eight equal words have just been read
+            self._four_points = dict(saved=[], next=0, gone=False, near=deque(maxlen=8), recent=deque(maxlen=8))
+        four = self._four_points
+        if error > gate:                                    # noise alone does not reach that
+            if not four["gone"] and four["saved"]:
+                w, norm, k, cofs, phase, self._freq, _ = four["saved"][0]
+                eq.w, eq._norm_avg, self._cofs = list(w), norm, cofs
+                yr *= cmath.exp(1j * self._ph_acc)
+                self._ph_acc = phase + self._freq * (self._k - k)
+                yr *= cmath.exp(-1j * self._ph_acc)
+                four["gone"], four["turn"] = True, 0.0
+                four["recent"].clear()
+        elif not four["gone"] and self._sym_count >= four["next"]:
+            four["next"] = self._sym_count + GoodStates.EVERY
+            # The one before the latest: that may hold the first wrong decisions.
+            four["saved"] = four["saved"][-1:] + [(list(eq.w), eq._norm_avg, self._k, self._cofs, self._ph_acc, self._freq,
+                                                   self._mse)]
+        turned = (yr / POINTS[0]) ** 4                      # 1 on a point's angle, -1 where two decisions meet
+        four["near"].append(turned.real / abs(turned) if turned else 0.0)
+        if four["gone"]:
+            four["recent"].append((yr * cmath.exp(1j * four["turn"])) ** 4 / POINTS[0] ** 4)
+            turn = cmath.phase(sum(four["recent"])) / 4 if any(four["recent"]) else 0.0
+            turn += round((four["turn"] - turn) / (math.pi / 2)) * math.pi / 2      # known to a quarter turn: the nearest
+            self._ph_acc += self._freq + turn - four["turn"]
+            four["turn"] = turn
+        return four["gone"]
+
+    def _rate_words_back(self) -> None:
+        """Rate words are read again after _not_a_rate_word, or one and E: go on learning."""
+        four, word, before = self._four_points, self._word_at_end(), self._word_at_end(16)
+        if before is None or before & 0xF111 != 0x0111:
+            return
+        if word != before:                                  # scrambled data gives two equal ones once in 2^25
+            # E is one word with nine fixed bits, which lost audio gives now and then. Its symbols lie on the points
+            # (a mean of 1), those of lost audio anywhere (0); in angle, as a louder or weaker one is still that symbol.
+            if not is_e_word(word, self._rate) or sum(four["near"]) <= len(four["near"]) / 2:
+                return
+        four["gone"], self._mse = False, four["saved"][0][-1]
+        # Data may have taken the phase whole quarter turns away. The words are read all the same, the first symbol of
+        # the data after E is not: back to the nearest one to where the carrier was.
+        quarters = round(four["turn"] / (math.pi / 2))
+        self._ph_acc -= quarters * math.pi / 2
+        self._prev_quad = slice4(POINTS[self._prev_quad] * 1j ** (quarters % 4))
+
+    def _reads_rate_words(self) -> bool:
+        """What was read last can be an E: not lost audio or data."""
+        return self._four_points is None or not self._four_points["gone"]
 
     def _slip(self, d: int) -> None:
         """Re-centre the equaliser by whole T/2 samples (fisher's every-2-seconds timing slip)."""
@@ -2217,8 +2665,12 @@ class V32Modem(V42Layer):
             self._bits.append(b)
             self._nbits += 1
         if self._rate == 4800 and self.state == 'data':
-            self._emit(bits)
+            self._late.append(bits)
+            if len(self._late) > RateWatch.FITS:
+                self._emit(self._late.popleft())
             return
+        if self._four_points is not None and self._four_points["gone"]:
+            self._rate_words_back()
         self._scan_words()                       # the word can end on any symbol boundary
 
     def _word_at_end(self, back: int = 0):
@@ -2236,6 +2688,10 @@ class V32Modem(V42Layer):
         if w is None or (w & 0xF111) != 0x0111:
             return None
         return w if all(self._word_at_end(16 * i) == w for i in range(1, 8)) else None
+
+    def _still_r3(self) -> bool:
+        """The last eight whole words received are R3, wherever in the next one we are."""
+        return any(all(self._word_at_end(part + 16 * i) == self._r3 for i in range(8)) for part in range(0, 16, 2))
 
     def _start_tx(self, at_sample: int) -> None:
         # at_sample is on the receive clock; the transmit counter can run ahead of it (see
@@ -2255,6 +2711,7 @@ class V32Modem(V42Layer):
             if w is None:
                 return
             self._r1 = w
+            self._far_rates |= w
             self._ev(f"R1 = 0x{w:04X}")
             # eight words (64 symbols) have gone by since the first one began
             r1_start = self._t - int(64 * self.fs / BAUD)
@@ -2277,6 +2734,7 @@ class V32Modem(V42Layer):
             if not rate:
                 return self._fail("no common rate")
             self._rate = rate
+            self._we_limit = not any(self.tx.rate_word & RATE_BITS[r] for r in IMPLEMENTED_RATES if r > rate)
             self._e3_word = 0xF000 | RATE_WORD_BASE | RATE_BITS[rate]
             self.tx.request_e(rate)
             self._ev(f"sending E for {rate} bps")
@@ -2292,7 +2750,9 @@ class V32Modem(V42Layer):
         # about once in 2^10; read every 2 bits at 4800 bit/s, the answerer's scrambled data after a lost E gave a
         # false E within 0.14-0.68 s (line simulator, answerer's E packet dropped, shipped runtime, 2026-11-28).
         if (is_e_word(self._word_at_end(), self._rate) and self._nbits % 2 == 0
-                and self._word_at_end(16) == self._r3):
+                and self._word_at_end(16) == self._r3 and self._reads_rate_words()):
+            from call_ladder import ladder_of
+            ladder = ladder_of(self)
             allowed = self._rates_training_allows(r for r in self.my_rates if r <= self._rate)
             if allowed and self._rate not in allowed:
                 # Our training on the answerer's second TRN, with our own signal on the line, rules this rate out:
@@ -2300,38 +2760,57 @@ class V32Modem(V42Layer):
                 # retrain per rate (see _rates_training_allows). Carrier and CONNECT stay as they were; the answerer,
                 # which has our E, joins the retrain from data.
                 self._e_deadline = None
+                if self._trn_lost and ladder.budget.used < ladder.budget.limit:
+                    # Part of it was lost: that is the gap's error, not the line's, and no reason for a lower rate.
+                    self._restart_line(f"training error {self._trained_floor:.3f} cannot hold sync at {self._rate} bps, "
+                                       f"and {self._trn_lost} symbols of the training did not arrive: training again",
+                                       connected=self.connected)
+                    return
                 self._restart_line(f"training error {self._trained_floor:.3f} cannot hold sync at {self._rate} bps; "
                                    f"offering {max(allowed)} bps and below", connected=self.connected,
                                    stepdown=max(allowed))
                 return
-            # A cap set by an earlier training's step-down holds only until a later training measures otherwise.
-            # This one's own error on the answerer's second TRN (our echo on the line) allows more than the cap and
-            # the rate just agreed: the cap was a transient's verdict, not the line's (NIST ACTS 2026-12-14: one
-            # training right after a 160 ms media gap read 0.737 and capped the call at 4800; the next read 0.004,
-            # good for 14400, but its R2 could offer only 4800). Lift the cap and retrain at what was measured, on
-            # the ordinary retrain budget only, so a line that keeps failing still settles through the step-downs.
-            measured = self._rates_training_allows(self._configured_rates)
-            cap = getattr(self, "_rate_cap", None)
-            from call_ladder import ladder_of
-            ladder = ladder_of(self)
-            if (cap is not None and measured and max(measured) > max(cap, self._rate)
-                    and ladder.budget.used < ladder.budget.limit):
-                self._rate_cap = None
+            # A cap set by an earlier step-down holds only until a later training measures otherwise. This one's own
+            # error on the answerer's second TRN (our echo on the line) allows more than the cap and the rate just
+            # agreed: the cap was a transient's verdict, not the line's (NIST ACTS 2026-12-14: one training right
+            # after a 160 ms media gap read 0.737 and capped the call at 4800; the next read 0.004, good for 14400,
+            # but its R2 could offer only 4800). Lift the cap and retrain at what was measured, on the ordinary
+            # retrain budget only, so a line that keeps failing still settles through the step-downs. Not for a rate
+            # the answerer's R1 left out, nor for one our R2 had and its R3 didn't take: training again would end here.
+            cap = self._rate_cap
+            restored = self._rates_training_restores() if cap is not None else ()
+            measured = [r for r in restored
+                        if (self._r1 is None or self._r1 & RATE_BITS[r]) and not self.tx.rate_word & RATE_BITS[r]]
+            if measured and max(measured) > self._rate and ladder.budget.used < ladder.budget.limit:
+                self._rate_cap = max(restored) if max(restored) < max(self._configured_rates) else None
                 self._e_deadline = None
                 self._restart_line(f"training error {self._trained_floor:.3f} allows {max(measured)} bps, above the "
-                                   f"{cap} bps an earlier training's step-down set; retraining at the measured "
+                                   f"{self._rate} bps left by an earlier step-down to {cap}; retraining at the measured "
                                    f"rates", connected=self.connected)
                 return
             self._connect_after_e(f"E received: connected at {self._rate} bps")
-        elif self._e_deadline is not None and self._t > self._e_deadline:
-            # No E from the answerer: the burst left our receiver unable to decode it (decision error stayed ~3x
-            # the constellation scale after the 60 ms burst above). The receive rate is only established by the
-            # answerer's E (V.32bis 5.3.2, 6.2), so ones without it are no grounds to connect. Restart training
-            # (section 7, through the call ladder); the answerer joins it from data. The line was never connected,
-            # so the restart keeps carrier and CONNECT off until a real E; an exhausted budget clears down.
-            self._e_deadline = None
-            self._restart_line("answerer's E not decoded after ours (receive lost in the R3/E exchange)",
-                               connected=self.connected)
+
+    def _e_overdue(self) -> None:
+        """No E from the answerer in all the audio there is, and its time is up (_e_wait_samples)."""
+        if not self._e_repeated and self._still_r3():
+            # We read its R3 all along: it is our E, a single word, that was lost, and both trainings still hold. Send
+            # R2 and E again (Stellar Darkness, 2026-12-28: two of five trainings, 10 s and one of the call's retrains
+            # each). Not sooner: nothing in the call says how long this answerer takes to answer an E, and one that had
+            # ours would get R2 in its data. By now it cannot have it: it may only complete its current word before
+            # its own E (V.32 5.4.2), and every one recorded had answered 0.48 to 0.88 s after ours, round trip included.
+            self._ev("the answerer still sends R3: our E was lost, sending R2 and E again")
+            self._e_repeated = True
+            self.tx.repeat_rate_signal()
+            self._e_deadline = self._t + self._e_wait_samples()
+            return
+        # The burst left our receiver unable to decode it (decision error stayed ~3x the constellation scale after the
+        # 60 ms burst above), or the answerer cannot read ours. The receive rate is only established by the
+        # answerer's E (V.32bis 5.3.2, 6.2), so ones without it are no grounds to connect. Restart training
+        # (section 7, through the call ladder); the answerer joins it from data. The line was never connected,
+        # so the restart keeps carrier and CONNECT off until a real E; an exhausted budget clears down.
+        self._e_deadline = None
+        self._restart_line("answerer's E not decoded after ours (receive lost in the R3/E exchange)",
+                           connected=self.connected)
 
     def _e_wait_samples(self) -> int:
         """How long after we queue E the answerer's E can still arrive (review, V.32bis 5.3.2/6.2): the
@@ -2362,6 +2841,7 @@ class V32Modem(V42Layer):
         self._e_deadline = None
         self.bit_rate = self._rate
         self.connected = True
+        self.tx.far_e_read()
         self._ev(why)
         if self._rate == 7200 or self._rate in TCM_BITS:
             self._trellis = ViterbiStream(self._rate)
@@ -2374,15 +2854,32 @@ class V32Modem(V42Layer):
     def _emit(self, bits) -> None:
         if self.state != 'data':
             return
-        if self._request_tone.run and not self._retraining:
-            self._retrain_rx_hold.extend(bits)
-            return
         if self._rrp:
             self._rrp.emit(bits)
+            return
+        if self._holds_rx():
+            self._retrain_rx_hold.extend(bits)
             return
         data = self.v42_rx_bits(bits)
         if data:
             self._out += data
+
+    def _emit_run(self, bits, group: int) -> None:
+        """_emit for every ``group`` of these bits, one symbol's."""
+        at = 0
+        if self.state == 'data' and not self._rrp and self._holds_rx():
+            self._retrain_rx_hold.extend(bits)
+            return
+        while at < len(bits):
+            count, data = 0, b""
+            if self.state == 'data' and not self._rrp and not self._holds_rx():
+                count, data = self.v42_rx_run(bits, at, group)
+                if data:
+                    self._out += data
+            if not count:
+                count = group
+                self._emit(bits[at:at + group])
+            at += count
 
     # -- echo canceller training ---------------------------------------------------------
     def _echo_search_lags(self) -> int:
@@ -2407,7 +2904,11 @@ class V32Modem(V42Layer):
         return max(4 * self.ec.L, int(2 * gap * 2 * BAUD))
 
     def _echo_step(self) -> None:
-        if not self.use_echo or not self._tx_started or self._echo_state == "done":
+        if not self.use_echo or not self._tx_started:
+            return
+        if self._echo_state == "done":
+            if self._echo_search is not None:
+                self._echo_check()
             return
         elapsed = (self._txn - self._tx_tm0) / self.fs
         if self._echo_state == "idle" and elapsed > (self.tx.s_length + 16) / BAUD + 0.1:
@@ -2417,9 +2918,14 @@ class V32Modem(V42Layer):
         elif self._echo_state == "collect":
             search = self._echo_search
             tx, rx, want = search["tx"], search["rx"], ECHO_SEARCH + search["lags"]
+            alone = self._rx_mode in ("wait_resume", "wait_caller")     # the far end is silent until it answers
+            if search.get("again") and alone:
+                return
             if len(rx) < want or len(tx) < want:
                 return
-            if sum(abs(v) >= DIGITAL_SILENCE for v in rx) < ECHO_SEARCH and len(rx) < 2 * want:
+            import numpy as np
+            silent = np.abs(np.asarray(rx)) < DIGITAL_SILENCE
+            if len(rx) - np.count_nonzero(silent) < ECHO_SEARCH and len(rx) < 2 * want:
                 return                                  # audio was lost, or there is no echo: listen on
             # the two arrays start at different absolute output indices
             found, offset = find_echo_delay(tx, rx, search["lags"]), search["rx0"] - search["tx0"]
@@ -2432,14 +2938,52 @@ class V32Modem(V42Layer):
                 if self.ec.fit(rx, search["rx0"]) < ECHO_ALONE:
                     found = None
             if found is None:
-                self._ev("echo: none detected")
-                self._echo_detected_delay = None
                 self.ec.enabled = False
+                self._echo_detected_delay = None
+                if not search.get("again"):
+                    self._ev("echo: none detected")
+                if alone and silent.any():
+                    # Audio was lost, and with it perhaps our echo. As long as the far end is silent there is more of it
+                    # to hear: look once more, in all of it, when it is not.
+                    search["again"] = True
+                    return
             else:
                 self._echo_detected_delay = lag
                 self._ev(f"echo: delay {lag / (2 * BAUD) * 1000:.0f} ms ({found[1]:.0f} times chance)")
             self._echo_state = "done"
+            search["check"] = [0, 0.0, 0.0]
+            if not alone:
+                self._echo_search = None
+
+    def _echo_check(self) -> None:
+        """While the far end is silent all we hear is our echo: does the canceller take it off? If not, look for it again
+        in what came since the last check, as far back as we have sent. S sounds the same at many delays, and the
+        path may have grown since its round trip was measured: an echo at 791 ms was taken for one at 645 ms and 14400
+        decoded garbage under all of it (Stellar Darkness, 2026-12-27)."""
+        search = self._echo_search
+        if self._rx_mode not in ("wait_resume", "wait_caller"):
             self._echo_search = None
+            return
+        heard, before, after = search["check"]
+        if heard < ECHO_SEARCH:
+            return
+        search["check"] = [0, 0.0, 0.0]
+        since, search["checked"] = search.get("checked", max(0, len(search["rx"]) - ECHO_SEARCH)), len(search["rx"])
+        if after <= ECHO_ALONE * before:
+            return
+        rx, first = search["rx"], search["rx0"] + since
+        found = find_echo_delay(search["tx"], [0j] * since + rx[since:], len(rx) - ECHO_SEARCH)
+        if found is None:
+            return
+        lag = found[0] + search["rx0"] - search["tx0"]
+        again = copy.copy(self.ec)
+        again._raw = deque(maxlen=again._raw.maxlen)
+        again.configure(max(0, lag - again.L // 2))
+        if again.fit(rx[since:], first) < ECHO_ALONE:
+            return
+        self.ec, self._echo_detected_delay = again, lag
+        self._ev(f"echo: not cancelled, looked for again: delay {lag / (2 * BAUD) * 1000:.0f} ms "
+                 f"({found[1]:.0f} times chance)")
 
 
 class _AsyncDeframer:

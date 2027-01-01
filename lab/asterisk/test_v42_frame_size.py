@@ -23,6 +23,10 @@ class DynamicN401Tests(unittest.TestCase):
         self.assertEqual(size(2400, 0.1), 32)
         self.assertEqual(size(9600, 0.05), 32)
 
+    def test_a_fast_line_over_a_short_round_trip(self):
+        """Modems answer about 0.2 s later than the line: 34 octets held 33600 at half its speed over 76 ms."""
+        self.assertGreaterEqual(15 * 8 * size(33600, 0.08), 33600 * 0.28)
+
     def test_in_between_it_covers_the_round_trip(self):
         n = size(9600, 0.3)
         self.assertGreaterEqual(15 * n * 8, 9600 * 0.3)
@@ -30,7 +34,7 @@ class DynamicN401Tests(unittest.TestCase):
 
     def test_frames_are_sized_for_the_rate_the_line_can_rise_to(self):
         # Level 29, 2026-12-24: agreed at 24000 bit/s with 114 octets, received at 31200 later
-        self.assertEqual((size(24000, 0.38), size(24000, 0.38, top=33600)), (114, 128))
+        self.assertEqual((size(24000, 0.38), size(24000, 0.38, top=33600)), (117, 128))
 
     def test_no_measurement_uses_a_typical_voip_round_trip(self):
         self.assertEqual(size(33600, None), size(33600, OnlineAudioSession.V42_RTT_UNMEASURED_S))

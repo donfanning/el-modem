@@ -1,10 +1,15 @@
 """V.32 start-up when 100 or 240 ms of audio are lost around one of its tone reversals, or at its first training."""
+import re
+import struct
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
+import v32_native
 import v32_loop
 from v32_answer import V32Answerer
 from v32_stream import V32Modem
@@ -121,11 +126,15 @@ class LostReversalTests(unittest.TestCase):
         self.assertIn("answerer restarted with AC instead of training", events)
         self.assertLess(end, 18)
 
-    def test_a_lost_e_starts_over(self):
+    def test_a_lost_e_is_sent_again_or_starts_over(self):
         # a single word, 7 ms: one lost packet at that moment left both ends waiting for the rest of the call
         for ms in (20, 240):
             with self.subTest(ms=ms):
                 events, end = self.call("answerer", 11.14, ms)
+                self.assertIn("caller: the answerer still sends R3: our E was lost, sending R2 and E again", events)
+                self.assertLess(end, 15)
+                with mock.patch.object(V32Modem, "_still_r3", lambda self: False):      # an answerer that sends no more R3
+                    events, end = self.call("answerer", 11.14, ms)
                 self.assertIn("answerer: caller sends AA again", events)
                 self.assertLess(end, 21)
 
@@ -154,11 +163,323 @@ class LostReversalTests(unittest.TestCase):
         self.assertIn("answerer did not come back after our training", " ".join(e for _, e in caller.events))
         self.assertEqual(caller.state, "aa")
 
+    def test_a_lost_second_training_leaves_the_first_ones_equaliser(self):
+        # at the caller, all of it or all but its beginning: it connected and decoded garbage, or trained twice more
+        for at in (10.0, 10.25, 10.43, 10.52):
+            with self.subTest(at=at):
+                events, end = self.call("caller", at, 700, echo_db=-20, caller_echo_ms=20)
+                self.assertIn("reading R3 from the rate word", events)
+                self.assertNotIn("retrain", events)
+                self.assertLess(end, 13)
+
+    def test_r3_is_read_from_its_newest_part_after_a_long_gap(self):
+        # 2 s: where reading was to begin had left the buffer, and all that had come since was read in one block
+        read, real = [], V32Modem._begin_reread
+
+        def begin(caller):
+            real(caller)
+            if caller._rx_mode == "dd":
+                m = 2 * caller._k + caller._ph
+                read.append((m - caller.ubase, (caller._have_m() - m) / 2))
+        with mock.patch.object(V32Modem, "_begin_reread", begin):
+            for at, ms in ((10.40, 1900), (10.43, 700)):
+                events, _ = self.call("caller", at, ms)
+                self.assertNotIn("retrain", events)
+            for second in (11.21, 11.22, 11.23):        # some of it came, then a second of nothing
+                caller, *_ = v32_loop.run(rate=None, delay_ms=30, use_v8=False, seconds=20, ans_trn=1280,
+                                          drops_to_caller=((10.43, 700), (second, 1000)))
+                self.assertNotIn("retrain", " ".join(e for _, e in caller.events))
+        self.assertEqual(len(read), 5)
+        for start, waiting in read:
+            self.assertGreaterEqual(start, 0)
+            self.assertLess(waiting, 400)
+
+    def test_after_a_lost_first_training_the_second_ones_equaliser_stays(self):
+        # there is nothing to go back to; and what lost audio did to it is no reason for a lower rate
+        with mock.patch.object(V32Modem, "_reread", side_effect=AssertionError):
+            c, a, got_c, got_a, _ = v32_loop.run(rate=None, delay_ms=200, use_v8=False, seconds=40, ans_trn=1280,
+                                                 drops_to_caller=((7.28, 700), (15.2, 200)))
+        events = " | ".join(e for _, e in c.events)
+        self.assertIn("nothing learned from it", events)
+        self.assertRegex(events, r"symbols of the training did not arrive: training again")
+        self.assertEqual((c.bit_rate, events.count("retrain: "), b"hello" in got_c, b"hello" in got_a), (14400, 1, True, True), events)
+
+    def test_our_echo_is_looked_for_again_while_the_caller_is_silent(self):
+        # most of it was lost: no canceller for the rest of the call
+        for at in (7.37, 7.55):
+            with self.subTest(at=at):
+                events, _ = self.call("answerer", at, 700, delay=200, echo_db=-20, caller_echo_ms=20)
+                self.assertRegex(events, r"answerer: echo: none detected.*answerer: echo: delay 400 ms")
+                self.assertNotIn("retrain", events)
+
+    def test_a_gap_in_our_second_training_does_not_move_the_echo(self):
+        events, _ = self.call("answerer", 12.40, 240, delay=200, echo_db=-20, caller_echo_ms=20)
+        self.assertNotIn("echo: moved", events)
+        self.assertNotIn("retrain", events)
+
     def test_nothing_of_this_happens_without_a_loss(self):
         for delay in (30, 600):
             events, _ = self.call(delay=delay)
             for word in ("again", "gap", "restarting"):
                 self.assertNotIn(word, events)
+
+
+class DelayAndSenderTests(unittest.TestCase):
+    """Stellar Darkness, 2026-12-27: our packets left up to 83 ms late, the path grew by 100 ms, and 14400 was garbage."""
+
+    def test_our_sender_does_not_wait_for_a_training_to_be_learned(self):
+        """Neither under the V.8 chain, which every automode call goes through, nor while the DTE writes."""
+        from autochain import V8Chain
+        from v32_rx import expected_trn
+        from v32_caller import GPA
+        for chained in (False, True):
+            with self.subTest(chained=chained):
+                modem = V32Modem(use_v8=False, echo=False)
+                line = modem
+                if chained:
+                    line = V8Chain(True)
+                    line._choose("v32")
+                    line.engine = modem
+                modem.u = [v for symbol in expected_trn(1400, GPA) for v in (symbol, symbol)]
+                modem.upos = [i * modem.bb.step for i in range(len(modem.u))]
+                modem._rx_mode = "train1"
+                adapt, began, waits, done = modem.eq.adapt, threading.Event(), [], threading.Event()
+
+                def slow(*args):                                # a computer that takes 0.6 s for this training
+                    began.set()
+                    time.sleep(0.0005)
+                    adapt(*args)
+
+                def slow_run(*args, train=v32_native.train):    # the same where the training is compiled
+                    began.set()
+                    count = train(*args)
+                    time.sleep(0.0005 * count)
+                    return count
+                modem.eq.adapt = slow
+                modem._feed_pcm = lambda pcm: modem._train_known(GPA, 1300, next_mode="dd1") or b""
+
+                def send():
+                    began.wait(5)
+                    while not done.is_set():
+                        before = time.perf_counter()
+                        line.tx_samples(160)
+                        waits.append(time.perf_counter() - before)
+                        time.sleep(0.02)
+
+                def write():
+                    began.wait(5)
+                    line.feed_bytes(b"x")
+                threads = [threading.Thread(target=f) for f in (send, write)]
+                for thread in threads:
+                    thread.start()
+                try:
+                    before = time.perf_counter()
+                    with mock.patch.object(v32_native, "train", slow_run):
+                        line.feed_pcm(b"\0" * 320)
+                    took = time.perf_counter() - before
+                finally:
+                    done.set()
+                    for thread in threads:
+                        thread.join()
+                self.assertGreater(len(waits), 5)
+                self.assertLess(sorted(waits)[len(waits) // 2], took / 10)
+                self.assertLess(max(waits), took / 3)
+                self.assertTrue(modem._learned(), modem._trained_floor)
+
+    def test_an_echo_later_than_the_round_trip_is_found(self):
+        # the path grows by 150 ms after the round trip was measured, before our training
+        for delay in (200, 345):
+            with self.subTest(delay=delay):
+                caller, answerer, got_c, got_a, _ = v32_loop.run(
+                    rate=None, delay_ms=delay, use_v8=False, seconds=40, ans_trn=1280, echo_db=-20,
+                    echo_jump=(5.5 + 4 * delay / 1000, 150))
+                events = " | ".join(e for _, e in caller.events)
+                found = re.findall(r"echo:.*delay (\d+) ms", events)
+                self.assertTrue(found, events)
+                self.assertAlmostEqual(int(found[-1]), 2 * delay + 150, delta=6)
+                self.assertNotIn("retrain", events)
+                self.assertEqual((caller.bit_rate, b"hello" in got_c, b"hello" in got_a), (14400, True, True), events)
+
+    def test_ac_that_goes_on_is_answered(self):
+        # no break in it: the answerer did not get our CC, and we waited for its training for 9 s
+        import math
+        import struct
+        for extra in (0, 8000):
+            modem = V32Modem(use_v8=False)
+            modem.state, modem._rx_mode, modem._s_extra = "train1", "locate1", extra
+            modem._t = 40000
+            modem._cc_rx_at, modem._rev2_at, modem._quiet_at = 34000, 39900, 40000       # a round trip of 0.73 s
+            ends = modem._held_ac_end()
+            for block in range(300):
+                at = modem._t
+                modem.feed_pcm(struct.pack("<160h", *(round(4000 * (math.cos(2 * math.pi * 600 * n / 8000)
+                                                                    + math.cos(2 * math.pi * 3000 * n / 8000)))
+                                                      for n in range(at, at + 160))))
+                if modem.state == "aa":
+                    break
+            self.assertEqual(modem.state, "aa")
+            self.assertGreater(modem._t, ends + (ends - 40000) + extra)          # not while it may still hold it
+            self.assertLess(modem._t, ends + (ends - 40000) + extra + 5 * 160)
+
+
+class LostETests(unittest.TestCase):
+    """Stellar Darkness, 2026-12-28: it heard no E of ours in two of five trainings and sent R3 until we retrained."""
+
+    TEXTS = b"answerer says hello\r\n", b"caller says hello\r\n"       # that and nothing else
+
+    def call(self, delay, lost, **line):
+        """A call to an answerer that cannot read our first ``lost`` Es."""
+        from unittest import mock
+        from v32_caller import V32CallerTx
+        request, again, left = V32CallerTx.request_e, V32CallerTx.repeat_rate_signal, [lost]
+
+        def garble(tx):
+            if tx.role == "caller" and left[0]:
+                left[0] -= 1
+                tx._e_word = 0xF111
+
+        def request_e(tx, rate=None):
+            request(tx, rate)
+            tx.whole_e = tx._e_word
+            garble(tx)
+
+        def repeat(tx):
+            tx._e_word = tx.whole_e
+            garble(tx)
+            again(tx)
+        with mock.patch.object(V32CallerTx, "request_e", request_e), \
+                mock.patch.object(V32CallerTx, "repeat_rate_signal", repeat):
+            caller, answerer, got_c, got_a, _ = v32_loop.run(rate=None, delay_ms=delay, use_v8=False, seconds=40, **line)
+        return caller, " | ".join(e for _, e in caller.events), (got_c, got_a) == self.TEXTS
+
+    def test_e_is_sent_again_instead_of_a_retrain(self):
+        for delay in (20, 300):
+            for echo in (None, -20):
+                with self.subTest(delay=delay, echo=echo):
+                    caller, events, data = self.call(delay, 1, echo_db=echo)
+                    self.assertEqual(events.count("our E was lost"), 1, events)
+                    self.assertNotIn("retrain", events)
+                    self.assertEqual((caller.bit_rate, data), (14400, True), events)
+
+    def test_an_answerer_that_never_reads_it_gets_a_new_training(self):
+        _, events, _ = self.call(20, 99)
+        self.assertIn("our E was lost", events)
+        self.assertIn("retrain", events)
+
+    def test_an_answerer_that_takes_its_time_with_e_gets_no_rate_words_in_its_data(self):
+        # it answered R2 at once and E later: a second E after the time it took for R2 put 13 bytes into its data
+        from unittest import mock
+        from v32_caller import V32CallerTx
+        request, tx_samples = V32CallerTx.request_e, V32CallerTx.tx_samples
+        for rate in (4800, 14400):
+            for late in (.06, .5, 1.5, 2.56):       # the last: after our wait, which V.32 5.4.2 does not allow it
+                due = {}
+
+                def later(tx, rate=None):
+                    if tx.role == "caller":
+                        return request(tx, rate)
+                    due["at"] = tx._n + late * 8000
+                    due["rate"] = rate
+
+                def samples(tx, n):
+                    if tx.role != "caller" and due and tx._n >= due["at"]:
+                        request(tx, due["rate"])
+                        due.clear()
+                    return tx_samples(tx, n)
+                with self.subTest(rate=rate, late=late), mock.patch.object(V32CallerTx, "request_e", later), \
+                        mock.patch.object(V32CallerTx, "tx_samples", samples):
+                    caller, _, got_c, got_a, _ = v32_loop.run(rate=rate, delay_ms=20, use_v8=False, seconds=40)
+                    events = " | ".join(e for _, e in caller.events)
+                    if late < 2.5:
+                        self.assertNotIn("our E was lost", events)
+                        self.assertEqual((got_c, got_a), self.TEXTS, events)
+                    else:                               # 30 ms of rate words in its data, and the call goes on
+                        self.assertNotIn("retrain", events)
+                        self.assertEqual(got_c, self.TEXTS[0])
+                        self.assertTrue(got_a.endswith(self.TEXTS[1]), got_a)
+                        self.assertLess(len(got_a) - len(self.TEXTS[1]), rate // 2400 * (9 * 8 + 23) / 10)  # nine words, the descrambler
+
+    def test_an_e_in_a_change_of_level_is_one(self):
+        # 10 ms of what the caller hears are twice, or a fifth, as strong, wherever they fall around the answerer's E
+        real = V32Modem.feed_pcm
+        base = v32_loop.run(rate=4800, delay_ms=20, use_v8=False, seconds=16)[0]
+        e = next(t for t, w in base.events if w.startswith("E received"))
+        for gain in (2, .4, .2):
+            for start in (-.02, -.015, -.0125, -.01):
+                def feed(modem, pcm):
+                    if not isinstance(modem, V32Answerer):
+                        v = list(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+                        for i in range(len(v)):
+                            if (e + start) * 8000 <= modem._t + i < (e + start + .01) * 8000:
+                                v[i] = max(-32768, min(32767, int(v[i] * gain)))
+                        pcm = struct.pack(f"<{len(v)}h", *v)
+                    return real(modem, pcm)
+                with self.subTest(gain=gain, start=start), mock.patch.object(V32Modem, "feed_pcm", feed):
+                    caller, _, got_c, got_a, _ = v32_loop.run(rate=4800, delay_ms=20, use_v8=False, seconds=30)
+                    events = " | ".join(w for _, w in caller.events)
+                    self.assertNotIn("retrain", events)
+                    self.assertNotIn("our E was lost", events)
+                    self.assertEqual((got_c, got_a), self.TEXTS, events)
+
+    def test_an_e_made_of_lost_audio_is_none(self):
+        # nine fixed bits after a whole R2 word: here every word that ends in the lost packet reads as R2 and an E, for
+        # all who look at that symbol, also when the first of them has ended the hold
+        real, made = V32Answerer._word_at_end, []
+
+        def word_at_end(modem, back=0):
+            four = modem._four_points
+            if four and four["gone"] and back == 0 and abs(sum(four["near"])) < 2:
+                made.append(modem._nbits)
+            if back in (0, 16) and made and made[-1] == modem._nbits:
+                return modem._r2 if back else modem._e_expected
+            return real(modem, back)
+        with mock.patch.object(V32Answerer, "_word_at_end", word_at_end):
+            caller, answerer, got_c, got_a, _ = v32_loop.run(rate=14400, delay_ms=20, use_v8=False, seconds=40,
+                                                             drops_to_answerer=((10.8, 20),))
+        self.assertTrue(made)
+        events = " | ".join(e for _, e in caller.events)
+        self.assertNotIn("retrain", events)
+        self.assertEqual((got_c, got_a), self.TEXTS, answerer.events)
+
+    def test_a_level_that_changes_while_we_wait_for_e_is_learnt(self):
+        # 20 ms of the caller's R2 are lost, and what follows is half as strong: rate words are read, so go on learning
+        from unittest import mock
+        real, seen = V32Modem.tx_samples, {}
+        from v32_answer import V32Answerer
+
+        def quieter(modem, n):
+            out = real(modem, n)
+            if isinstance(modem, V32Answerer):
+                seen["waits"] = seen.get("waits", 0) + (modem._phase == "e")
+                return out
+            if seen.get("waits", 0) < 10:
+                return out
+            seen["lost"] = seen.get("lost", 0) + 1
+            return [0] * n if seen["lost"] == 1 else [int(v / 2) for v in out]
+        with mock.patch.object(V32Modem, "tx_samples", quieter):
+            caller, answerer, got_c, got_a, _ = v32_loop.run(rate=14400, delay_ms=20, use_v8=False, seconds=40)
+        self.assertGreater(seen.get("lost", 0), 1)
+        self.assertEqual((got_c, got_a), self.TEXTS, answerer.events)
+
+    def test_an_e_that_arrives_is_not_repeated(self):
+        for delay in (20, 600):
+            _, events, data = self.call(delay, 0)
+            self.assertNotIn("our E was lost", events)
+            self.assertTrue(data)
+
+
+class TransmitLevelTests(unittest.TestCase):
+    def test_tones_and_data_are_sent_at_the_nominal_level(self):       # V.2: -13 dBm0 at most
+        import numpy as np
+        from v32_answer import V32Answerer
+        for modem in (V32Modem(use_v8=False), V32Answerer(use_v8=False)):
+            tx = modem.tx
+            tx.start_training()
+            tx.request_e(14400)
+            levels = [np.std(tx.tx_samples(8000)) for _ in range(6)][1:]
+            for level in levels + [modem._tone_amp / 2 ** .5]:
+                dbm0 = 20 * np.log10(level * 2 ** .5 / 32768) + 3.14            # G.711: a full-scale sine is +3.14
+                self.assertAlmostEqual(dbm0, -13.5, delta=0.3)
 
 
 class TrainingWindowTests(unittest.TestCase):

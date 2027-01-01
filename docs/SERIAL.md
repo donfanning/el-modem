@@ -1,9 +1,35 @@
 # Connecting a terminal program to el-modem
 
 `el-modem` presents a Hayes-style AT modem. On Linux a new modem uses native
-virtual serial if the separately installed [driver prerequisite](../packaging/serial/README.md)
+virtual serial if the separately installed [Linux serial driver](../packaging/serial/README.md)
 is there, and TCP otherwise. See [desktop configuration](DESKTOP.md). The signal
 behavior of PTY and TCP differs from native virtual serial.
+
+## Linux: the serial driver
+
+`--serial-backend driver` gives the modem a real Linux serial port, such as `/dev/ttyPipeA0`, with every RS-232
+signal. Terminal programs open it like a port with a modem attached; hardware flow control works. Install the
+package `el-modem-serial-dkms` (`.deb` or `.rpm`) from the release, join the group `dialout`, and choose the port
+type `driver` in `el-modem setup`:
+
+```sh
+sudo apt install ./el-modem-serial-dkms_1.0.0_all.deb              # Debian, Ubuntu
+sudo dnf install ./el-modem-serial-dkms-1.0.0-1.noarch.rpm         # Fedora; AlmaLinux needs epel-release first
+sudo usermod -aG dialout $USER      # then log out and in again
+```
+
+With Secure Boot on, you approve this computer's signing key once, at the next restart. That, other Linux systems
+and removal are in the [driver guide](../packaging/serial/README.md). When the driver cannot be used, setup says why:
+
+| Setup says | Do this |
+|---|---|
+| it is not installed | install the package |
+| it is not built for this kernel | `sudo apt install linux-headers-$(uname -r)` or `sudo dnf install kernel-devel-$(uname -r)` |
+| it is built for the newer kernel | restart the computer |
+| its Secure Boot key is not approved | approve it: [Secure Boot](../packaging/serial/README.md#secure-boot) |
+| it is not loaded | `sudo modprobe serialsim` |
+| you are not in the group dialout | `sudo usermod -aG dialout $USER`, then log out and in |
+| log out and in again first | you joined the group after logging in |
 
 ## Linux and macOS: explicit legacy pseudo-terminal interface
     el-modem --link ~/.el-modem0 --line-mode ms ...
@@ -114,7 +140,51 @@ The modem listens on that port; one client at a time is the terminal. Disconnect
 legacy single-DCE default (127.0.0.1:9100). Use a raw TCP client (PuTTY "Raw", `ncat 127.0.0.1 9100`);
 this is a byte stream, not a Telnet protocol endpoint.
 
-### Windows programs that insist on a COM port
+## Every OS: network serial port with its signals (RFC 2217)
+
+`rfc2217` is the TCP port with everything a serial cable carries. Programs that speak RFC 2217 (pyserial's
+`rfc2217://`, ser2net, virtual COM port programs) use the modem as if it were plugged into their computer:
+
+```sh
+el-modem --modems 1 --serial-backend rfc2217
+```
+
+or set `serial.backend = "rfc2217"` for the modem, or pick it in `el-modem setup`. It uses the same port numbers as
+`tcp` (9100 for the first modem).
+
+| From the program to the modem | From the modem to the program |
+|---|---|
+| speed, character format, DTR, RTS, BREAK, pause and resume, clearing the buffers | DCD, RI, DSR, CTS, BREAK, pause and resume |
+
+- One program at a time. A second one is turned away. When the program disconnects, DTR drops, and `AT&D` decides
+  what that does to a call.
+- A program whose computer vanishes without closing the connection counts as disconnected after about two minutes,
+  longer on a connection with long round trips. A program that is only stopped keeps its port.
+- The speed is a setting, not a limit: data crosses as fast as the network and the call allow. With 7 data bits,
+  the eighth bit of each character is lost, as on a cable.
+- A plain Telnet client works too (PuTTY "Telnet", `telnet 127.0.0.1 9100`). It has no signals: DTR and RTS are on
+  while it is connected. A **raw** TCP client does not belong here; use the `tcp` type for that.
+- BREAK reaches a program only if it asks for line-state reports, as RFC 2217 has it. ser2net 4.3 does not pass
+  that request on, and passes DCD, RI, DSR and CTS on only to a program that asked for modem-state reports.
+
+### Opening it to other computers
+
+RFC 2217 has no password and no encryption: **anyone who can reach the port can dial on your phone line.** So it
+listens on this computer only. To open it, set `serial.tcp_host` for the modem, "Open to" in the first-run setup, to
+`0.0.0.0` (every network) or to one address of this computer. El-Modem then warns at every start. Do this only on a
+network you trust, with a firewall that lets in the computers you mean. Over the internet, leave it on this computer
+and go through a VPN or SSH:
+
+```sh
+ssh -L 9100:127.0.0.1:9100 modem-computer
+```
+
+`serial.tcp_host` applies to the `tcp` type as well.
+
+The older `--serial-tcp-baud-control`, a second port that carries only the speed, still works and will go away in a
+later version.
+
+## Windows programs that insist on a COM port
 Windows COM applications can use an external virtual COM pair and raw TCP
 redirector. The published rc1 passed identity, S-register readback and reset
 through **com0com 3.0.0.0 → com2tcp 1.3.0.0 → Tera Term 5.7.1**, with kernel

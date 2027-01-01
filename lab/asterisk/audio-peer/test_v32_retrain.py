@@ -305,6 +305,32 @@ class RetrainTests(unittest.TestCase):
         self.assertEqual([e['negotiated_rate'] for e in p.a.retrain_stats['events']],[4800,14400])
         self.assertFalse(p.c.use_echo or p.a.use_echo)
 
+    def test_waiting_bytes_follow_a_retrain_from_the_first_one(self):
+        """The sender has more to send than the line carries all the time, so it leaves no pause of its own after E."""
+        for cap in (12000, 4800):
+            for initiator in ("c", "a"):
+                with self.subTest(cap=cap, initiator=initiator):
+                    p = Pair()
+                    p.until(p.ready)
+                    data = bytes(i % 251 for i in range(20000))
+                    p.c.feed_bytes(data)
+                    p.a.feed_bytes(data)
+                    p.until(lambda: len(p.got_a) >= 300 and len(p.got_c) >= 300)
+                    self.assertTrue(getattr(p, initiator).request_retrain(cap))
+                    waiting = {}
+                    def ready():
+                        for m in (p.c, p.a):            # before each one's first symbol of data
+                            if m._retraining:
+                                waiting[m] = len(m.tx._tx_bytes)
+                        return p.ready()
+                    p.until(lambda: p.c._retraining and p.a._retraining, limit=200)
+                    p.got_c.clear(); p.got_a.clear()
+                    p.until(ready, carrier=True)
+                    p.until(lambda: len(p.got_a) >= 500 and len(p.got_c) >= 500, limit=100, carrier=True)
+                    for got, sender in ((p.got_a, p.c), (p.got_c, p.a)):
+                        start = len(data) - waiting[sender]
+                        self.assertEqual(bytes(got), data[start:start + len(got)])
+
     def test_lapm_payload_crosses_both_role_retrains_without_new_link(self):
         self.lapm_crossing(None)
 
@@ -369,7 +395,7 @@ class LostAnswererETests(unittest.TestCase):
         # V.32bis 5.3.2 / 6.2: the receive rate comes from the answerer's E; ones alone are not grounds to connect.
         m = self.caller_after_e([1] * 64)
         with patch.object(V32Modem, '_restart_line', return_value=True) as restart:
-            m._scan_words()
+            m._dd()
         restart.assert_called_once()
         self.assertFalse(m.connected)
         self.assertNotEqual(m.state, 'data')
@@ -378,7 +404,7 @@ class LostAnswererETests(unittest.TestCase):
         rnd = random.Random(3)
         m = self.caller_after_e([rnd.getrandbits(1) for _ in range(64)])
         m._configured_rates = (14400, 9600, 4800)
-        m._scan_words()
+        m._dd()
         self.assertFalse(m.connected)                  # no carrier / CONNECT before a real E
         self.assertTrue(m._retraining)
         self.assertIn("E not decoded", m._retrain_history[-1]["reason"])
@@ -387,7 +413,7 @@ class LostAnswererETests(unittest.TestCase):
         rnd = random.Random(3)
         m = self.caller_after_e([rnd.getrandbits(1) for _ in range(64)])
         with patch.object(V32Modem, '_restart_line', return_value=True) as restart:
-            m._scan_words()
+            m._dd()
         restart.assert_called_once()
         self.assertIn("E not decoded", restart.call_args[0][0])
         self.assertFalse(m.connected)
@@ -422,7 +448,7 @@ class LostAnswererETests(unittest.TestCase):
         m._configured_rates = (14400, 9600, 4800)
         from call_ladder import ladder_of
         with patch.object(type(ladder_of(m)), 'admit_retrain', return_value=None):
-            m._scan_words()
+            m._dd()
         self.assertFalse(m.connected)
         self.assertEqual(m.state, 'failed')
         self.assertIn('budget exhausted', m.failed_reason)
@@ -446,7 +472,7 @@ class LostAnswererETests(unittest.TestCase):
         m = self.caller_after_e([rnd.getrandbits(1) for _ in range(64)])
         m._t = 50
         with patch.object(V32Modem, '_restart_line') as restart:
-            m._scan_words()
+            m._dd()
         restart.assert_not_called()
         self.assertFalse(m.connected)
 

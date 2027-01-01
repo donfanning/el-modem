@@ -126,6 +126,9 @@ class V90AnaloguePhase2Transmitter:
             raise ValueError("sample_count must be a nonnegative integer")
         output = np.zeros(sample_count, dtype=float)
         out_pos = 0
+        if self._mode == "silence" and not self._events:
+            self.cursor += sample_count
+            return output
         while out_pos < sample_count:
             self._apply_due_events()
             next_event = self._events[0][0] if self._events else self.cursor + sample_count - out_pos

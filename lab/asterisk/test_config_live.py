@@ -61,6 +61,116 @@ class LiveReloadTests(Workspace):
         self.assertEqual(self.dce.net[100], 'new.example')
         self.assertEqual(len(calls), 1)                            # re-registers once
 
+    def test_aw_during_a_call_keeps_what_waits_for_its_end(self):
+        self.dce.online = True
+        self.edit('sip.server', 'new.example', account='pbx')
+        self.reload()
+        text = self.toml.read_text()
+        for _ in range(2):
+            at(self.dce, 'AT&W')
+            self.assertEqual(self.toml.read_text(), text)
+            self.assertEqual(self.reload()['waiting_idle'], ['sip.server'])
+        self.dce.online = False
+        self.dce.nvram.apply_idle(self.dce)
+        self.assertEqual(self.dce.net[100], 'new.example')
+        self.assertEqual(self.reload()['pending_saved'], [])
+
+    def test_a_change_after_aw_during_a_call_is_taken_up(self):
+        self.dce.online = True
+        self.edit('sip.server', 'new.example', account='pbx')
+        self.assertFalse(self.reload()['unsaved'])                 # the modem changed nothing itself
+        at(self.dce, 'AT&W')
+        self.dce.online = False
+        self.dce.nvram.apply_idle(self.dce)
+        self.edit('sip.server', 'newer.example', account='pbx')
+        self.assertEqual(self.reload()['pending_saved'], [])
+        self.assertEqual(self.dce.net[100], 'newer.example')
+
+    def test_a_second_edit_during_a_call_does_not_lose_the_first(self):
+        self.dce.online = True
+        self.edit('sip.server', 'new.example', account='pbx')
+        self.reload()
+        self.edit('s8', 9)
+        self.assertEqual(self.reload()['waiting_idle'], ['sip.server'])
+        self.edit('sip.server', 'newer.example', account='pbx')
+        status = self.reload()
+        self.assertEqual((status['waiting_idle'], status['pending_saved']), (['sip.server'], []))
+        self.dce.online = False
+        self.dce.nvram.apply_idle(self.dce)
+        self.assertEqual((self.dce.registers[8], self.dce.net[100]), (9, 'newer.example'))
+
+    def test_a_network_setting_changed_at_the_prompt_is_not_overwritten_when_idle(self):
+        self.dce.online = True
+        self.edit('sip.server', 'new.example', account='pbx')
+        self.reload()
+        self.dce.net[100] = 'local'                                # ATS100=local after +++
+        self.dce.online = False
+        self.dce.nvram.apply_idle(self.dce)
+        self.assertEqual(self.dce.net[100], 'local')
+        self.assertEqual(self.dce.nvram.status(self.dce)['pending_saved'], ['sip.server'])
+        self.edit('s8', 9)
+        self.assertEqual(self.reload()['pending_saved'], ['sip.server'])    # still shown after another edit
+        at(self.dce, 'AT&W')
+        self.assertEqual(self.reload()['pending_saved'], [])
+        dce = AtDce()
+        dce.attach_nvram(TomlNvram(self.toml, 'modem-1', self.store))
+        self.assertEqual(dce.net[100], 'local')
+
+    def test_a_server_from_the_file_does_not_get_a_password_typed_for_the_old_one(self):
+        for online in (False, True):
+            with self.subTest(online=online):
+                at(self.dce, 'ATS103=for-old')
+                before = self.dce.net[100]
+                self.dce.online = online
+                self.edit('sip.server', f'new{int(online)}.example', account='pbx')
+                self.assertEqual(self.reload()['pending_saved'], ['sip.server'])
+                self.dce.online = False
+                self.dce.nvram.apply_idle(self.dce)
+                self.assertEqual((self.dce.net[100], self.dce.net[103]), (before, 'for-old'))
+                at(self.dce, 'ATZ')
+                self.assertEqual(self.dce.net[100], f'new{int(online)}.example')
+                self.assertNotEqual(self.dce.net[103], 'for-old')
+
+    def test_a_password_typed_while_a_new_server_waits_stays_with_the_old_one(self):
+        before = self.dce.net[100]
+        self.dce.online = True
+        self.edit('sip.server', 'new.example', account='pbx')
+        self.assertEqual(self.reload()['waiting_idle'], ['sip.server'])
+        self.dce.net[103] = 'for-old'                              # ATS103=for-old after +++
+        self.dce.online = False
+        self.dce.nvram.apply_idle(self.dce)
+        self.assertEqual((self.dce.net[100], self.dce.net[103]), (before, 'for-old'))
+        self.assertEqual(self.dce.nvram.status(self.dce)['pending_saved'], ['sip.server'])
+
+    def test_another_power_up_profile_does_not_hide_a_password_typed_meanwhile(self):
+        before, other = self.dce.net[100], 'other-p1-sip'          # the password profile 1 has
+        self.dce.online = True
+        self.edit('sip.server', 'new.example', account='pbx')
+        self.reload()
+        at(self.dce, 'AT&Y1')
+        self.dce.net[103] = other
+        at(self.dce, 'AT&W0')
+        self.dce.online = False
+        self.dce.nvram.apply_idle(self.dce)
+        self.assertEqual((self.dce.net[100], self.dce.net[103]), (before, other))
+        at(self.dce, 'ATZ0')
+        self.assertEqual((self.dce.net[100], self.dce.net[103]), (before, other))
+
+    def test_aw_keeps_what_waits_for_a_restart(self):
+        update(self.toml, lambda doc: set_nested(doc['defaults'], 'recording.enabled', '1'))
+        self.edit('dsp.eq_span', 40)
+        self.reload()
+        text = self.toml.read_text()
+        for _ in range(2):
+            at(self.dce, 'AT&W')
+            self.assertEqual(self.toml.read_text(), text)
+            self.assertEqual(self.reload()['pending_restart'], ['dsp.eq_span', 'recording.enabled'])
+        update(self.toml, lambda doc: set_nested(doc['defaults'], 'recording.enabled', '0'))
+        self.reload()
+        at(self.dce, 'AT&W')
+        self.assertEqual(config_file.load(self.toml).defaults['recording.enabled'], '0')
+        self.assertNotIn('recording.enabled', config_file.load(self.toml).modems[0].profiles[0].values)
+
     def test_a_restart_setting_is_flagged_not_applied(self):
         self.edit('dsp.eq_span', 40)
         status = self.reload()

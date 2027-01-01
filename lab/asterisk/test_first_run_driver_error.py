@@ -17,6 +17,37 @@ def without_driver(present=False):
     return mock.patch('modem_serial.driver_available', return_value=present)
 
 
+HEADLESS = """
+import sys, time
+import el_modem, modem_supervisor as s
+s.Supervisor.start = lambda self, ident: None
+s.Keeper.alive = lambda self: True
+def close(self):
+    print('closing', flush=True); time.sleep(1); print('closed', flush=True)
+s.Supervisor.close = close
+s.Supervisor.poll = lambda self: print('running', flush=True)
+el_modem.main()
+"""
+
+
+@unittest.skipIf(sys.platform == 'win32', 'signals to one process')
+class StopTests(unittest.TestCase):
+    def test_a_stop_signal_that_comes_twice_closes_once_and_quietly(self):
+        import signal
+        for name in ('SIGINT', 'SIGTERM'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                run = subprocess.Popen([sys.executable, '-c', HEADLESS, '--headless', '--serial-backend', 'tcp', '--config',
+                                        root + '/config.json'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(run.stdout.readline(), 'running\n')
+                run.send_signal(getattr(signal, name))
+                while run.stdout.readline() != 'closing\n':
+                    pass
+                run.send_signal(getattr(signal, name))
+                said, errors = run.communicate(timeout=30)
+                self.assertEqual((said, run.returncode), ('closed\n', 0), errors)
+                self.assertNotIn('Traceback', errors)
+
+
 class NewModemTests(unittest.TestCase):
     def test_a_new_modem_uses_the_driver_only_where_it_is(self):
         for platform, present, expected in (('linux', True, 'driver'), ('linux', False, 'tcp'),
@@ -39,6 +70,7 @@ class NewModemTests(unittest.TestCase):
         import el_modem
         for present, expected in ((True, 'driver'), (False, 'tcp')):
             with self.subTest(present=present), tempfile.TemporaryDirectory() as root, without_driver(present), \
+                    mock.patch.dict(os.environ), \
                     mock.patch.object(sys, 'argv', ['el-modem', '--headless', '--config', root + '/config.json']), \
                     mock.patch.object(Supervisor, 'start', side_effect=ValueError('not started: a test')), \
                     contextlib.redirect_stderr(io.StringIO()):
@@ -99,16 +131,81 @@ class WizardTests(unittest.TestCase):
     def test_the_missing_driver_is_last_marked_and_refused(self):
         wizard = self.wizard(False)
         field = wizard.fields()[0]
-        self.assertEqual(field.choices, ('tcp', 'pty', 'device', 'driver'))
+        self.assertEqual(field.choices, ('tcp', 'pty', 'rfc2217', 'device', 'driver'))
         self.assertLessEqual(len(field.help), 76)
+        wizard.answer('serial.backend', 'rfc2217')
+        self.assertTrue(all(len(f.help) <= 76 for f in wizard.fields()), wizard.fields())
         with without_driver():
             self.assertIn('not available here', dict(wizard.options(field)[0])['driver'])
             wizard.answer('serial.backend', 'driver')
             self.assertFalse(wizard.next())
-            self.assertIn('serialsim', wizard.message)
+            self.assertIn('pick tcp or pty', wizard.message)
+            self.assertLessEqual(len(wizard.message), 76)
         with without_driver(True):
             self.assertNotIn('not available', dict(wizard.options(field)[0])['driver'])
             self.assertTrue(wizard.next())
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'the driver is for Linux')
+class DriverProblemTests(unittest.TestCase):
+    """Each step of the way to a working driver has its own reason and remedy."""
+
+    def problem(self, paths=(), group=None, member=False, secure=False, approved=False):
+        import glob
+        from types import SimpleNamespace as N
+        kernel = os.uname().release
+        paths = [p.replace('KERNEL', kernel) for p in paths]
+
+        def stat(path, *a, **k):
+            if group is None:
+                raise FileNotFoundError(path)
+            return N(st_gid=0 if group == 'root' else 20)
+        import fnmatch
+        with mock.patch.object(sys, 'platform', 'linux'), mock.patch('modem_serial.os.stat', stat), \
+                mock.patch('modem_serial.glob.glob', lambda pattern: fnmatch.filter(paths, pattern)), \
+                mock.patch('modem_serial.os.path.exists', lambda path: path in paths), \
+                mock.patch('modem_serial._secure_boot', return_value=secure), \
+                mock.patch('modem_serial._key_approved', return_value=approved), \
+                mock.patch('pwd.getpwuid', return_value=N(pw_name='don')), \
+                mock.patch('grp.getgrgid', return_value=N(gr_name=group, gr_mem=['don'] if member else [])):
+            why, remedy = modem_serial.driver_problem()
+        self.assertLessEqual(len(f'driver: {why}; until then pick tcp or pty'), 76)
+        return why, remedy.replace(kernel, 'KERNEL')
+
+    def test_every_reason(self):
+        source, module = '/usr/src/el-modem-serial-1.0.0', '/lib/modules/KERNEL/updates/dkms/serialsim.ko.zst'
+        build, ubuntu, debian = '/lib/modules/KERNEL/build', '/var/lib/shim-signed/mok/MOK.der', '/var/lib/dkms/mok.pub'
+        for given, why, remedy in (
+                (dict(), 'not installed', 'el-modem-serial-dkms'),
+                (dict(paths=[source]), 'not built for this kernel', 'linux-headers-KERNEL'),
+                (dict(paths=[source, '/usr/bin/dnf']), 'not built for this kernel', 'dnf install kernel-devel-KERNEL'),
+                (dict(paths=[source, '/lib/modules/KERNEL', '/lib/modules/99.10.0-1', '/lib/modules/99.9.0-1',
+                             '/lib/modules/99.10.0-1/extra/serialsim.ko.xz']), 'newer kernel', 'Restart'),
+                (dict(paths=[source, '/lib/modules/KERNEL', '/lib/modules/2.6.0-1',
+                             '/lib/modules/2.6.0-1/extra/serialsim.ko.xz']), 'not built for this kernel', 'linux-headers-KERNEL'),
+                (dict(paths=[source, build]), 'not built for this kernel', 'dkms autoinstall'),
+                (dict(paths=[source, build, module]), 'not loaded', 'modprobe serialsim'),
+                (dict(paths=[source, module, ubuntu, debian], secure=True), 'key is not approved', ubuntu),
+                (dict(paths=[source, module, debian], secure=True), 'key is not approved', debian),
+                (dict(paths=[source, module, debian], secure=True, approved=True), 'not loaded', 'modprobe serialsim'),
+                (dict(paths=[source, module], secure=True), 'does not know its key', 'Sign it'),
+                (dict(group='root'), 'only root', 'dialout'),
+                (dict(group='dialout'), 'not in the group dialout', 'usermod -aG dialout don'),
+                (dict(group='dialout', member=True), 'log out and in', 'next login')):
+            with self.subTest(given=given):
+                found = self.problem(**given)
+                self.assertIn(why, found[0])
+                self.assertIn(remedy, found[1])
+
+    def test_of_two_keys_the_one_the_driver_is_signed_with_counts(self):
+        from types import SimpleNamespace as N
+        ubuntu, debian = '/var/lib/shim-signed/mok/MOK.der', '/var/lib/dkms/mok.pub'
+        content = {ubuntu: b'0\x82pc Secure Boot Module Signature key', debian: b'0\x82DKMS module signing key'}
+        for signer, key in (b'pc Secure Boot Module Signature key\n', ubuntu), (b'DKMS module signing key\n', debian), (b'', ubuntu):
+            with mock.patch('modem_serial.os.path.exists', lambda path: path in content), \
+                    mock.patch('modem_serial.subprocess.run', return_value=N(stdout=signer)), \
+                    mock.patch('builtins.open', lambda path, mode: mock.mock_open(read_data=content[path])()):
+                self.assertEqual(modem_serial._signing_key(), key)
 
 
 class MissingDriverTests(unittest.TestCase):
@@ -121,7 +218,7 @@ class MissingDriverTests(unittest.TestCase):
                     supervisor.start(spec.id)
             supervisor.close()
         text = str(caught.exception)
-        for needle in ('serialsim', 'tcp', 'pty', 'el-modem setup', '--serial-backend tcp'):
+        for needle in ('Linux serial driver', 'tcp', 'pty', 'el-modem setup', '--serial-backend tcp'):
             self.assertIn(needle, text)
 
     def test_missing_driver_is_named_even_when_the_sip_port_is_busy(self):
@@ -141,7 +238,7 @@ class MissingDriverTests(unittest.TestCase):
             finally:
                 busy.close()
                 supervisor.close()
-        self.assertIn('serialsim', str(caught.exception))
+        self.assertIn('Linux serial driver', str(caught.exception))
 
     @unittest.skipUnless(sys.platform.startswith('linux') and not os.access('/dev/ttyPipe', os.R_OK | os.W_OK),
                          'needs Linux without the serialsim prerequisite')

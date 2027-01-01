@@ -521,6 +521,12 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual([(job.advance(at), job.steps_completed, job.done)[1:] for at in (160, 320, 400, 480)],
                              [(2, False), (3, False), (3, False), (9, True)])
             self.assertEqual(job.result, 'ready')
+        plans[0]['steps'][320] = 30                              # a version with fewer steps does not answer sooner
+        with rc.recorded_preparation(plans):
+            job = work.StartupWork(steps(), 4000, 0)
+            self.assertEqual([(job.advance(at), job.steps_completed, job.done)[1:] for at in (160, 320, 400, 480)],
+                             [(2, False), (9, False), (9, False), (9, True)])
+            self.assertEqual(job.result, 'ready')
         self.assertIs(work.StartupWork, whole)
 
 

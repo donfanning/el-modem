@@ -165,7 +165,9 @@ class GarbledB1OnACallTests(unittest.TestCase):
         up, down = (bytes((i * k + 5) & 0xFF for i in range(512)) for k in (73, 151))
         got_up, got_down, moved, fed = bytearray(), bytearray(), [], False
         receiver = lambda: near.answerer if sender == "call" else near.caller
-        with patch.object(v34_receive, "initialize", initialize):
+        # only the first symbols are other ones here: as if nothing could be told from the standard block
+        with (patch.object(v34_receive, "initialize", initialize),
+              patch.object(v34_receive.Receiver, "start_from_known", lambda *_: None)):
             for _ in range(20 * 50):
                 ctx, atx = (struct.pack("<160h", *m.tx_samples(160)) for m in (caller, answerer))
                 state = getattr(receiver(), "_rx_state", None)

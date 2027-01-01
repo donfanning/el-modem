@@ -34,7 +34,7 @@ El-Modem is a modem made entirely of software, for Linux, Windows and macOS. It 
 
 ## What you'll need
 
-- A Linux, Windows or macOS computer.
+- A Linux, Windows or macOS computer. There are Linux downloads for Intel and AMD processors and for 64-bit ARM.
 - To place real calls: a SIP provider or PBX that supports G.711 audio and can reach the number you want, or a SIP or IAX2 endpoint you can call directly. See [telephony provisioning](docs/TELEPHONY_PROVISIONING.md).
 - For BBSes: a terminal program such as [SyncTERM](https://syncterm.bbsdev.net/), which is built for them.
 
@@ -56,9 +56,10 @@ Run the setup wizard. It walks you through telephony, the serial port and a test
 
 At the **Port type** step, choose the port that suits your system:
 
-- **Linux:** `tcp`, or `driver` if you installed the separate [serialsim driver](packaging/serial/README.md).
+- **Linux:** `driver` if you installed the [Linux serial driver](packaging/serial/README.md) (a separate `.deb` or `.rpm` package), otherwise `tcp`.
 - **macOS:** `pty` (the default) or `tcp`.
 - **Windows:** `pipe` if you installed the driver, otherwise `tcp` (the default).
+- **For programs on another computer, on any system:** `rfc2217`, a network serial port with all its signals. See [the serial guide](docs/SERIAL.md).
 
 The wizard saves the port type. To change it, run `./el-modem setup` again. The `--serial-backend` flag only applies when creating a modem.
 
@@ -140,7 +141,7 @@ These dashboard recordings span several builds. The startup clip shows an earlie
 
 Modems can answer as well as dial. In the demos above, one El-Modem answers another through Asterisk, and the caller downloads a file or logs in to a shell. What you put behind the answering modem is up to you.
 
-Run `./el-modem --modems 3` to manage three independent modems from one dashboard. On Linux without serialsim, add `--serial-backend tcp` when creating them. How many simultaneous calls your computer can sustain depends on its real-time performance.
+Run `./el-modem --modems 3` to manage three independent modems from one dashboard. On Linux without the serial driver, add `--serial-backend tcp` when creating them. How many simultaneous calls your computer can sustain depends on its real-time performance.
 
 Want to put a BBS behind one? That's still an experiment. If you try it, [tell me how it went](#did-it-connect).
 
@@ -186,9 +187,10 @@ packaging/dist/el-modem --self-test-payload
 ```
 
 For source development, use Python 3.11 and install `numpy==1.26.4`, `numba==0.61.2`, `textual==0.89.1`, `tomlkit==0.13.2`, Rust/Cargo and
-Maturin. Build and install the IAX2 extension into the active Python environment
-with `maturin develop --release --locked --manifest-path native/iax/Cargo.toml`,
-then use:
+Maturin. Build and install the compiled modules into the active Python environment
+with `maturin develop --release --locked --manifest-path native/iax/Cargo.toml` and
+the same for `native/equalizer/Cargo.toml`. Numba is there for the tests, which compare
+the compiled modules with it; the downloads no longer contain it. Then use:
 
 ```sh
 PYTHONPATH=lab/asterisk:lab/asterisk/audio-peer:packaging python lab/asterisk/el_modem.py --serial-backend pty
@@ -207,8 +209,6 @@ See the [redistribution notes](docs/REDISTRIBUTION.md) for dependencies and noti
 
 Half the fun is getting an old BBS back on the line. The other half is having a modem I can change without picking up a soldering iron.
 
-**What's next.** Two things are on the roadmap after 1.0: a Linux driver package (a DKMS package, `.deb` first) so the serial driver installs in one step, and an RFC 2217 backend for serial over TCP.
-
 **What I'm curious about.** These are questions, not commitments. What else could fit through a digital voice circuit? What would a conversation between three modems sound like? How would a modem link behave over Bluetooth or a cellular connection? El-Modem gives me a place to find out.
 
 ## Did it connect?
@@ -216,23 +216,6 @@ Half the fun is getting an old BBS back on the line. The other half is having a 
 I'd love to hear what answered, what speed you got and what happened next. If you can reproduce a failure, include your OS, El-Modem version and the steps you took. Successful calls are welcome, too. [Watch the releases](https://github.com/donfanning/el-modem/releases) to follow along.
 
 [Share a call report](https://github.com/donfanning/el-modem/issues). Please remove phone numbers, credentials and personal information from logs and screenshots first.
-
-<!-- SEASONAL: START. Remove this whole section after Christmas. -->
-## From the El-Modem advertising department
-
-*These are fictional, period-style ads from a campaign that never ran. They are for fun, not specifications. For what El-Modem actually does, see [What to expect](#what-to-expect) and the [documentation](#documentation).*
-
-[![Remember the Christmas you got your first modem? A boy unwraps an El-Modem box while his parents watch over coffee.](docs/ads/christmas-first-modem.png)](docs/ads/christmas-first-modem.png)
-
-<details>
-<summary>Two more from the magazine that never was</summary>
-
-[![He got a modem for Christmas. The wrapping paper cost more.](docs/ads/christmas-wrapping-paper.png)](docs/ads/christmas-wrapping-paper.png)
-
-[![He got her a modem for Christmas. She knows it was free.](docs/ads/christmas-she-knows.png)](docs/ads/christmas-she-knows.png)
-
-</details>
-<!-- SEASONAL: END -->
 
 ## About
 

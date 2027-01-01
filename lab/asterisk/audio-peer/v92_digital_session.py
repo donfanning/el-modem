@@ -1102,7 +1102,7 @@ class V92DigitalSession:
             if inherited is not None:
                 # After a physical retrain the V.42 link carries on at the new rate (V.42 continues across it).
                 self.lapm, self.inherited_lapm = inherited, None
-                self.lapm.set_v42_rate(rate)
+                self.lapm.resume(rate)
                 self.events.append(("lapm-resumed-after-retrain", {"downstream_rate": rate}))
             else:
                 self.lapm = V90LapmLink(

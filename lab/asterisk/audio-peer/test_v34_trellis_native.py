@@ -1,5 +1,7 @@
 """Ordinary detector native/reference path and metric parity, including drain."""
+import os
 import unittest
+from unittest import mock
 import numpy as np
 import v34_data as data
 from v34_viterbi import TrellisDetector
@@ -158,6 +160,7 @@ class NativeTrellisTests(unittest.TestCase):
             self.assertIn(name,str(ctx.exception))
             sub(16,8,15,backend='python')
 
+    @mock.patch.dict(os.environ, V34_NATIVE='0')         # the compiled module keeps its history elsewhere
     def test_suppressed_stream_snapshots_preserve_bounded_traceback(self):
         a=TrellisDetector(16,8,15,depth=3,backend='numba')
         b=TrellisDetector(16,8,15,depth=3,backend='numba');b.record_snapshots=False

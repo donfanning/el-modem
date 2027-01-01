@@ -69,6 +69,18 @@ class SupervisorTests(Workspace):
         self.assertEqual(values['serial_baud'], 38400)
         self.assertEqual(supervisor.effective(supervisor.specs[0]).serial_baud, 38400)
         self.assertEqual(config_file.load(self.toml).display, {'lamps': 'classic'})
+        supervisor.set_display('lamps', 'grouped')                  # and every further one
+        self.assertEqual(supervisor.effective(supervisor.specs[0]).serial_baud, 38400)
+
+    def test_a_setting_the_block_does_not_name_can_be_changed(self):
+        self.toml.write_text("schema = 1\n[[modem]]\nid = 'modem-1'\n")
+        supervisor = Supervisor(self.toml)
+        supervisor.set_display('lamps', 'grouped')
+        self.assertEqual(config_file.load(self.toml).modems[0].profiles[0].values, {})     # nothing spelled out
+        supervisor.specs[0].serial_baud = 38400
+        supervisor.save()
+        self.assertEqual(config_file.load(self.toml).modems[0].profiles[0].values, {'serial.baud': 38400})
+        self.assertEqual(Supervisor(self.toml).specs[0].serial_baud, 38400)
 
     def test_new_modems_get_a_block_and_removed_ones_are_kept(self):
         supervisor = Supervisor(self.toml)

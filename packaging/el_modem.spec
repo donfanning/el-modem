@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import runpy
 import sys
 import tempfile
@@ -48,9 +49,15 @@ if library_override:
         raise RuntimeError('optimized library override needs its build provenance')
     library_metadata = json.loads(metadata.read_text())
     library_metadata['sha256'] = hashlib.sha256(library_override.read_bytes()).hexdigest()
-iax_extension = importlib.util.find_spec('el_modem_iax')
-if iax_extension is None or not iax_extension.origin:
-    raise RuntimeError('the native IAX2 extension is required; build/install native/iax before packaging')
+compiled = {'el_modem_iax': 'native/iax', 'el_modem_dsp': 'native/equalizer'}
+for name, folder in compiled.items():
+    if importlib.util.find_spec(name) is None:
+        raise RuntimeError(f'the compiled module {name} is required; build and install {folder} before packaging')
+# Numba, with LLVM inside, was about half of the download and no call used it: el_modem_dsp, required above, does
+# the signal processing. The five modules that can run in Numba stay in the source as the second implementation the
+# tests compare with, and import it only if it is there (dsp_native.without_numba). It may be installed where this
+# runs, for those tests; it must not get into the program.
+left_out = ['numba', 'llvmlite']
 manifest.write_text(json.dumps(dict(schema=1, compiled_at_utc=compiled_at_utc, local_modules={
     str(modules[name].relative_to(root)): hashlib.sha256(modules[name].read_bytes()).hexdigest()
     for name in sorted(reachable)}, specification_sha256=hashlib.sha256(
@@ -58,12 +65,16 @@ manifest.write_text(json.dumps(dict(schema=1, compiled_at_utc=compiled_at_utc, l
     python_library=library_metadata), sort_keys=True), encoding='utf-8')
 
 a = Analysis([str(source / 'el_modem.py')], pathex=[str(source), str(source / 'audio-peer'), str(root / 'packaging')],
-             binaries=[(iax_extension.origin, '.')], datas=[(str(manifest), '.')] + collect_data_files('textual') +
+             binaries=[], datas=[(str(manifest), '.')] + collect_data_files('textual') +
                  # AT+MS=V90/V92's built-in analogue-caller profile (modem_dce.builtin_pcm_caller_profile)
                  [(str(p), 'profiles') for p in sorted((source / 'profiles').glob('*.json'))] +
                  ([(str(library_override.parent / 'LICENSE.python'), 'licenses')] if library_override else []),
-             hiddenimports=sorted(reachable - {'el_modem'}) + ['el_modem_iax'] + collect_submodules('textual'),
-             hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False)
+             hiddenimports=sorted(reachable - {'el_modem'}) + sorted(compiled) + collect_submodules('textual'),
+             hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=left_out, noarchive=False)
+still_in = sorted(str(entry[0]) for entry in [*a.pure, *a.binaries, *a.datas]
+                  if re.match('(' + '|'.join(left_out) + r')([-./\\]|$)', str(entry[0])))
+if still_in:
+    raise RuntimeError('left out of the program, but collected: ' + ', '.join(still_in[:5]))
 if library_override:
     matches = [entry for entry in a.binaries if entry[0] == library_override.name]
     if len(matches) != 1:

@@ -20,12 +20,13 @@ class PreEmphasis:
         self.taps = np.array(COEFFICIENTS[(nominal, high, index)])
         self.history = np.zeros(len(self.taps)-1)
         self.delay_samples = (len(self.taps)-1)//2
+        self.flat = len(self.taps) == 1
 
     def process(self, x):
         x = np.asarray(x, dtype=float)
         if not len(x):
             return x.copy()
-        if len(self.taps) == 1:
+        if self.flat:
             return x.copy()
         v = np.concatenate((self.history, x))
         out = np.convolve(v, self.taps, mode='valid')

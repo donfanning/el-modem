@@ -42,6 +42,7 @@ FIELDS = {'modem.echo':'echo', 'modem.quiet':'quiet', 'modem.verbose':'verbose',
  'modem.compression':'compression', 'modem.auto_rate':'auto_rate_mode', 'modem.result_mode':'result_mode'}
 ENV = {
  'v42.cerror_recovery':('V42_CERROR_RECOVERY','0',('0','1')),
+ 'dsp.compiled':('EL_MODEM_COMPILED','1',('0','1')),        # all of native_runtime.COMPILED_MODES
  'dsp.eq_span':('V34_PHASE4_EQ_SPAN','24',()),
  'dsp.trn_clock':('V34_TRN_CLOCK','1',('0','1')),
  'dsp.clock_fit_gate':('V34_CLOCK_FIT_GATE','1',('0','1')),
@@ -72,8 +73,9 @@ ENV = {
  'recording.enabled':('EL_MODEM_RECORDING','0',('0','1')),   # off unless asked: about 23 MB a call, never pruned
  'recording.seconds':('EL_MODEM_RECORDING_SECONDS','600',()),
  'instance.name':('EL_MODEM_NAME','Modem',()),
- 'serial.backend':('EL_MODEM_SERIAL_BACKEND','driver',('driver','pty','tcp','com','pipe','device')),
+ 'serial.backend':('EL_MODEM_SERIAL_BACKEND','driver',('driver','pty','tcp','rfc2217','com','pipe','device')),
  'serial.tcp_port':('EL_MODEM_SERIAL_PORT','9100',()),
+ 'serial.tcp_host':('EL_MODEM_SERIAL_HOST','127.0.0.1',()),
  'serial.device':('EL_MODEM_SERIAL_DEVICE','',()),
  'serial.baud':('EL_MODEM_SERIAL_BAUD','115200',()),
  'sip.bind_host':('EL_MODEM_SIP_BIND_HOST','127.0.0.1',()),
@@ -100,9 +102,9 @@ def registry(dce):
     for name in ('serial.tcp_port','sip.bind_port','sip.media_port'):
         result[name]=Setting(name,'int','restart',minimum=1,maximum=65535)
     import sys
-    serial_backends=(('tcp','pipe','com') if sys.platform=='win32' else
-                     ('driver','pty','tcp','device') if sys.platform.startswith('linux') else
-                     ('pty','tcp','device'))
+    serial_backends=(('tcp','rfc2217','pipe','com') if sys.platform=='win32' else
+                     ('driver','pty','tcp','rfc2217','device') if sys.platform.startswith('linux') else
+                     ('pty','tcp','rfc2217','device'))
     result['serial.backend']=Setting('serial.backend','text','restart',choices=serial_backends)
     result['serial.baud']=Setting('serial.baud','int','restart',minimum=300,maximum=921600)
     result['recording.seconds'] = Setting('recording.seconds','int','restart',minimum=1,maximum=86400)
@@ -117,14 +119,17 @@ def read(dce, name):
     if name in ENV:
         env,default,_ = ENV[name]
         return dce.extended_settings.get(name,os.environ.get(env,default))
-    if re.fullmatch(r's\d+',name) and name in registry(dce): return dce.registers[int(name[1:])]
+    if re.fullmatch(r's\d+',name):
+        register = int(name[1:])
+        # As in registry(), which is too slow to make for this: the status message reads every register once a second.
+        if register in dce.registers and register != 1 and name == f's{register}': return dce.registers[register]
     raise ValueError('unknown setting')
 
 def set_value(dce, name, value):
     spec = registry(dce).get(name)
     if spec is None: raise ValueError('unknown setting')
     value = spec.parse(value)
-    if name in ('sip.bind_host','sip.media_host'):
+    if name in ('sip.bind_host','sip.media_host','serial.tcp_host'):
         import socket
         try: socket.inet_aton(value)
         except OSError as exc: raise ValueError('IPv4 bind address required') from exc

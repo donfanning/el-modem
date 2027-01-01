@@ -39,7 +39,7 @@ class CallMeasurements:
     def __init__(self, clock=time.monotonic, sample_rate: int = 8000) -> None:
         self._clock = clock
         self._t0 = clock()
-        self._rtt: list[RttEstimate] = []
+        self._readings: dict[str, int] = {}                 # how many of each source, MAX_ESTIMATES at most
         self._latest: dict[str, RttEstimate] = {}
         self._responses: dict[str, list[float]] = {}
         self.events: list[tuple[float, str]] = []
@@ -81,10 +81,7 @@ class CallMeasurements:
                             f"{mean * 1000:.0f} +- {sigma * 1000:.0f} ms from "
                             + ", ".join(sorted(e.source for e in others)) + ": margin widened")
         self._latest[estimate.source] = estimate
-        same = [e for e in self._rtt if e.source == estimate.source]
-        if len(same) >= self.MAX_ESTIMATES:
-            self._rtt.remove(same[0])
-        self._rtt.append(estimate)
+        self._readings[estimate.source] = min(self.MAX_ESTIMATES, self._readings.get(estimate.source, 0) + 1)
 
     @staticmethod
     def _combine(estimates) -> tuple[float, float]:
@@ -116,8 +113,21 @@ class CallMeasurements:
         return min(self.RTT_BOUND_S, mean + 2.0 * sigma)
 
     # -- path ------------------------------------------------------------------------------------------------
-    def note_packet(self, arrival: float, timestamp: int, ssrc) -> None:
-        """One received media packet: ``arrival`` in seconds (monotonic), ``timestamp`` its RTP timestamp. O(1)."""
+    def note_packet(self, arrival: float, timestamp: int, ssrc, samples: int = 160) -> None:
+        """One received media packet: ``arrival`` in seconds (monotonic), ``timestamp`` its RTP timestamp, ``samples`` what
+        it holds. O(1)."""
+        if (ssrc == self._ssrc and self._prev_arrival is not None                  # the next one, as almost always
+                and timestamp - self._prev_ts == self._prev_samples == samples):
+            gap = arrival - self._prev_arrival
+            change = gap - samples / self._fs
+            self._jitter += ((change if change > 0. else -change) - self._jitter) / 16.0
+            if gap > self.max_gap:
+                self.max_gap = gap
+            place = math.ceil(gap / self.GAP_BIN_S - 1e-9) - 1
+            self._gap_bins[0 if place < 0 else place if place < self.GAP_BINS else self.GAP_BINS - 1] += 1
+            self.packets += 1
+            self._prev_arrival, self._prev_ts = arrival, timestamp
+            return
         if ssrc != self._ssrc:                              # a new source restarts its clock: start the deltas over
             self._ssrc, self._prev_arrival, self._prev_ts = ssrc, None, None
         if self._prev_arrival is not None:
@@ -131,15 +141,9 @@ class CallMeasurements:
                 self.max_gap = gap
             # bin i holds gaps in (i, i + 1] widths; the tolerance keeps float noise on an exact 20 ms off the next bin
             self._gap_bins[min(self.GAP_BINS - 1, max(0, math.ceil(gap / self.GAP_BIN_S - 1e-9) - 1))] += 1
-            if self._prev_ts_step and advance > self._prev_ts_step:
-                self.lost_samples += advance - self._prev_ts_step
-            self._prev_ts_step = advance if not self._prev_ts_step else min(self._prev_ts_step, advance)
-        else:
-            self._prev_ts_step = None
+            self.lost_samples += max(0, advance - self._prev_samples)   # what the packet before did not hold
         self.packets += 1
-        self._prev_arrival, self._prev_ts = float(arrival), int(timestamp)
-
-    _prev_ts_step = None
+        self._prev_arrival, self._prev_ts, self._prev_samples = float(arrival), int(timestamp), int(samples)
 
     def path_jitter(self) -> float | None:
         """RFC 3550 interarrival jitter, seconds, or None before two packets."""
@@ -189,7 +193,7 @@ class CallMeasurements:
             rtt_uncertainty_ms=None if sigma is None else round(sigma * 1000, 1),
             rtt_sources={s: dict(ms=round(e.seconds * 1000, 1), uncertainty_ms=round(e.uncertainty * 1000, 1))
                          for s, e in sorted(self._latest.items())},
-            rtt_readings=len(self._rtt),
+            rtt_readings=sum(self._readings.values()),
             disagreements=self.disagreements,
             responses_ms={k: [round(v * 1000, 1) for v in vals] for k, vals in sorted(self._responses.items())},
             path=dict(packets=self.packets,

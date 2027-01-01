@@ -4,6 +4,7 @@ An MP's trellis/nonlinear/shaping/precoder fields describe what its sender's
 RECEIVER requests from the remote transmitter, not its own transmitted format.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 import copy
 import os
 
@@ -28,13 +29,80 @@ class NegotiatedParameters:
     asymmetric: bool
 
 
+@lru_cache(maxsize=None)
 def supported(rate, baud, shaping=False):
     try:
         fp = frame_params(rate, baud)
         mp = mapping_params(fp['b'], shaping)
-        return fp['b'] >= 8 and mp['L'] <= 1664
+        return 8 <= fp['b'] <= 79 and mp['L'] <= 1664          # Table 8 (24000 at 2400 baud would be b = 80)
     except (KeyError, ValueError):
         return False
+
+
+def rates_at(baud, mask=0x3fff):
+    """The rates of a capability mask that exist at a symbol rate, in units of 2400 bit/s (Table 8: 21600 bit/s at most
+    at 2400 baud ... 31200 at 3200, 33600 at 3429 only; 2400 bit/s at 2400 baud only)."""
+    return [n for n in range(1, 15) if mask >> (n - 1) & 1 and supported(n * 2400, baud)]
+
+
+def symbol_rates_for(mask, wanted=None):
+    """The nominal symbol rates (of ``wanted``) that carry any rate of a mask; None for all of them. A modem limited to
+    33600 has only 3429 baud, one limited to 2400 only 2400 baud."""
+    from v34_tx import SYMBOL_RATES
+    nominal = (2400, 2743, 2800, 3000, 3200, 3429)
+    able = [nom for i, nom in enumerate(nominal) if rates_at(SYMBOL_RATES[i], mask)]
+    if wanted is None:
+        return None if len(able) == len(nominal) else able
+    return [nom for nom in wanted if nom in able] or list(wanted)
+
+
+def at_symbol_rates(mp, call_baud, answer_baud):
+    """The offer ``mp`` at the symbol rates in use: what goes out, and what the far end's is matched with. What stays with
+    the modem says what it can do at any of them.
+
+    Each direction names a rate that exists there and that the mask allows: the fastest within the offer's own maximum,
+    or the slowest there is if a measured maximum lies below that. (4800 bit/s is the least at 3200 baud: a line that
+    reads worse is tried at that, and B1 and the retrains decide.)
+
+    ENiAC and Neo-Vintage stopped sending where they had to go on with an offer of 33600 at 3200 baud or 26400 at 2400,
+    and hung up: 10 of 10 calls. With 31200 or less at 3200 baud they agreed on rates, 7 of 7 (2026-12-08 to 27).
+
+    The mask loses its top only. Its 2400 bit/s, which most symbol rates do not have, is what every modem sends."""
+    out, tops = dict(mp), []
+    for key, baud in (('max_c2a', call_baud), ('max_a2c', answer_baud)):
+        rates = rates_at(baud, mp['mask'])
+        if not rates:                                    # the start-up chooses no such symbol rate
+            raise ValueError(f'none of the V.34 rates we are limited to exists at {baud:.0f} baud')
+        out[key] = max((n for n in rates if n <= mp[key]), default=rates[0])
+        tops.append(rates_at(baud)[-1])
+    out['mask'] = mp['mask'] & ((1 << max(tops)) - 1)
+    return out
+
+
+def current_offer(core):
+    """What a V.34 core offers in the training under way: a retrain's lowered offer, else its own."""
+    return getattr(core, '_retrain_local_mp', None) or core._local_mp
+
+
+# What our INFO0 says this modem can do (Table 14), in either role.
+INFO0 = dict(rate2743=1, rate2800=1, rate3429=1, lo3000=1, hi3000=1, lo3200=1, hi3200=1, allow3429=1, power_reduction=1,
+             pts1664=1)
+
+
+def peer_top(info0):
+    """The fastest rate, in units of 2400 bit/s, that may be named to a peer whose INFO0 is ``info0``: above 28800 only if
+    it supports 1664-point constellations (the notes to the INFO1c, INFO1a and MP tables). Unknown: no limit."""
+    return 12 if (info0 or {}).get('pts1664') == 0 else 14
+
+
+def limit_to_peer(core, info0):
+    """Take from a core's offers what its peer cannot take part in. A mask left empty has no symbol rate: no call."""
+    top = peer_top(info0)
+    for name in ('_local_mp', '_retrain_local_mp'):
+        mp = getattr(core, name, None)
+        if mp is not None and mp['mask'] >> top:
+            setattr(core, name, dict(mp, max_c2a=min(top, mp['max_c2a']), max_a2c=min(top, mp['max_a2c']),
+                                     mask=mp['mask'] & ((1 << top) - 1)))
 
 
 def directional_offer(original, role, rates):
@@ -76,6 +144,17 @@ def offer(cap, receive=None, minimum=2400):
                 trellis=0, nonlinear=int(receive.get("nonlinear",0)), shaping=int(receive.get("shaping",0)), precoder=list(coeff))
 
 
+class NoCommonRate(ValueError):
+    """The two MPs are valid and leave no data rate both ends permit. ``offers``: what each permitted."""
+
+    def __init__(self, local, peer, why='no common V.34 rate for selected symbol rates'):
+        self.offers = tuple(tuple(int(mp.get(k) or 0) for k in ('max_c2a', 'max_a2c', 'mask', 'asym')) for mp in (local, peer))
+        said = '; '.join(f'{who} at most {c2a * 2400} to the answerer, {a2c * 2400} to the caller, '
+                         f'of {[n * 2400 for n in range(1, 15) if mask >> (n - 1) & 1]}'
+                         for who, (c2a, a2c, mask, _) in zip(('we allow', 'the far end'), self.offers))
+        super().__init__(f'{why} ({said})')
+
+
 def resolve(local, peer, role, tx_baud, rx_baud, tx_carrier=0.0, rx_carrier=0.0):
     if role not in ('call', 'answer'):
         raise ValueError('V.34 role must be call or answer')
@@ -102,17 +181,29 @@ def resolve(local, peer, role, tx_baud, rx_baud, tx_carrier=0.0, rx_carrier=0.0)
     if not asym:
         common = set(tx_rates) & set(rx_rates)
         if not common:
-            raise ValueError('no common symmetric V.34 rate')
+            raise NoCommonRate(local, peer, 'no common symmetric V.34 rate')
         tx_rates = rx_rates = [max(common)]
     if not tx_rates or not rx_rates:
-        raise ValueError('no common V.34 rate for selected symbol rates')
+        raise NoCommonRate(local, peer)
     return NegotiatedParameters(params(max(tx_rates)*2400, tx_baud, tx_carrier, peer),
                                 params(max(rx_rates)*2400, rx_baud, rx_carrier, local), asym)
 
 
+PEER_CLEARDOWN = 'far end ended the call: its MP asks for zero in both directions (V.34 11.7)'
+
+
+def is_cleardown(mp) -> bool:
+    """An MP that asks for zero in both directions ends the call (V.34 11.7); it offers no rate."""
+    return mp is not None and mp.get('max_c2a') == 0 and mp.get('max_a2c') == 0
+
+
 def final_mp(frames):
-    """Select the last CRC-valid acknowledged MP, or last offer before acknowledgement."""
+    """Select the last CRC-valid acknowledged MP, or last offer before acknowledgement. A cleardown comes before
+    every offer: it withdraws them, acknowledged or not."""
     messages = [f for f in frames if isinstance(f,dict)]
+    goodbye = [f for f in messages if is_cleardown(f)]
+    if goodbye:
+        return goodbye[-1]
     acknowledged = [f for f in messages if f.get('ack')]
     return (acknowledged or messages)[-1] if messages else None
 
