@@ -184,7 +184,7 @@ class KnownSignalTrackingTests(unittest.TestCase):
         rcv.b1_symbol = 2000
         follow_echo_in_phase4(engine, rcv, 700)
         self.assertIsNone(eq.residual_tap)                                  # B1 is captured undecided
-        for canceller in (None, SimpleNamespace(enabled=False)):
+        for canceller in (None, SimpleNamespace(enabled=False, learner=None)):
             rcv.b1_symbol, engine._ec = None, canceller
             follow_echo_in_phase4(engine, rcv, 700)
             self.assertIsNone(eq.residual_tap)

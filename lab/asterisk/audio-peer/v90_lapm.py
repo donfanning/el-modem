@@ -7,9 +7,8 @@ demodulate the analogue upstream waveform or manage RTP timing.
 """
 from __future__ import annotations
 
-from collections import deque
 
-from v42_layer import V42Layer, _Framer
+from v42_layer import PlainBits, V42Layer, _Framer
 
 
 class V90LapmLink(V42Layer):
@@ -36,7 +35,7 @@ class V90LapmLink(V42Layer):
         if rtt_seconds:
             self.v42_rtt_hint_seconds = float(rtt_seconds)
         self.v42_receive_rate = int(receive_rate) if receive_rate else None
-        self._plain_bits: deque[int] = deque()
+        self._plain_bits = PlainBits()
         self._plain_rx_framer = _Framer()
         self._rx_application = bytearray()
         self._v42_setup()
@@ -47,6 +46,11 @@ class V90LapmLink(V42Layer):
             compression=compression,
             compression_recovery=compression_recovery,
             detect=bool(detect))
+
+    def resume(self, rate: int) -> None:
+        """The link goes on after a training, at this rate of ours. Only before the first bit read for the new data."""
+        self.set_v42_rate(rate)
+        self._rx_application += self._plain_after_training(self._plain_bits, self._plain_rx_framer)
 
     def feed_bytes(self, data: bytes) -> None:
         """Queue DTE bytes for LAPM (or async fallback if negotiation fails)."""
@@ -62,6 +66,10 @@ class V90LapmLink(V42Layer):
         received.extend(self.v42_read())
         self._rx_application.extend(received)
         return bytes(received)
+
+    def feed_line_groups(self, bits, ends) -> None:
+        """``feed_line_bits`` for each of these groups of bits, given where they end."""
+        self._rx_application.extend(self.v42_rx_groups(bits, ends) + self.v42_read())
 
     def take_received(self) -> bytes:
         """Drain bytes delivered by LAPM or raw async fallback."""
@@ -105,9 +113,7 @@ class V90LapmLink(V42Layer):
         return self._plain_bits.popleft() if self._plain_bits else 1
 
     def _plain_feed_bytes(self, data: bytes) -> None:
-        for value in data:
-            self._plain_bits.extend(
-                [0] + [(value >> bit) & 1 for bit in range(8)] + [1])
+        self._plain_bits.put(data)
 
     def _plain_feed_marks(self, count: int) -> None:
         self._plain_bits.extend([1] * int(count))

@@ -28,6 +28,19 @@ def profile(**kw):
 
 @unittest.skipIf(np is None, "numpy not installed")
 class V92PcmUpstreamTests(unittest.TestCase):
+    def test_the_trellis_table_is_what_the_encoder_does_step_by_step(self):
+        from v34_data import TABLE13, convolutional_encoder
+        from v92_pcm_upstream import trellis_next
+        for selection in range(3):
+            table = trellis_next(selection)
+            for state in range(0, len(table), 3):
+                for s0 in range(8):
+                    for s1 in range(8):
+                        conv = convolutional_encoder(selection)
+                        conv.d = [(state >> i) & 1 for i in range(len(conv.d))]
+                        conv.step(TABLE13[s0][s1])
+                        self.assertEqual(table[state, s0, s1], sum(bit << i for i, bit in enumerate(conv.d)))
+
     def test_cpd_receive_scale_inverts_the_transmit_gain(self):
         gain = 768 / (4 * 65536)
         self.assertAlmostEqual(pu.cpd_receive_scale(gain), 341.3333333333, places=8)

@@ -14,6 +14,7 @@ class NoEchoTransmitTests(unittest.TestCase):
                     modem.feed_bytes(payload)
                     modem._tx_started=True;modem.state='tx'
                     modem.tx.start_training_now();modem.tx.request_e(rate)
+                    modem.tx.far_e_read()               # there is no far end here; a caller's data waits for its E
                 for index in range(220):
                     count=(73,160,257)[index%3]
                     self.assertEqual(reference.tx_samples(count),disabled.tx_samples(count))

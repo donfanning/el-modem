@@ -38,6 +38,7 @@ class CarrierWatch:
         nmse = float(held_out_nmse) if held_out_nmse else None
         # No B1 measurement: the floor cannot be placed, so the watch stays inactive rather than guess a level.
         self.snr_db = None if not nmse or nmse <= 0 else -10.0 * math.log10(nmse)
+        self._below_level = None if self.snr_db is None else 10 ** (-self.snr_db / 20)
         self._path_max_gap = path_max_gap_samples       # callable -> samples or None (the DCE's path measurement)
         # Mean square of the peer's signal: the qualified E/B1 reference, then tracked over present data blocks.
         self.level: float | None = reference_level if reference_level and reference_level > 0 else None
@@ -63,16 +64,18 @@ class CarrierWatch:
 
     def feed(self, x) -> bool:
         """One echo-cancelled data-mode block; True once the peer's signal is judged lost (latched)."""
-        if self.lost or not self.active or len(x) == 0:
+        count = len(x)
+        if self.lost or self.snr_db is None or self.level is None or count == 0:
             return self.lost
-        power = float(np.mean(np.square(np.asarray(x, dtype=float))))
-        if power >= self.slicer():
+        x = np.asarray(x, dtype=float)
+        power = float(x.dot(x)) / count
+        if power >= self.level * self._below_level:
             if self.below:
                 self.longest_recovered = max(self.longest_recovered, self.below)
                 self.below = 0
             # Track the level with a time constant of one round trip (at least one block).
-            span = max(len(x), self.rtd_samples)
-            self.level += (power - self.level) * len(x) / span
+            span = count if count > self.rtd_samples else self.rtd_samples
+            self.level += (power - self.level) * count / span
             return False
         self.below += len(x)
         # A dropout that does not start on a block boundary darkens one more block than it lasts: the watch sees

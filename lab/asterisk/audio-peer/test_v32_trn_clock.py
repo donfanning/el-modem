@@ -39,6 +39,34 @@ class TrainingClockTest(unittest.TestCase):
                 self.assertEqual(clock.report()['retained_reference_symbols'],0)
                 self.assertEqual(clock.report()['peak_rows'],6)
 
+    def test_delay_is_the_best_of_all_tried(self):
+        """The delay by its definition: at every sixteenth of a T/2 sample the block is interpolated and compared."""
+        rng = np.random.default_rng(3)
+        reference = np.asarray(expected_trn(3000,GPA))
+        taps, found = np.arange(-7,9), 0
+        for trial in range(20):
+            engine = self.waveform(rng.uniform(-300,300))
+            engine.u = np.asarray(engine.u)+rng.uniform(0,1.5)*(rng.normal(size=14040)+1j*rng.normal(size=14040))
+            engine._ph = int(rng.integers(-3,4))
+            done = int(rng.integers(600,3000))
+            scores, shifts = [], np.arange(-4,4.0001,.0625)
+            for shift in shifts:
+                whole = int(np.floor(shift))
+                distance = taps-(shift-whole)
+                weights = np.sinc(distance)*(.5+.5*np.cos(np.pi*distance/8))
+                at = 2*np.arange(done-512,done)+engine._ph+whole
+                heard = engine.u[at[:,None]+taps]@(weights/weights.sum())
+                desired = reference[done-512:done]
+                scores.append(abs(np.vdot(desired,heard))**2/(np.vdot(heard,heard)*np.vdot(desired,desired)).real)
+            best, got = int(np.argmax(scores)), training_delay(engine,done,reference)
+            if best in (0,len(shifts)-1):
+                self.assertIsNone(got)
+                continue
+            found += 1
+            self.assertLess(abs(got['delay']-shifts[best]),.0625)
+            self.assertAlmostEqual(got['correlation']**2,scores[best],places=12)
+        self.assertGreater(found,10)
+
     def test_missing_and_silent_waveforms_do_not_fit(self):
         engine = self.waveform(129)
         reference = np.asarray(expected_trn(7000,GPA))

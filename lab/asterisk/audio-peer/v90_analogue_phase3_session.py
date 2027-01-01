@@ -82,6 +82,14 @@ class V90AnaloguePhase3Session:
                  "details": event, "actions": actions_by_id.get(id(event), [])}
                 for event in events]
 
+    def pass_to_phase4(self, count: int, sequence_at: int) -> bool:
+        """Phase 3 is over and ``count`` codewords are all Phase 4's: count them here and nothing else. False: feed them."""
+        receiver = self.receiver
+        if not self.started or receiver.state != receiver.PHASE3_DONE or receiver._next_sample != sequence_at:
+            return False
+        receiver.skip_phase4_samples(count)
+        return True
+
     def conceal_downstream(self, count: int, *, at: int,
                            sequence_at: int | None = None) -> list[dict] | None:
         """Erase ``count`` lost downstream codewords; None if the receiver's state can't."""

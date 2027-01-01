@@ -120,6 +120,7 @@ class StartupTests(unittest.TestCase):
                     engine._mp_z = 0
                     engine._mp_ack = 1
                     engine._mp_ack_sent = False
+                    engine.call_baud = engine.ans_baud = v34_tx.SYMBOL_RATES[5]
                     engine._mp_ack_frames = 0
                     engine.e_sent = True
                     engine._p4_c = c
@@ -148,6 +149,7 @@ class StartupTests(unittest.TestCase):
                     engine._mp_z = 0
                     engine._mp_ack = 0
                     engine._mp_ack_sent = False
+                    engine.call_baud = engine.ans_baud = v34_tx.SYMBOL_RATES[5]
                     engine.e_sent = False
                     engine._p4_c = c
                     engine.data_rate = 33600
@@ -199,11 +201,49 @@ class StartupTests(unittest.TestCase):
                 engine._start_phase4()
                 self.assertEqual(engine._p4_c, want)
 
+    def _answerer_with_j(self, rtd, heard_after_j):
+        """An answerer that has just found the caller's J, `heard_after_j` samples after it began."""
+        answerer = v34_ans.V34Answerer(data_rate=33600)
+        answerer.ans_rate, answerer.rtd_samples = 33600, rtd
+        answerer.call_baud = answerer.ans_baud = v34_tx.SYMBOL_RATES[5]
+        answerer.ans_fc = v34_tx.CARRIERS[3429][1]
+        R = v34_rx.Phase3Rx(answerer.call_baud, v34_tx.CARRIERS[3429][1], "call")
+        R.lag = 40
+        trn = 2400
+        began = 1000 + R.lag + int((R.LEAD + 144 + 288 + trn) * R.spl)
+        rcv = Mock(idx=[0] * (trn + 400), j=(trn + 300, 4, "J_16PT", trn))
+        answerer._p3 = {"R": R, "rcv": rcv, "x0": 1000}
+        answerer._rx = numpy.zeros(began + heard_after_j)
+        answerer.rx_t = len(answerer._rx)
+        answerer.call_trn_len, answerer.call_j_pattern = trn, "J_16PT"
+        return answerer
+
+    def test_answerer_waits_a_round_trip_after_j_began(self):
+        """slmodemd asked for 9600 on a perfect line: our S came while its echo canceller still learned (2026-12-31)."""
+        for rtd, heard, want in ((1200, 700, 500), (1200, 1300, 0), (0, 700, 0), (None, 700, 0),
+                                 (5000, 700, 1700),                          # a long line: 0.3 s after J began, no more
+                                 (5000, 2500, 0)):
+            with self.subTest(rtd=rtd, heard=heard):
+                answerer = self._answerer_with_j(rtd, heard)
+                self.assertAlmostEqual(answerer._wait_after_j(), want, delta=2)
+
+    def test_answerer_is_silent_for_the_wait_and_then_sends_s(self):
+        sent = {}
+        for wait in (0, 500):
+            answerer = self._answerer_with_j(1200, 700)
+            answerer._start_phase4(wait)
+            self.assertEqual(answerer._p4_since, answerer.rx_t + wait)
+            self.assertEqual(len(answerer._queue), 1 if wait else 0)    # no wait: S is the source, with nothing before it
+            sent[wait] = numpy.concatenate([answerer.tx(160) for _ in range(12)])
+        self.assertFalse(sent[500][:500].any())
+        self.assertGreater(numpy.abs(sent[500][500:900]).max(), 100)
+        numpy.testing.assert_allclose(sent[500][500:1900], sent[0][:1400], atol=1.01)
+
     def test_answerer_phase4_trn_continues_until_burnin_without_qam_underrun(self):
         import numpy as np
         answerer = v34_ans.V34Answerer(data_rate=33600)
         answerer.ans_rate = 33600
-        answerer.ans_baud = v34_tx.SYMBOL_RATES[5]
+        answerer.call_baud = answerer.ans_baud = v34_tx.SYMBOL_RATES[5]
         answerer.ans_fc = v34_tx.CARRIERS[3429][1]
         answerer.call_trn_len = 0
         answerer.call_j_pattern = "J_16PT"
@@ -628,7 +668,7 @@ class StartupTests(unittest.TestCase):
         ans = v34_ans.V34Answerer(rms=1000.0)
         ans._send_info1a = lambda: None
         for reduction in (4, 4, 0, 7):                              # each counts from nominal, not from the last one
-            got = vi.parse_info1c(vi.build_info1c(power_min=reduction, power_extra=7, blocks=[]))
+            got = vi.parse_info1c(vi.build_info1c(power_min=reduction, power_extra=7, blocks=[dict(max_rate=9)] * 6))
             ans.rx_t += v34_ans.FS
             with patch("v34_evidence.info_decoder") as decoder:
                 decoder.return_value.decode.return_value = [got]

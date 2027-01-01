@@ -40,9 +40,14 @@ class ReceiveDsp:
         self._gradient_first_error=self._gradient_activation=self._startup_timing_mode=None
         self._startup_timing_restored=False
 
+    @property
+    def keeps_tx(self):
+        """Whether ``commit_tx`` does anything."""
+        return self.enabled or self.predictive
+
     def commit_tx(self, samples):
         """Append only samples already emitted; sample counts are never rewound."""
-        if self.enabled or self.predictive:
+        if self.keeps_tx:
             with self._source_lock:self._commit_tx(samples)
 
     def _commit_tx(self,samples):
@@ -59,6 +64,9 @@ class ReceiveDsp:
             self.source=self.source[drop:required].copy();self.source_origin+=drop
 
     def process(self, pcm):
+        if not self.enabled:
+            self.received+=len(pcm)
+            return pcm if type(pcm) is np.ndarray else np.asarray(pcm)
         with self._source_lock:return self._process(pcm)
 
     def _process(self,pcm):
@@ -84,9 +92,9 @@ class ReceiveDsp:
         # Give a genuine MP enough symbols to confirm its CRC before treating
         # repeated loss of known TRN labels as tracking failure.
         if receiver.trn_end is not None:return False
-        mismatch=[m==1 for m in receiver.mismatch[-129:]]   # observed errors only; an erasure (2) is no evidence
         n=len(receiver.mismatch)
-        if n<512:return False
+        if n<512 or self._gradient_first_error is None and receiver.mismatch[-1]!=1:return False
+        mismatch=[m==1 for m in receiver.mismatch[-129:]]   # observed errors only; an erasure (2) is no evidence
         if self._gradient_first_error is None:
             if mismatch[-1] and len(mismatch)>=65 and not any(mismatch[-65:-1]):
                 self._gradient_first_error=n-1
@@ -94,8 +102,23 @@ class ReceiveDsp:
         grace=64 if getattr(receiver,'c16',True) else 128
         return n-self._gradient_first_error>=grace and sum(mismatch[-128:])>=2
 
+    def gradient_due(self, receiver) -> bool:
+        """Whether the timing goes over to the decision gradient before the next symbol."""
+        return bool(self.trn_gradient and self._startup_timing_mode is None and self._gradient_ready(receiver))
+
+    def takes_runs(self, receiver) -> bool:
+        """Whether the next symbols may be read many at a time (Phase4Receiver._take_run): nothing here has to see the
+        equalizer at each of them."""
+        return not (self.enabled or self.predictive or self.gradient_due(receiver))
+
+    def training_symbols(self, receiver, run, count: int) -> None:
+        """``before_symbol`` for the first ``count`` symbols of such a run."""
+        if self.clock is not None:
+            self.clock.training_symbols(receiver, run, count)
+
     def before_symbol(self, receiver):
-        if self.trn_gradient and self._startup_timing_mode is None and self._gradient_ready(receiver):
+        """Returns the window of the next symbol, if it was worked out."""
+        if self.gradient_due(receiver):
             self._gradient_activation=receiver.eq.k-receiver.k_trn
             self._startup_timing_mode=receiver.eq.timing_mode
             receiver.eq.timing_mode='gradient'
@@ -105,10 +128,10 @@ class ReceiveDsp:
             import os
             receiver.eq._native_interp=os.environ.get('V34_GRADIENT_NATIVE','1')=='1'
             receiver.eq._gradient_rows=[]
-        if self.clock is not None:self.clock.before_symbol(receiver)
-        if not (self.enabled or self.predictive):return
+        window=None if self.clock is None else self.clock.before_symbol(receiver)
+        if not (self.enabled or self.predictive):return window
         eq=receiver.eq;index=eq.k-receiver.k_trn
-        if self.model is not None:return
+        if self.model is not None:return window
         if index==1024:
             self.clone=copy.copy(eq);self.clone.h=eq.h.copy();self.clone.adapt=False;self.clone._grid=None
             source_offset=getattr(self.engine,'_p4_x0',None)
@@ -120,9 +143,14 @@ class ReceiveDsp:
             center=self.clone.timing_snapshot()['sample_position'];rot=np.exp(-1j*self.clone.phase)
             frozen=self.clone.step(decide=lambda y:y)
             self.rows.append((index,frozen,center+self.offset,rot))
+        return window
 
-    def after_feed(self, receiver):
-        if self.clock is not None:self.clock.after_feed(receiver)
+    def after_feed(self, receiver, seconds=0.):
+        """``seconds``: what the receiver took for this packet."""
+        if self.clock is not None:
+            now=getattr(self.engine,'rx_t',None);then,self._fed_at=getattr(self,'_fed_at',None),now
+            packet=None if now is None or then is None or now<=then else (now-then)/tx.FS
+            self.clock.after_feed(receiver,packet,seconds)
         if not (self.enabled or self.predictive):return
         if self.model is not None:return
         if receiver.trn_end is not None and receiver.trn_end<model.HOLD[1]+80:
@@ -138,7 +166,7 @@ class ReceiveDsp:
                 self._training_source=self.source[:self.length].copy()
             rows=np.asarray(self.rows)
             trace=dict(symbol=rows[:,0].real.astype(int),observed=rows[:,1],center=rows[:,2].real,rotation=rows[:,3])
-            known,_=tx.trn_symbols(model.HOLD[1]+80,receiver.role,16 if receiver.c16 else 4)
+            known = receiver.known_trn(model.HOLD[1]+80)
             # Some zero-delay windows reach beyond emitted TX history even
             # though later, causal delays have complete support. Exclude only
             # those unavailable delays; keep the predeclared blocks and gates.

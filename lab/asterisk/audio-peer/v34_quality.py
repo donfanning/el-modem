@@ -11,23 +11,25 @@ implied by this report. Sample once per receive batch, without tracing symbols.
 from collections import deque
 import math
 
+import numpy as np
+
 
 def _wrapped_variance(sigma):
     """Per-dimension variance of N(0, sigma^2) folded into one decision cell [-1, 1): the error a nearest-point
     decision on a spacing-2 grid reports when the noise is Gaussian."""
     if sigma <= 0:
         return 0.0
-    n, acc = 200, 0.0
-    for i in range(n):
-        x = -1 + 2 * (i + .5) / n
-        acc += x * x * sum(math.exp(-(x + 2 * k) ** 2 / (2 * sigma * sigma)) for k in range(-4, 5))
-    return acc * 2 / n / (sigma * math.sqrt(2 * math.pi))
+    n = 200
+    x = -1 + 2 * (np.arange(n) + .5) / n
+    folded = np.exp(-(x + 2 * np.arange(-4, 5)[:, None]) ** 2 / (2 * sigma * sigma)).sum(axis=0)
+    return float(x * x @ folded) * 2 / n / (sigma * math.sqrt(2 * math.pi))
 
 
 def _fold_table():
     rows, sigma = [], 0.01
+    hi = 3 * _wrapped_variance(sigma)
     while True:
-        frac = 3 * _wrapped_variance(sigma)                     # reported error / ceiling
+        frac = hi                                               # reported error / ceiling
         rows.append((frac, 3 * sigma * sigma))                  # true noise / ceiling
         hi = 3 * _wrapped_variance(sigma * 1.01)
         # Stop where the reported error stops following the noise: a log-slope of 1/2 turns a 10 % error in

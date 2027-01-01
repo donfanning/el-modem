@@ -6,13 +6,15 @@ import time
 
 from handshake_words import words
 
+_encode = json.JSONEncoder(separators=(',',':')).encode           # json.dumps makes a new one for every message
+
 class Channel:
     LIMIT = 262144
     def __init__(self, sock):
         self.sock=sock; sock.setblocking(False)
         self.input=bytearray(); self.output=bytearray(); self.closed=False
     def send(self, message):
-        data=json.dumps(message,separators=(',',':')).encode()+b'\n'
+        data=_encode(message).encode()+b'\n'
         if len(self.output)+len(data)>self.LIMIT: raise BufferError('control consumer is too slow')
         self.output.extend(data)
     def flush(self):
@@ -36,10 +38,11 @@ class Channel:
     def close(self): self.sock.close(); self.closed=True
 
 class WorkerControl:
+    LIGHTS='rd_until','sd_until','arq_flash_until'
     def __init__(self, fd):
         self.channel=Channel(fd if isinstance(fd,socket.socket) else socket.socket(fileno=fd))
-        self.next_status=0.; self.terminal=None; self.terminal_backend=None; self.pending=bytearray()
-        self.rd_until=0.; self.sd_until=0.; self.counts=(0,0)
+        self.next_status=0.; self.status_due=0.; self.told=None; self.terminal=None; self.terminal_backend=None; self.pending=bytearray()
+        self.rd_until=0.; self.sd_until=0.; self.counts=(0,0); self.told_counts=None; self.moving=False
         self.resent_seen=None; self.arq_flash_until=0.     # ARQ flashes for a moment on each LAPM retransmission
         self.event_session=None; self.event_seen=set()
         # Each finished call gets an identity that is unique across worker restarts and does not depend on its
@@ -47,13 +50,19 @@ class WorkerControl:
         self.call_nonce=f'{os.getpid()}-{time.time_ns()}'; self.call_seq=0; self.call_last=None; self.call_id=None
         self.event_marks={}                 # id(engine) -> how many of its events were already sent
     def poll(self, dce, ser, registration, session, iax_registered=False,
-             iax_configured=False, releasing=False):
-        """``releasing``: ATH/DTR already returned the DTE to command mode (OK, CD dropped) and the session only
+             iax_configured=False, releasing=False, commands=True):
+        """``commands`` False: the caller has looked at the channel, and nothing has come.
+
+        ``releasing``: ATH/DTR already returned the DTE to command mode (OK, CD dropped) and the session only
         lives on while LAPM's DISC/UA release drains. The panel follows the DTE: no carrier, no call; OH stays lit
         until the line is released."""
-        from modem_settings import snapshot, set_value
         now=time.monotonic()
-        for message in self.channel.receive():
+        discarded=getattr(self.terminal_backend,'take_terminal_discard',None)
+        if discarded is not None and discarded():self.pending.clear()      # sent as data to a call that has ended
+        try:messages=self.channel.receive() if commands or self.channel.input else ()
+        except ConnectionError:raise KeyboardInterrupt() from None         # gone without reading all we sent
+        for message in messages:
+            from modem_settings import snapshot, set_value
             try:
                 action=message['action']
                 if action=='shutdown':raise KeyboardInterrupt()
@@ -66,7 +75,7 @@ class WorkerControl:
                     nvram=getattr(dce,'nvram',None)
                     value=nvram.reload_live(dce) if nvram is not None else 'no configuration file'
                 elif action=='hangup':
-                    dce._execute('ATH0'); dce.notify_call_progress('NO CARRIER'); value='hung up'
+                    dce.hang_up_for_terminal(); value='hung up'
                 elif action=='answer':
                     if dce._answer_incoming() is False: raise ValueError('no call is ringing')
                     value='answering'
@@ -86,7 +95,7 @@ class WorkerControl:
                     # Busy-out (ATH1): off hook while idle, so callers get busy. Toggles; never drops a call.
                     if dce.online or dce.outgoing_pending or dce.incoming_ringing:
                         raise ValueError('a call is in progress')
-                    dce._execute('ATH0' if dce.busy_out else 'ATH1'); value='busy' if dce.busy_out else 'released'
+                    dce.busy_out=not dce.busy_out; value='busy' if dce.busy_out else 'released'
                 elif action=='terminal.open':
                     if self.terminal is not None: raise ValueError('terminal already open')
                     self.terminal=ser.open_terminal(); self.terminal_backend=ser; value='acquired'
@@ -105,8 +114,10 @@ class WorkerControl:
         if self.terminal is not None:
             if getattr(self.terminal_backend,'terminal_is_internal',False):
                 if self.pending:
-                    self.terminal_backend.terminal_write(self.pending)
-                    self.pending.clear()
+                    try:
+                        self.terminal_backend.terminal_write(self.pending)
+                        self.pending.clear()
+                    except BufferError: pass        # the modem is still busy with the last of it; a full queue is refused above
                 data=self.terminal_backend.terminal_read()
                 if data:self.channel.send(dict(event='terminal',hex=data.hex()))
             elif self.pending:
@@ -118,8 +129,7 @@ class WorkerControl:
                     data=self.terminal.recv(4096) if isinstance(self.terminal,socket.socket) else os.read(self.terminal,4096)
                     if data: self.channel.send(dict(event='terminal',hex=data.hex()))
                 except BlockingIOError: pass
-        if now>=self.next_status and not self.channel.output:
-            self.next_status=now+.1
+        if now>=self.next_status and not self.channel.output and self.status_wanted(dce,session,releasing,now):
             call=dce._call or {}
             counts=(call.get('chars_received',0),call.get('chars_sent',0))
             if counts[0]!=self.counts[0]: self.rd_until=now+.15
@@ -203,7 +213,23 @@ class WorkerControl:
                        config=self.config_view(dce,now),
                        health=self.health(session))
             self.channel.send(dict(event='status',value=value))
-        self.channel.flush()
+        try:self.channel.flush()
+        except ConnectionError:raise KeyboardInterrupt() from None         # gone since the caller looked at the channel
+    def status_wanted(self, dce, session, releasing, now):
+        """Ten times a second while anything goes on, twice in a call in which nothing does, or nothing but that characters
+        keep coming: a status takes as long as the modem's own work on three packets of V.22bis."""
+        self.next_status=now+.1
+        call=dce._call or {}
+        v42=getattr(getattr(session,'_v22',None),'_v42',None)
+        told=((getattr(v42,'stats',None) or {}).get('i_resent'),
+              dce.online,dce.outgoing_pending,bool(dce.incoming_ringing),getattr(dce,'connect_speed',None),releasing,id(session),
+              len(getattr(getattr(session,'_v22',None),'events',None) or ()),
+              now<self.rd_until,now<self.sd_until,now<self.arq_flash_until)
+        counts=call.get('chars_received'),call.get('chars_sent')
+        moved=counts!=self.told_counts
+        if dce.online and told==self.told and now<self.status_due and (self.moving or not moved):return False
+        self.told=told; self.status_due=now+.5; self.told_counts=counts; self.moving=moved
+        return True
     @staticmethod
     def config_view(dce, now):
         """Which revision of el-modem.toml this modem runs, and what is waiting (restart, idle, behind AT changes)."""

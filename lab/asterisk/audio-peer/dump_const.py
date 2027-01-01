@@ -32,8 +32,8 @@ def main() -> None:
 
     orig_step = v34_rx.SymbolEq.step
 
-    def step(self, desired=None, decide=None):
-        y = orig_step(self, desired=desired, decide=decide)
+    def step(self, *args, **kwargs):
+        y = orig_step(self, *args, **kwargs)
         ys.append(y)
         return y
 

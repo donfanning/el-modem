@@ -338,6 +338,52 @@ class AnsamDetectionTests(unittest.TestCase):
         total = np.sqrt(np.mean(buf ** 2) * 2)
         self.assertLess(float(np.median(env)) / total, 0.70)
 
+    @staticmethod
+    def _first_decision(tone, losses, shift=0):
+        """When (s) the tone with these (start, length) losses in samples was taken for ANSam, None if it was not;
+        after each loss the tone goes on ``shift`` samples away from where it was."""
+        tone, moved = np.array(tone, dtype=float), 0
+        heard = np.zeros(len(tone))
+        edge = 0
+        for start, length in [*losses, (len(tone), 0)]:
+            heard[edge:start] = tone[edge + moved:start + moved][:start - edge]
+            edge, moved = start + length, moved - shift
+        call = v8.V8Negotiator(True, modulations=v8.V8_MOD_V34 | v8.V8_MOD_V22)
+        for i in range(0, len(heard), 160):
+            call.rx([ulaw_to_linear(linear_to_ulaw(int(round(v)))) for v in heard[i:i + 160]])
+            if call.status == 1:
+                return (i + 160) / v8.FS
+        return None
+
+    def test_lost_audio_does_not_hold_ansam_back(self):
+        # TuxedoCat (12-30): 20, 60 and 20 ms lost in the first 0.7 s of its tone held our CM back by 0.5 s, and the
+        # answerer ended its tone just before its JM was due.
+        tone = v8._AnsAm(2500.0).read(2 * v8.FS)
+        losses = [(1600, 160), (2880, 480), (5920, 160)]
+        whole = self._first_decision(tone, [])
+        for shift in (0, 200):
+            with self.subTest(shift=shift):
+                self.assertLessEqual(self._first_decision(tone, losses, shift), whole + 0.05)
+
+    def test_a_phase_reversal_in_noise_is_not_lost_audio(self):
+        # A reversal inside a 10 ms block cancels its 2100 Hz; the block is as loud as the others.
+        source = v8._AnsAm(2500.0)
+        source.read(1640)
+        rng = np.random.default_rng(2)
+        tone = source.read(8000) + rng.normal(0, 1200, 8000)
+        self.assertLessEqual(self._first_decision(tone, []), .46)
+
+    def test_lost_audio_does_not_turn_plain_ans_into_ansam(self):
+        # CS1773 (12-26): 50 and 40 ms lost from an unmodulated tone were taken for its AM.
+        n = np.arange(2 * v8.FS)
+        rng = random.Random(7)
+        for noise in (0.0, 300.0, 800.0):
+            tone = [2500.0 * math.sin(2 * math.pi * 2100.0 * i / v8.FS + math.pi * (i // 3600 % 2))
+                    + rng.gauss(0.0, noise) for i in n]
+            for first in range(3200, 4800, 240):
+                with self.subTest(noise=noise, first=first):
+                    self.assertIsNone(self._first_decision(tone, [(first, 360), (first + 1000, 320), (9000, 160)]))
+
     def test_plain_ans_with_phase_reversals_is_not_misread_as_ansam(self):
         """Noisy legacy 2100 Hz ANS still follows the no-V.8 path after PCMU."""
         import numpy as np

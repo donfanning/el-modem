@@ -44,6 +44,10 @@ class TrainingCycles:
         """Note the core's stage; returns True when a cycle has just closed."""
         if core is None:
             return False
+        was = self._key
+        if (core is self._core_ref and was is not None and getattr(core, "stage", None) == self._stage
+                and wrapper_retrains == was[2] and (getattr(core, "_info1_retries", 0) or 0) == was[1]):
+            return False                                     # as at the last block: nearly always
         key = (id(core), int(getattr(core, "_info1_retries", 0) or 0), int(wrapper_retrains or 0))
         stage = getattr(core, "stage", None)
         closed = False
@@ -70,14 +74,16 @@ class TrainingCycles:
             self._path.append(stage)
         return closed
 
+    REPEATS = 3
+
     def repeated(self):
-        """The last two closed cycles, if they were the same experiment: neither reached data mode, both stopped at
-        the same stage, and both sent the same INFO1c. Otherwise None."""
-        if len(self.cycles) < 2:
+        """The last closed cycle, if it and the two before it were the same experiment: none reached data mode, all
+        stopped at the same stage, and all sent the same INFO1c. Otherwise None. Not after two: on a line that loses
+        packets the first can end by the loss and the second by the far end's recovery from it (0.15 s of
+        INFO1c lost), and both send the same INFO1c because the line itself is the same."""
+        last = self.cycles[-self.REPEATS:]
+        if len(last) < self.REPEATS or any(c["info"] is None or "data" in c["path"] for c in last):
             return None
-        a, b = self.cycles[-2], self.cycles[-1]
-        if a["info"] is None or b["info"] is None or "data" in a["path"] or "data" in b["path"]:
+        if any(c["stage"] != last[-1]["stage"] or c["info"] != last[-1]["info"] for c in last):
             return None
-        if a["stage"] != b["stage"] or a["info"] != b["info"]:
-            return None
-        return b
+        return last[-1]

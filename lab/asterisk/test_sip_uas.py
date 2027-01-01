@@ -467,6 +467,7 @@ class SipIncomingCallTests(unittest.TestCase):
         to = self._connected()
         again = self._invite().replace(b"CSeq: 1 INVITE", b"CSeq: 5 INVITE")
         again = again.replace(b"To: <sip:modem@127.0.0.1:%d>" % self.server.port, b"To: " + to.encode())
+        again = again.replace(b"m=audio ", b"a=inactive\r\nm=audio ")   # a hold
         self.client.sendto(again, self.target)
         headers, start = self._recv()
         self.assertEqual((start.split()[1], headers["cseq"], headers["via"]),
@@ -474,6 +475,67 @@ class SipIncomingCallTests(unittest.TestCase):
         self.assertTrue(self.dce.online)
         self.assertEqual(self._request("BYE", to, "5"), "500", "the re-INVITE moved the CSeq on")
         self.assertEqual(self._request("BYE", to, "6", branch="z9hG4bKb6"), "200")
+
+    def test_a_session_timers_reinvite_is_accepted_and_the_call_goes_on(self) -> None:
+        # RFC 4028: the same INVITE again asks whether the call still stands. Refusing it ends the call at some switches.
+        self.server.resend_s = 0.1
+        to = self._connected()
+        again = self._invite().replace(b"CSeq: 1 INVITE", b"CSeq: 5 INVITE")
+        again = again.replace(b"To: <sip:modem@127.0.0.1:%d>" % self.server.port, b"To: " + to.encode())
+        self.client.sendto(again, self.target)
+        for _ in range(3):                                      # resent until its ACK
+            headers, start = self._recv()
+            self.assertEqual((start.split()[1], headers["cseq"]), ("200", "5 INVITE"))
+        self.assertEqual(headers["to"], to)
+        self.client.sendto(again.replace(b"INVITE sip", b"ACK sip").replace(b"5 INVITE", b"5 ACK"), self.target)
+        self.assertTrue(self._until(lambda: not self.server._unacked))
+        self.assertTrue(self.dce.online)
+        self.client.settimeout(0.05)
+        while True:
+            try:
+                self._recv()
+            except socket.timeout:
+                break
+        self.client.settimeout(3)
+        self.assertEqual(self._request("BYE", to, "6", branch="z9hG4bKb6"), "200")
+
+    def test_a_session_timers_reinvite_without_an_ack_does_not_end_the_call(self) -> None:
+        to = self._connected()
+        self.server.resend_s, self.server.transaction_timeout_s = 0.05, 0.3
+        again = self._invite().replace(b"CSeq: 1 INVITE", b"CSeq: 5 INVITE")
+        again = again.replace(b"To: <sip:modem@127.0.0.1:%d>" % self.server.port, b"To: " + to.encode())
+        self.client.sendto(again, self.target)
+        self.assertTrue(self._until(lambda: self.server._unacked))
+        self.assertTrue(self._until(lambda: not self.server._unacked))
+        self.assertTrue(self.dce.online)
+        self.assertEqual(self.server._byes, [])
+
+    def test_a_refresh_can_bring_another_contact(self) -> None:
+        to = self._connected()
+        again = self._invite().replace(b"CSeq: 1 INVITE", b"CSeq: 5 INVITE")
+        again = again.replace(b"To: <sip:modem@127.0.0.1:%d>" % self.server.port, b"To: " + to.encode())
+        head, _, sdp = again.partition(b"\r\n\r\n")
+        head = b"\r\n".join(line for line in head.split(b"\r\n") if not line.lower().startswith((b"contact", b"content-")))
+        # one without SDP is refused: where it would send the audio is not known until its ACK
+        bare = head.replace(b"5 INVITE", b"6 INVITE").replace(b"branch=", b"branch=x")
+        for request, code in ((head + b"\r\nContact: <sip:moved@127.0.0.2:5099>\r\n\r\n" + sdp, "200"),
+                              (bare + b"\r\n\r\n", "488")):
+            self.client.sendto(request, self.target)
+            self.assertEqual(self._recv()[1].split()[1], code)
+            if code == "200":
+                self.client.sendto(head.replace(b"INVITE sip", b"ACK sip").replace(b"5 INVITE", b"5 ACK") + b"\r\n\r\n",
+                                   self.target)
+        self.assertTrue(self.dce.online)
+        self.server.hangup()
+        self.assertTrue(self._next_bye()[0].startswith("BYE sip:moved@127.0.0.2:5099 "))
+
+    def test_options_is_answered_with_and_without_a_call(self) -> None:
+        self.assertEqual(self._request("OPTIONS", "<sip:modem@127.0.0.1>", "1"), "200")
+        to = self._connected()
+        for _ in range(2):
+            self.assertEqual(self._request("OPTIONS", to, "7"), "200")
+        self.assertEqual(self._request("OPTIONS", "<sip:modem@127.0.0.1>;tag=other", "8"), "481")
+        self.assertTrue(self.dce.online)
 
     def test_nothing_provisional_follows_the_answer(self) -> None:
         # ATA or S0 can answer while the SIP thread is still ringing the terminal. 100 and 180 then came after the 200.

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import array
 import errno
+import functools
 import os
 import struct
 import sys
@@ -32,6 +33,72 @@ _TCGETS2 = 0x802C542A
 _TCSETS2 = 0x402C542B
 _CBAUD = 0x100F
 _BOTHER = 0x1000
+
+
+# Python's termios module does not name these on every system or version.
+SET_BREAK = getattr(termios, 'TIOCSBRK', {'linux': 0x5427, 'darwin': 0x2000747B}.get(sys.platform))
+CLEAR_BREAK = getattr(termios, 'TIOCCBRK', {'linux': 0x5428, 'darwin': 0x2000747A}.get(sys.platform))
+
+
+class OutputBreaks:
+    """BREAKs to the terminal, each in its place in the output. None of this waits for the terminal: Linux's TIOCSBRK
+    does, until the port has sent all it was given, which with a slow terminal stops the modem's loop for that long. So
+    a BREAK is put on the line only when nothing is left before it, in service() or as output is written.
+
+    The backend has _output(), what its port has not taken yet; _output_sent(), whether the port has sent the rest;
+    _on_break(); _start_break(ms); and _take_back(), which returns to _output() all that is not on the line.
+    """
+    _breaks_due = ()            # [bytes of _output() that go before it, ms]
+    _overtaking = 0             # so many of the next BREAKs go before all output
+    _no_break = False           # an adapter without BREAK
+
+    def send_break(self, duration_ms=250):
+        """A BREAK behind the output there is and the BREAKs before it; what is written later waits until it has ended."""
+        if self._no_break:
+            return False
+        ahead = len(self._output())
+        if self._overtaking:
+            self._overtaking -= 1
+            if self._take_back():
+                ahead = 0
+        self._breaks_due = [*self._breaks_due, [ahead, max(1, int(duration_ms))]]
+        self._pass_breaks()
+        return not self._no_break
+
+    def place_break_before_pending_output(self) -> bool:
+        """The next BREAK overtakes what the terminal has not taken yet; that follows it."""
+        if not self._take_back():
+            return False
+        self._overtaking += 1
+        return True
+
+    def forget_prepared_breaks(self):
+        """The call is over: a BREAK prepared and never sent says nothing about the next one."""
+        self._overtaking = 0
+
+    def _output_taken(self, count=None):
+        """The port has taken so many bytes, or what there was is gone or all behind the BREAKs."""
+        for due in self._breaks_due:
+            due[0] = 0 if count is None else due[0] - count
+        self._pass_breaks()
+
+    def _held_by_break(self):
+        return self._on_break() or bool(self._breaks_due) and self._breaks_due[0][0] <= 0
+
+    def _before_break(self):
+        """What may be given to the port now."""
+        return self._output()[:self._breaks_due[0][0]] if self._breaks_due else self._output()
+
+    def _pass_breaks(self):
+        if self._no_break:                      # nothing waits for what will not come
+            self._breaks_due = ()
+        # Its place first: the BREAK before it can end at any moment, in another thread.
+        if self._breaks_due and self._breaks_due[0][0] <= 0 and not self._on_break() and self._output_sent():
+            duration_ms = self._breaks_due.pop(0)[1]
+            try:
+                self._start_break(duration_ms)
+            except OSError:
+                self._no_break, self._breaks_due = True, ()
 
 
 def _is_bell_custom_rate(rate: int) -> bool:
@@ -69,6 +136,34 @@ def _linux_set_custom_baud(fd: int, baud: int) -> bool:
     except OSError:
         pass
     return False
+
+
+@functools.lru_cache(maxsize=None)
+def parmrk_is_clear() -> bool:
+    """Whether this kernel gives a data byte ff twice with PARMRK, so that a mark is one. Linux 5.14 as in RHEL 9 gives
+    it once: a file with ff 00 00 in it then looks like a BREAK. Asked of a pty, which has the same line discipline.
+    With no answer the data goes first: False."""
+    if not hasattr(termios, 'PARMRK'):
+        return False
+    try:
+        master, slave = os.openpty()
+    except OSError:
+        return False
+    try:
+        tty.setraw(slave)
+        attrs = termios.tcgetattr(slave)
+        attrs[0] = attrs[0] & ~(termios.IGNBRK | termios.BRKINT) | termios.PARMRK
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        os.write(master, b'\xffx')
+        got = b''
+        while not got.endswith(b'x'):
+            got += os.read(slave, 16)
+        return got == b'\xff\xffx'
+    except (OSError, termios.error):
+        return False
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def decode_parmrk(data: bytes, state: int = 0) -> tuple[bytes, int, int]:
@@ -112,7 +207,7 @@ def normalize_device(path: str) -> str:
     return os.path.normpath(path)
 
 
-class DeviceSerial:
+class DeviceSerial(OutputBreaks):
     """Own a POSIX character tty and expose the modem serial interface."""
     terminal_is_internal = True
     terminal_kind = "COM"
@@ -137,13 +232,12 @@ class DeviceSerial:
         self._terminal_active = False
         self._hardware_flow = False
         self._parmrk_state = 0
-        self._parmrk_enabled = hasattr(termios, 'PARMRK')
+        self._parmrk_enabled = parmrk_is_clear()
         self._break_events = 0
-        self._break_lock = threading.Lock()
-        self._break_timer = None
-        self._break_generation = 0
-        self._break_active = False
-        self._closed = False
+        self._break_active = False              # from the moment output waits for it until it has ended
+        self._break_on_line = False
+        self._break_thread = None
+        self._closing = threading.Event()
         self._previous_dtr = self._get_line(getattr(termios, 'TIOCM_DTR', 0))
         try:
             tty.setraw(self.fd, termios.TCSANOW)
@@ -153,9 +247,12 @@ class DeviceSerial:
             attrs[2] |= termios.CLOCAL | termios.CREAD
             if hasattr(termios, 'CRTSCTS'):
                 attrs[2] &= ~termios.CRTSCTS
-            if hasattr(termios, 'PARMRK'):
+            if self._parmrk_enabled:
                 attrs[0] &= ~(getattr(termios, 'IGNBRK', 0) | getattr(termios, 'BRKINT', 0))
                 attrs[0] |= termios.PARMRK
+            else:                               # no BREAK from the terminal, but its data is right
+                attrs[0] &= ~(getattr(termios, 'BRKINT', 0) | getattr(termios, 'PARMRK', 0))
+                attrs[0] |= getattr(termios, 'IGNBRK', 0)
             termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
             if baud not in _BAUDS and not _linux_set_custom_baud(self.fd, baud):
                 raise ValueError(f'this serial device cannot apply custom baud {baud}')
@@ -341,13 +438,14 @@ class DeviceSerial:
         return [] if self._terminal_active else [self.fd]
 
     def write_fds(self):
-        if self._terminal_active or self._break_active or not self._pending:
+        if self._terminal_active or self._held_by_break() or not self._pending:
             return []
         if self._hardware_flow and self._get_line(getattr(termios, 'TIOCM_RTS', 0)) is False:
             return []
         return [self.fd]
 
     def service(self, readable, writable=()):
+        self._pass_breaks()
         if not self._terminal_active and self.fd in writable:
             self._flush()
         data = bytearray()
@@ -376,26 +474,42 @@ class DeviceSerial:
         count, self._break_events = self._break_events, 0
         return count
 
-    def send_break(self, duration_ms: int = 250) -> bool:
-        """Assert a real tty BREAK without blocking the modem's event loop."""
-        set_break = getattr(termios, 'TIOCSBRK', None)
-        clear_break = getattr(termios, 'TIOCCBRK', None)
-        if set_break is None or clear_break is None:
-            return False
-        duration_ms = max(1, int(duration_ms))
-        with self._break_lock:
-            if self._break_timer is not None:
-                self._break_timer.cancel()
-            self._break_generation += 1
-            generation = self._break_generation
-            self._break_active = True
-            fcntl.ioctl(self.fd, set_break)
-            timer = threading.Timer(duration_ms / 1000.0, self._clear_break,
-                                    args=(generation,))
-            timer.daemon = True
-            self._break_timer = timer
-            timer.start()
-        return True
+    def _output(self):
+        return self._pending
+
+    def _on_break(self):
+        return self._break_active
+
+    def _output_sent(self):
+        """Whether the port has taken all it was given out of the system's queue."""
+        state = array.array('i', [0])
+        try:
+            if hasattr(termios, 'TIOCOUTQ'):
+                fcntl.ioctl(self.fd, termios.TIOCOUTQ, state, True)
+        except OSError:                         # not every adapter knows
+            pass
+        return not state[0]
+
+    def _start_break(self, duration_ms):
+        """In a thread: the adapter can still have bytes of its own to send, and SET_BREAK waits for those."""
+        if SET_BREAK is None or CLEAR_BREAK is None:
+            raise OSError('no BREAK on this system')
+        own = os.dup(self.fd)                   # stays this port, also when it is closed meanwhile
+        self._break_thread = threading.Thread(target=self._hold_break, args=(own, duration_ms / 1000.0), daemon=True)
+        self._break_active = True
+        self._break_thread.start()
+
+    def _hold_break(self, fd, seconds):
+        try:
+            fcntl.ioctl(fd, SET_BREAK)
+            self._break_on_line = True
+            self._closing.wait(seconds)
+            fcntl.ioctl(fd, CLEAR_BREAK)
+        except OSError:                         # an adapter without BREAK, or it has been unplugged
+            self._no_break = True
+        finally:
+            os.close(fd)
+            self._break_on_line = self._break_active = False
 
     def output_pending(self) -> int | None:
         """Queued DTE output bytes, or None when the tty cannot report it."""
@@ -423,10 +537,10 @@ class DeviceSerial:
             self._output_shadow.clear()
         except OSError:
             return False
+        self._output_taken()
         return True
 
-    def place_break_before_pending_output(self) -> bool:
-        """Requeue undelivered bytes after the next BREAK signal."""
+    def _take_back(self) -> bool:
         flush = getattr(termios, 'TCOFLUSH', None)
         ioctl = getattr(termios, 'TIOCOUTQ', None)
         if not self._can_reorder_break or flush is None or ioctl is None:
@@ -442,22 +556,8 @@ class DeviceSerial:
             self._pending = bytearray(self._output_shadow)
         except OSError:
             return False
+        self._output_taken()
         return True
-
-    def _clear_break(self, generation):
-        clear_break = getattr(termios, 'TIOCCBRK', None)
-        with self._break_lock:
-            if generation != self._break_generation:
-                return
-            self._break_timer = None
-            if self._closed:
-                return
-            if clear_break is not None:
-                try:
-                    fcntl.ioctl(self.fd, clear_break)
-                except OSError:
-                    pass
-            self._break_active = False
 
     def _get_line(self, bit):
         if not bit or not hasattr(termios, 'TIOCMGET'):
@@ -506,13 +606,14 @@ class DeviceSerial:
         self._set_lines(mask, value)
 
     def _flush(self):
-        if not self._pending or self._break_active:
+        if not self._pending or self._held_by_break():
             return
         if self._hardware_flow and self._get_line(getattr(termios, 'TIOCM_RTS', 0)) is False:
             return
         try:
-            count = os.write(self.fd, self._pending)
+            count = os.write(self.fd, self._before_break())
             del self._pending[:count]
+            self._output_taken(count)
         except BlockingIOError:
             pass
 
@@ -562,15 +663,7 @@ class DeviceSerial:
 
     def close(self):
         self.release_terminal()
-        with self._break_lock:
-            self._closed = True
-            self._break_generation += 1
-            if self._break_timer is not None:
-                self._break_timer.cancel()
-                self._break_timer = None
-            if hasattr(termios, 'TIOCCBRK'):
-                try:
-                    fcntl.ioctl(self.fd, termios.TIOCCBRK)
-                except OSError:
-                    pass
+        self._closing.set()
+        if self._break_on_line:
+            self._break_thread.join()           # it ends the BREAK now
         os.close(self.fd)

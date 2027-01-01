@@ -90,6 +90,42 @@ class CallbackBudget:
         return allowance
 
 
+class SpareTime:
+    """A generator's steps, in the time that callbacks leave before the next packet."""
+    def __init__(self, steps):
+        self.steps, self.budget = steps, CallbackBudget()
+        self.done, self.result = False, None
+
+    def step(self):
+        try:
+            next(self.steps)
+        except StopIteration as end:
+            self.done, self.result = True, end.value
+
+    def after(self, packet_seconds, service_seconds):
+        """After a callback that took ``service_seconds`` for a packet of ``packet_seconds``: at least one step."""
+        budget = self.budget
+        budget.packet_seconds = packet_seconds
+        budget.service.observe(service_seconds)
+        started = time.perf_counter()
+        slowest = 0.
+        while not self.done:
+            before = time.perf_counter()
+            self.step()
+            took = time.perf_counter()-before
+            slowest = max(slowest, took)
+            budget.progress({}, took)
+            if time.perf_counter()-started >= budget.allowance(packet_seconds, slowest, service_seconds):
+                break
+        budget.callback(service_seconds+time.perf_counter()-started, packet_seconds)
+
+    def finish(self):
+        """What is left, now: the result is needed."""
+        while not self.done:
+            self.step()
+        return self.result
+
+
 class StartupWork:
     def __init__(self, steps, deadline_sample, start_sample, sample_rate=8000,
                  budget_seconds=.003, clock=time.perf_counter, dynamic=False):
@@ -100,6 +136,7 @@ class StartupWork:
         self.wall_deadline = clock() + max(0, deadline_sample-start_sample)/sample_rate
         self.budget = budget_seconds
         self.checkpoint = None
+        self.checkpoint_step = None                 # the step whose blocks the checkpoint is
         self.result = None
         self.done = self.expired = False
         self.slices = self.steps_completed = 0
@@ -165,7 +202,7 @@ class StartupWork:
                 label = (progress or {}).get("step", "unlabelled")
                 self.step_seconds[label] = self.step_seconds.get(label, 0.) + elapsed
                 if progress and 'blocks' in progress:
-                    self.checkpoint = progress['blocks']
+                    self.checkpoint, self.checkpoint_step = progress['blocks'], label
                 if self.feedback is not None and self.budget:
                     left = min((self.deadline_sample-sample)/self.sample_rate,self.wall_deadline-self.clock())
                     self.budget = self.feedback.allowance(left,self.max_step_seconds,service)

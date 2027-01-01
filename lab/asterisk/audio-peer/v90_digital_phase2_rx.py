@@ -39,9 +39,11 @@ def _probe_reference_bank(sample_count: int, frequencies: tuple[float, ...]) -> 
     receive-callback time. The immutable matrix is keyed by the exact sample
     count and frequencies, so shifted-frequency measurements remain exact.
     """
-    t = np.arange(sample_count, dtype=float) / FS
-    refs = np.exp(-2j * np.pi * np.asarray(frequencies, dtype=float)[:, None]
-                  * t[None, :])
+    turn = -2j * np.pi / FS * np.asarray(frequencies, dtype=float)[:, None]
+    # every 64th sample, and the 64 from there: a tenth of the time of an exponential for each
+    apart = np.exp(turn * np.arange(0, sample_count, 64))
+    near = np.exp(turn * np.arange(64))
+    refs = (apart[:, :, None] * near[:, None, :]).reshape(len(turn), -1)[:, :sample_count].copy()
     refs.setflags(write=False)
     return refs
 
@@ -155,6 +157,42 @@ def measure_probe_quality(samples, *, frequency_offset_units: int = -512) -> dic
         "snr_db": float(np.clip(snr_db, -120.0, 120.0)),
         "frequency_offset_units": int(frequency_offset_units),
     }
+
+
+# Turns a tone window back by 2400 Hz: six turns, so it is the same for each.
+_TONE_WAVE = np.exp(-2j * np.pi * 2400.0 * np.arange(_TONE_WIN) / FS)
+
+
+@lru_cache(maxsize=1)
+def _probe_waves() -> np.ndarray:
+    waves = np.exp(-2j * np.pi * np.array(_PROBE_TONES)[:, None] * np.arange(_PROBE_WIN) / FS)
+    waves.setflags(write=False)
+    return waves
+
+
+class _Heard:
+    """The samples of a stream by their place in it: the last ``keep``, and all of the newest piece."""
+
+    def __init__(self, keep: int):
+        self._keep, self._samples = keep, np.zeros(4 * keep)
+        self._first = self._from = self.end = 0             # places of the buffer's first sample and the first one held
+
+    def add(self, x: np.ndarray) -> None:
+        self._from = max(0, self.end - self._keep)
+        at = self.end - self._first
+        if at + len(x) > len(self._samples):
+            held = self._samples[self._from - self._first:at].copy()
+            if len(held) + len(x) > len(self._samples):
+                self._samples = np.zeros(2 * (len(held) + len(x)))
+            self._samples[:len(held)] = held
+            self._first, at = self._from, len(held)
+        self._samples[at:at + len(x)] = x
+        self.end += len(x)
+
+    def __getitem__(self, places: slice) -> np.ndarray:
+        """The samples from place ``start`` to before ``stop``; those that are gone are left out."""
+        start = max(places.start, self._from)
+        return self._samples[start - self._first:max(start, places.stop) - self._first].copy()
 
 
 @dataclass(frozen=True)
@@ -335,27 +373,22 @@ class V90DigitalPhase2SignalRx:
     """
 
     def __init__(self):
-        self._pending = np.zeros(0, dtype=float)
-        self._audio_base = 0
-        self._sample_total = 0
-        self._probe_pending = np.zeros(0, dtype=float)
+        self._heard = _Heard(int(.9 * FS))
+        self._audio_base = 0                                # where the next tone and probe windows begin
         self._probe_base = 0
+        self._sample_total = 0
         self._tone_phasor: list[complex] = []
         self._tone_stable: list[bool] = []
         self._tone_audio_history = np.zeros(0, dtype=float)
         self._tone_a_active = False
         self._last_a_reversal: int | None = None
         self._unconfirmed_a: tuple[int, float, complex] | None = None  # a fitted reversal awaiting one more window
-        self._info_history = np.zeros(0, dtype=float)       # recent Tone A input, to find INFO0a frame starts
-        self._info_base = 0
         self._comb_run_start: int | None = None
         self._comb_first_rms: float | None = None
         self._probe_start: int | None = None
         self._l1_reported = False
         self._l2_reported = False
         self._probe_complete = False
-        self._probe_history = np.zeros(0, dtype=float)
-        self._probe_history_base = 0
         self.probe_frequency_offset_units: int | None = None
         self.probe_quality: dict | None = None
         self._last_expect: str | None = None
@@ -394,29 +427,25 @@ class V90DigitalPhase2SignalRx:
         if not len(x):
             return []
         self._sample_total += len(x)
-        self._probe_history = np.concatenate((self._probe_history, x))
-        if len(self._probe_history) > int(.9 * FS):
-            drop = len(self._probe_history) - int(.9 * FS)
-            self._probe_history = self._probe_history[drop:].copy()
-            self._probe_history_base += drop
-        self._pending = np.concatenate((self._pending, x))
-        self._probe_pending = np.concatenate((self._probe_pending, x))
+        self._heard.add(x)
         events: list[Phase2RxEvent] = []
 
-        while len(self._pending) >= _TONE_WIN:
-            block = self._pending[:_TONE_WIN]
-            self._pending = self._pending[_TONE_WIN:]
-            at = self._audio_base
-            self._audio_base += _TONE_WIN
-            events.extend(self._tone_window(block, at,
-                                            enabled=expect in ("all", "tone_a")))
+        at, windows = self._audio_base, (self._sample_total - self._audio_base) // _TONE_WIN
+        if windows:
+            self._audio_base += windows * _TONE_WIN
+            blocks = self._heard[at:self._audio_base].reshape(windows, _TONE_WIN)
+            levels = np.abs(blocks).sum(axis=1)
+            phasors = blocks @ _TONE_WAVE
+            coherent = np.abs(phasors) / (levels + 1e-12) > _COHERENT
+            stable = coherent & (levels / _TONE_WIN > 60)
+            for n, window in enumerate(zip(phasors.tolist(), stable.tolist())):
+                events.extend(self._tone_window(*window, at + n * _TONE_WIN,
+                                                enabled=expect in ("all", "tone_a")))
 
-        while len(self._probe_pending) >= _PROBE_WIN:
-            block = self._probe_pending[:_PROBE_WIN]
-            self._probe_pending = self._probe_pending[_PROBE_WIN:]
+        while self._sample_total - self._probe_base >= _PROBE_WIN:
             at = self._probe_base
             self._probe_base += _PROBE_WIN
-            self._probe_window(block, at, enabled=expect in ("all", "probe"))
+            self._probe_window(at, enabled=expect in ("all", "probe"))
 
         end = self._sample_total
         if self._probe_start is not None:
@@ -428,10 +457,8 @@ class V90DigitalPhase2SignalRx:
             if not self._l2_reported and end >= l2_end:
                 fields = {}
                 start = self._probe_start + int(.160 * FS)
-                lo = start - self._probe_history_base
-                hi = l2_end - self._probe_history_base
-                if lo >= 0 and hi <= len(self._probe_history):
-                    l2_samples = self._probe_history[lo:hi]
+                if start >= end - int(.9 * FS):
+                    l2_samples = self._heard[start:l2_end]
                     if self.probe_frequency_offset_units is None:
                         measured = estimate_probe_frequency_offset_units(
                             l2_samples)
@@ -452,27 +479,12 @@ class V90DigitalPhase2SignalRx:
                 self._probe_complete = True
         return sorted(events, key=lambda event: event.at)
 
-    @staticmethod
-    def _tone_features(block: np.ndarray, at: int, freq: float) -> tuple[complex, float, float]:
-        t = at + np.arange(_TONE_WIN)
-        z = block * np.exp(-2j * np.pi * freq * t / FS)
-        return z.sum(), abs(z.sum()) / (np.abs(z).sum() + 1e-12), float(np.abs(block).mean())
-
-    def _tone_window(self, block: np.ndarray, at: int, *, enabled: bool) -> list[Phase2RxEvent]:
+    def _tone_window(self, phasor: complex, stable: bool, at: int, *, enabled: bool) -> list[Phase2RxEvent]:
         events: list[Phase2RxEvent] = []
-        self._tone_audio_history = np.concatenate((self._tone_audio_history, block))[-(3 * _TONE_WIN):]
-        if not len(self._info_history):
-            self._info_base = at
-        self._info_history = np.concatenate((self._info_history, block))
-        if len(self._info_history) > _INFO_LOOKBACK:
-            self._info_base += len(self._info_history) - _INFO_LOOKBACK
-            self._info_history = self._info_history[-_INFO_LOOKBACK:]
-        phasor, coh, level = self._tone_features(block, at, 2400.0)
         if len(self._tone_stable) == 16:
             self._tone_phasor.pop(0)
             self._tone_stable.pop(0)
         self._tone_phasor.append(phasor)
-        stable = coh > _COHERENT and level > 60
         self._tone_stable.append(stable)
         j = len(self._tone_stable) - 1
 
@@ -483,7 +495,7 @@ class V90DigitalPhase2SignalRx:
 
         # Emit a tone-on event from the beginning of a six-window confirmation
         # run. Phase reversals do not end the carrier-present state.
-        if (not self._tone_a_active and j >= 5
+        if (not self._tone_a_active and stable and j >= 5
                 and all(self._tone_stable[j - k] for k in range(6))):
             self._tone_a_active = True
             events.append(Phase2RxEvent("tone_a", at - 5 * _TONE_WIN, at, {}))
@@ -504,19 +516,20 @@ class V90DigitalPhase2SignalRx:
             # reporting; the fitted timestamp is kept.
             reversal_at, nmse, reversed_phasor = self._unconfirmed_a
             self._unconfirmed_a = None
+            info_base = max(0, at + _TONE_WIN - _INFO_LOOKBACK)
             if (stable and (phasor * np.conj(reversed_phasor)).real > 0
-                    and not v34_info.turn_inside_info_frame(self._info_history, self._info_base, reversal_at,
+                    and not v34_info.turn_inside_info_frame(self._heard[info_base:at + _TONE_WIN], info_base, reversal_at,
                                                              "answer", _INFO0A_BITS, _COHERENT)):
                 events.append(Phase2RxEvent(
                     "tone_a_reversal", reversal_at, at + _TONE_WIN,
                     {"normalized_fit_error": nmse},
                 ))
             return events
-        if (j >= 12 and all(self._tone_stable[j - k] for k in range(2, 12))
-                and self._tone_stable[j] and self._tone_stable[j - 2]
+        if (stable and j >= 12 and all(self._tone_stable[j - k] for k in range(2, 12))
                 and (self._tone_phasor[j] * np.conj(self._tone_phasor[j - 2])).real < 0):
             start = at - 2 * _TONE_WIN
             if self._last_a_reversal is None or start - self._last_a_reversal >= 400:
+                self._tone_audio_history = self._heard[start:at + _TONE_WIN]
                 fit = self._fit_a_reversal(start)
                 if fit is not None:
                     reversal_at, nmse = fit
@@ -584,22 +597,19 @@ class V90DigitalPhase2SignalRx:
             return None
         return start + best_at, nmse
 
-    def _probe_window(self, block: np.ndarray, at: int, *, enabled: bool) -> None:
+    def _probe_window(self, at: int, *, enabled: bool) -> None:
         if not enabled or self._probe_complete:
             self._comb_run_start = None
             return
-        x = block - float(np.mean(block))
+        x = self._heard[at:at + _PROBE_WIN]
+        x = x - float(np.mean(x))
         energy = float(x @ x)
         rms = float(np.sqrt(energy / len(x)))
         if energy <= 0:
             comb_fraction = 0.0
         else:
-            n = np.arange(len(x))
-            line_energy = 0.0
-            for freq in _PROBE_TONES:
-                z = np.sum(x * np.exp(-2j * np.pi * freq * n / FS))
-                line_energy += 2.0 * float(abs(z) ** 2) / len(x)
-            comb_fraction = line_energy / energy
+            z = _probe_waves() @ x
+            comb_fraction = 2.0 * float((z * z.conj()).real.sum()) / len(x) / energy
         # A partial first 20 ms window has spectral leakage, so use a loose
         # threshold to mark a candidate; require a full-strength comb window
         # before confirming the receive interval.

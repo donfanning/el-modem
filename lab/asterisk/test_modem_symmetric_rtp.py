@@ -31,6 +31,17 @@ class SymmetricRtpTests(unittest.TestCase):
         finally:
             sock.close()
 
+    def test_a_packet_says_where_it_came_from_and_where_it_arrived(self):
+        session, sock = make_session()
+        try:
+            addr, port = ("192.0.2.21", 10004), sock.getsockname()[1]
+            rows = [row for seq in range(5) for row in session.note_rtp_source(addr, self.packet(seq), 1.0, dict(kernel=seq))]
+            self.assertEqual([row[2] for row in rows], [
+                dict(kernel=seq, source_address=addr[0], source_port=addr[1], local_address="127.0.0.1", local_port=port)
+                for seq in range(5)])
+        finally:
+            sock.close()
+
     def test_latches_to_observed_source(self):
         session, sock = make_session()
         try:

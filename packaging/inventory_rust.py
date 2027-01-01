@@ -1,4 +1,4 @@
-"""Retain licenses for exact Rust crates linked into the native IAX extension.
+"""Retain licenses for exact Rust crates linked into the compiled modules (native/iax, native/equalizer).
 
 Run after the locked Cargo build, while registry sources are still available.
 The output records Cargo's resolved versions and license expressions and copies
@@ -23,23 +23,31 @@ def crate_notices(crate_dir: Path) -> list[Path]:
                   if p.is_file() and NOTICE_NAME.match(p.name))
 
 
-def inventory(manifest: Path, output: Path) -> dict:
-    manifest = manifest.resolve()
-    output.mkdir(parents=True, exist_ok=True)
+def resolved(manifest: Path) -> tuple[dict, list[dict]]:
+    """The crate's own record (its lock file and manifest), and the crates it is built with."""
     completed = subprocess.run(
         ['cargo', 'metadata', '--locked', '--format-version', '1',
          '--manifest-path', str(manifest)],
         check=True, capture_output=True, text=True)
     metadata = json.loads(completed.stdout)
-    workspace_root = Path(metadata['workspace_root']).resolve()
+    root = Path(metadata['workspace_root']).resolve()
+    record = dict(manifest=f'{root.name}/{manifest.relative_to(root).as_posix()}',
+                  cargo_lock_sha256=hashlib.sha256((root / 'Cargo.lock').read_bytes()).hexdigest())
+    return record, [p for p in metadata['packages'] if Path(p['manifest_path']).resolve() != manifest]
+
+
+def inventory(manifests: list[Path], output: Path) -> dict:
+    output.mkdir(parents=True, exist_ok=True)
+    modules, found = [], {}
+    for manifest in manifests:
+        record, crates = resolved(manifest.resolve())
+        modules.append(record)
+        found.update({(p['name'].lower(), p['version']): p for p in crates})
     crates_dir = output / 'licenses'
     packages = []
     missing = []
-    for package in sorted(metadata['packages'], key=lambda row: (row['name'].lower(), row['version'])):
-        if Path(package['manifest_path']).resolve() == manifest:
-            continue
-        crate_dir = Path(package['manifest_path']).resolve().parent
-        files = crate_notices(crate_dir)
+    for _, package in sorted(found.items()):
+        files = crate_notices(Path(package['manifest_path']).resolve().parent)
         name = re.sub(r'[^A-Za-z0-9_.-]', '_', package['name'])
         version = re.sub(r'[^A-Za-z0-9_.-]', '_', package['version'])
         retained = []
@@ -66,10 +74,9 @@ def inventory(manifest: Path, output: Path) -> dict:
             missing.append(f"{package['name']} {package['version']}: no root license/notice file found")
 
     report = {
-        'schema': 1,
+        'schema': 2,
         'status': 'COLLECTED_REVIEW_REQUIRED' if not missing else 'INCOMPLETE',
-        'cargo_lock_sha256': hashlib.sha256((workspace_root / 'Cargo.lock').read_bytes()).hexdigest(),
-        'manifest': str(manifest.relative_to(workspace_root)),
+        'modules': modules,
         'packages': packages,
         'missing_notice_files': missing,
         'limits': [
@@ -96,7 +103,7 @@ def inventory(manifest: Path, output: Path) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('manifest', type=Path)
+    parser.add_argument('manifest', type=Path, nargs='+')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     report = inventory(args.manifest, args.output)

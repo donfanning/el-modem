@@ -7,6 +7,7 @@ the live call controller.
 
 from __future__ import annotations
 
+import dsp_native
 import v34_info
 from v90_dil import V90DILCodewordStream, g711_ucode_codewords
 
@@ -84,6 +85,15 @@ class _GPC:
         self.history = [scrambled, *self.history[:22]]
         return scrambled
 
+    def ones(self, count: int) -> list[int] | bytes:
+        """``step(1)``, so many times."""
+        native = dsp_native.module("V34_NATIVE", "v34_scramble")
+        if native is None:
+            return [self.step(1) for _ in range(count)]
+        line, history = native.v34_scramble(b"\1" * count, self.history, 18)
+        self.history = list(history)
+        return line
+
 
 class V90DigitalPhase3Transmitter:
     """Stateful raw-codeword generator for the digital modem's Phase 3.
@@ -114,10 +124,11 @@ class V90DigitalPhase3Transmitter:
             raise RuntimeError("TRN1d has already been generated")
         if symbols < 2040 or symbols % 6:
             raise ValueError("TRN1d length must be >=2040 and divisible by 6")
-        signs = [self.scrambler.step(1) for _ in range(symbols)]
+        signs = self.scrambler.ones(symbols)
         self.differential_sign = signs[-1]
         self.trn1d_sent = True
-        return bytes(self._codeword(bool(sign)) for sign in signs)
+        codewords = self._codeword(False), self._codeword(True)
+        return bytes([codewords[sign] for sign in signs])
 
     def jd_frame(self, rate_mask: int, *, phase3_16point: bool = False,
                  renegotiation_16point: bool = False,

@@ -43,6 +43,7 @@ from pcm_slip import FrameSlip
 
 import numpy as np
 
+import dsp_native
 import v34_g711
 import v34_tx
 import v90_digital_phase4 as dp4
@@ -727,7 +728,7 @@ class _FastUpstreamDecoder:
         rx = purx.PcmUpstreamStreamReceiver(self.profile, self.law, start_skip=0, decoder_mode="viterbi32",
                                             viterbi_traceback_groups=self.CONTROL_TRACEBACK_GROUPS)
         rx.state = rx.DATA
-        rx._soft.metrics[:] = 0.0
+        rx._soft.any_state()
         rx.frame_states = []
         return rx
 
@@ -1122,9 +1123,9 @@ class _DownstreamDataRx:
         enc = dp4.V90DigitalPhase4Encoder(profile, law)
         self.fb = enc.s + enc.k
         self.bits: list[int] = []
+        self._fresh = b""                  # those after ``bits``, of a feed that _feed_data took
         self.pending = bytearray()
         self.ended = False
-        self._taken = 0
         self._erased = 0
         self.erased_frames = 0
         self._lead = "first"               # first -> held (first frame not ones) -> done
@@ -1150,6 +1151,8 @@ class _DownstreamDataRx:
         if self.ended:
             return
         self.pending.extend(bytes(units))
+        if self._lead == "done":
+            self._feed_data()
         while True:
             if self._skip:
                 here = min(self._skip, len(self.pending))
@@ -1157,6 +1160,9 @@ class _DownstreamDataRx:
                 self._skip -= here
             if len(self.pending) < 6:
                 break
+            if self._fresh:
+                self.bits.extend(self._fresh)
+                self._fresh = b""
             self.slip.feed(self.pending[:6])
             move = self.slip.look()
             if move is not None:                # the network changed its delay: back onto the peer's frames
@@ -1187,12 +1193,28 @@ class _DownstreamDataRx:
             self._append(bits)
             del self.pending[:6]
 
-    def take_bits(self) -> list[int]:
+    def _feed_data(self) -> None:
+        """The whole frames that wait in one step, if all of them are data after B1d without a fault: nearly every packet
+        of a call. Anything else is left to the loop in ``feed``."""
+        whole = bytes(self.pending[:len(self.pending) // 6 * 6])
+        if (not whole or self._skip or self._erased or self._fresh or self.slip.waiting is not None
+                or len(self.bits) != B1_FRAMES * self.fb):
+            return
+        decoded = self.rx.look_ahead(whole)
+        if decoded is not None and self.slip.clean(decoded[0]):
+            self._fresh = self.rx.take(decoded)
+            self.slip.feed(whole)
+            del self.pending[:len(whole)]
+
+    def take_bits(self) -> list[int] | bytes:
         """Data bits (after B1d) not yet taken."""
-        start = B1_FRAMES * self.fb + self._taken
+        start = B1_FRAMES * self.fb
+        if self._fresh:
+            new, self._fresh = self._fresh, b""
+            return new
         new = self.bits[start:]
-        self._taken += len(new)
-        return list(new)
+        del self.bits[start:]                   # a call lasts hours: only B1d and what is not taken yet is kept
+        return new
 
     @property
     def b1_errors(self) -> int:
@@ -1203,7 +1225,7 @@ class _DownstreamDataRx:
         return len(self.bits) >= B1_FRAMES * self.fb and self.b1_errors == 0
 
     def payload(self) -> bytes:
-        data = self.bits[B1_FRAMES * self.fb:]
+        data = self.bits[B1_FRAMES * self.fb:] + list(self._fresh)
         return bytes(sum(data[8 * j + i] << i for i in range(8)) for j in range(len(data) // 8))
 
 
@@ -1228,6 +1250,23 @@ def _trn2u_nlms_mu() -> float:
     if not 0.0 <= mu <= 1.0:
         raise ValueError("EL_MODEM_V92_TRN2U_NLMS_MU must be in 0..1")
     return mu
+
+
+def _decide(points: np.ndarray, levels: list[np.ndarray], at: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per point, the first in interval ``at``: the nearest of its interval's levels, and how far apart the two levels
+    around it are."""
+    native = dsp_native.module("V92_NATIVE", "v92_decide")
+    if native is not None:
+        return native.v92_decide(points, levels, at)
+    decided, spacing = np.empty_like(points), np.empty_like(points)
+    for start in range(min(len(levels), len(points))):
+        own = slice(start, None, len(levels))
+        signed, here = levels[(at + start) % len(levels)], points[own]
+        upper = signed[1:-1].searchsorted(here) + 1
+        low, high = signed[upper - 1], signed[upper]
+        decided[own] = np.where(high - here < here - low, high, low)
+        spacing[own] = high - low
+    return decided, spacing
 
 
 class _UpstreamDataRx:
@@ -1375,19 +1414,9 @@ class _UpstreamDataRx:
         """One block NLMS step on the TRN2u FIR from this chunk's tentative decisions (see ``AdaptiveStreamFilter``)."""
         gain = self._trn2u_rx_gain
         points = (filtered + self._trn2u_rx_bias) * gain
-        intervals = (self._nlms_symbols + np.arange(len(points))) % pu.INTERVALS
+        at = self._nlms_symbols
         self._nlms_symbols += len(points)
-        decided = np.empty_like(points)
-        spacing = np.empty_like(points)
-        for interval in range(pu.INTERVALS):
-            mask = intervals == interval
-            if not mask.any():
-                continue
-            levels = self._nlms_levels[interval]
-            upper = np.clip(np.searchsorted(levels, points[mask]), 1, len(levels) - 1)
-            low, high = levels[upper - 1], levels[upper]
-            decided[mask] = np.where(high - points[mask] < points[mask] - low, high, low)
-            spacing[mask] = high - low
+        decided, spacing = _decide(points, self._nlms_levels, at % pu.INTERVALS)
         error = decided - points
         usable = np.abs(error) < self.NLMS_GATE * spacing
         stats = self._nlms_stats
@@ -2485,8 +2514,7 @@ def analogue_side(profile: dict, law: str, *, points: int = 4, lu: float = 2000.
         k = prof.bits_per_frame
         bits = _scrambled_ones_and_payload(k, payload)
         out: list[float] = []
-        for i in range(0, len(bits), k):
-            out.extend(tx.encode_frame(bits[i:i + k]))
+        out.extend(tx.encode_frames(bits))
         live["tx"], live["k"], live["scr"] = tx, k, None
         # The scrambler continues from where B1u and the payload left it: rebuild its state.
         scr = v34_tx.Scrambler("answer")
@@ -2503,10 +2531,8 @@ def analogue_side(profile: dict, law: str, *, points: int = 4, lu: float = 2000.
         """Frames of live data (K bits each from the bit source, scrambled) once B1u and any payload are out."""
         tx, k, scr = live["tx"], live["k"], live["scr"]
         frames = max(1, -(-count // 12))
-        out: list[float] = []
-        for _ in range(frames):
-            bits = list(side.bit_source(k)) if side.bit_source is not None else [1] * k
-            out.extend(tx.encode_frame([scr.step(int(b) & 1) for b in bits]))
+        bits = side.bit_source(frames * k) if side.bit_source is not None else [1] * (frames * k)
+        out = tx.encode_frames(scr.run(bits))
         return _upstream_out([live["scale"] * float(v) for v in out])
 
     side = Side("analogue", encode=encode, decoder=_DownstreamDecoder(profile, law),

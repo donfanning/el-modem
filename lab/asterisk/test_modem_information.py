@@ -173,17 +173,22 @@ class BuildIdentityTests(unittest.TestCase):
                     (Path(root)/'el-modem-build.json').write_text(contents, encoding='utf-8')
                     self.assertIn('unknown', modem_build.build_timestamp())
 
-    def test_build_spec_embeds_timestamp_in_the_bundled_manifest(self):
-        # Execute the actual specification with packaging operations stubbed:
-        # exercises timestamp generation, dependency discovery and data wiring,
-        # without making a large executable or touching the running modem.
+    def _run_build_spec(self, collected=()):
+        """The actual specification with packaging operations stubbed: timestamp generation, dependency discovery
+        and data wiring, without making a large executable or touching the running modem. ``collected``: what the
+        dependency search found besides, as (name in the program, file, kind). Returns the specification's names
+        and what Analysis was asked."""
         root = Path(__file__).resolve().parents[2]
         hooks = types.ModuleType('PyInstaller.utils.hooks')
         hooks.collect_data_files = lambda name: []
         hooks.collect_submodules = lambda name: []
         modules = {name: types.ModuleType(name) for name in ('PyInstaller', 'PyInstaller.utils')}
         modules['PyInstaller.utils.hooks'] = hooks
-        analysis = lambda *args, **kwargs: SimpleNamespace(binaries=[], datas=kwargs['datas'], pure=[], scripts=[])
+        asked = {}
+        def analysis(*args, **kwargs):
+            asked.update(kwargs)
+            return SimpleNamespace(binaries=[e for e in collected if e[2] != 'PYMODULE'], datas=kwargs['datas'],
+                                   pure=[e for e in collected if e[2] == 'PYMODULE'], scripts=[])
         with tempfile.TemporaryDirectory() as folder:
             fake_extension = Path(folder)/'el_modem_iax.pyd'
             fake_extension.write_bytes(b'test stub, not a native build')
@@ -193,15 +198,27 @@ class BuildIdentityTests(unittest.TestCase):
                 state = runpy.run_path(str(root/'packaging'/'el_modem.spec'), init_globals={
                     'SPECPATH':str(root/'packaging'), 'Analysis':analysis,
                     'PYZ':lambda *args: None, 'EXE':lambda *args, **kwargs: None})
-                try:
-                    manifest = state['manifest']
-                    metadata = json.loads(manifest.read_text(encoding='utf-8'))
-                    self.assertRegex(metadata['compiled_at_utc'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
-                    self.assertIn((str(manifest), '.'), state['a'].datas)
-                    self.assertIn('lab/asterisk/modem_build.py',
-                                  {key.replace('\\','/') for key in metadata['local_modules']})
-                finally:
-                    state['manifest_directory'].cleanup()
+                self.addCleanup(state['manifest_directory'].cleanup)
+                return state, asked
+
+    def test_build_spec_embeds_timestamp_in_the_bundled_manifest(self):
+        state, _asked = self._run_build_spec()
+        manifest = state['manifest']
+        metadata = json.loads(manifest.read_text(encoding='utf-8'))
+        self.assertRegex(metadata['compiled_at_utc'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+        self.assertIn((str(manifest), '.'), state['a'].datas)
+        self.assertIn('lab/asterisk/modem_build.py',
+                      {key.replace('\\','/') for key in metadata['local_modules']})
+
+    def test_build_spec_leaves_numba_out_and_stops_when_it_is_collected_all_the_same(self):
+        _state, asked = self._run_build_spec([('numpy/core/_multiarray_umath.so', '/x', 'EXTENSION'),
+                                              ('numbers', '/x', 'PYMODULE'), ('llvmlite_tools.so', '/x', 'BINARY')])
+        self.assertEqual(sorted(asked['excludes']), ['llvmlite', 'numba'])
+        for entry in (('numba.core.dispatcher', '/x', 'PYMODULE'), ('numba', '/x', 'PYMODULE'),
+                      ('llvmlite/binding/libllvmlite.so', '/x', 'BINARY'), ('llvmlite\\binding\\llvmlite.dll', '/x', 'BINARY'),
+                      ('numba.libs/libgomp.so.1', '/x', 'BINARY'), ('numba-0.61.2.dist-info/METADATA', '/x', 'BINARY')):
+            with self.subTest(entry[0]), self.assertRaisesRegex(RuntimeError, 'left out of the program'):
+                self._run_build_spec([entry])
 
 
 class DspInformationTests(unittest.TestCase):

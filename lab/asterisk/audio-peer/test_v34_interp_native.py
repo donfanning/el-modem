@@ -39,6 +39,7 @@ class NativeInterpTests(unittest.TestCase):
             candidate.dt+=candidate.vel;candidate.k+=1
             reference.dt+=reference.vel;reference.k+=1
 
+    @patch.dict(os.environ,{'V34_NATIVE':'0'})                 # the reference is the Python formula itself, see test_v34_native
     def test_centered_phase_and_direct_support_limits_at_audio_scale(self):
         rng=np.random.default_rng(3429)
         z=10000*(rng.normal(size=512)+1j*rng.normal(size=512))
@@ -58,9 +59,9 @@ class NativeInterpTests(unittest.TestCase):
         r=SimpleNamespace(_span=24,spl=7/3,lag=50,LEAD=8,delay=.5,
                           taps=np.ones(48,complex),
                           _z=rng.normal(size=4096)+1j*rng.normal(size=4096))
-        with patch.dict(os.environ,{'V34_SYMBOL_INTERP_NATIVE':'0'}):
+        with patch.dict(os.environ,{'V34_NATIVE':'0','V34_SYMBOL_INTERP_NATIVE':'0'}):
             reference=SymbolEq(r,40)
-        with patch.dict(os.environ,{'V34_SYMBOL_INTERP_NATIVE':'1'}):
+        with patch.dict(os.environ,{'V34_NATIVE':'0','V34_SYMBOL_INTERP_NATIVE':'1'}):
             candidate=SymbolEq(r,40)
             self.assertEqual(candidate._native_interp,native.njit is not None)
             with patch.object(native,'njit',None):
@@ -105,6 +106,7 @@ class NativeInterpTests(unittest.TestCase):
         for key in ('offset_samples','samples_per_symbol_correction'):
             self.assertAlmostEqual(models[0][key],models[1][key],places=12)
 
+    @patch.dict(os.environ,{'V34_NATIVE':'0'})                 # the reference is the Python formula itself, see test_v34_native
     def test_random_fractional_integer_and_clipped_positions(self):
         rng=np.random.default_rng(340301)
         z=rng.normal(size=1024)+1j*rng.normal(size=1024)

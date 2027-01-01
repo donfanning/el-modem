@@ -52,7 +52,7 @@ class FusedDecisionFeedbackTests(unittest.TestCase):
             R=Phase3Rx(24000/7,1959.1836734693877,'answer');R._z=source.copy()
             R._span=24;R.taps=np.zeros(48,complex);R.taps[24]=1;R.lag=80;R.delay=0
             return SymbolEq(R,24)
-        with patch.dict('os.environ',{'V34_NATIVE_FEEDBACK':'1','V34_NATIVE_DECISION_FEEDBACK':'1'}):
+        with patch.dict('os.environ',{'V34_NATIVE':'0','V34_NATIVE_FEEDBACK':'1','V34_NATIVE_DECISION_FEEDBACK':'1'}):
             split=make_eq();fused=make_eq()
         split._native_feedback=fused._native_feedback=True
         split._native_decision_feedback=False;fused._native_decision_feedback=True

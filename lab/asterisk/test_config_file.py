@@ -112,6 +112,79 @@ class MigrationTests(Workspace):
                 self.assertEqual(rebuilt['ms'], expected['modems'][modem.id]['profiles'][0]['ms'], modem.id)
         self.assertIn('modem.modulation', config.modems[1].profiles[0].values)
 
+    def test_a_worker_keeps_the_old_error_control_and_rate_changes(self):
+        """The move leaves out what is at the factory setting; every worker has to have that same factory setting."""
+        import config_schema
+        from el_modem import use_factory_settings, worker_runtime_environment
+        table = config_schema.keys()
+        file = self.legacy.parent / 'instances' / 'modem-1' / 'profiles.json'
+        original = file.read_text()
+        for auto_rate in (0, 1, 2):
+            for error_control in (0, 1, 3):
+                for switch in ('0', '1'):
+                    with self.subTest(auto_rate=auto_rate, error_control=error_control, switch=switch):
+                        data = json.loads(original)
+                        snapshot = data['profiles']['0']
+                        snapshot.update(auto_rate_mode=auto_rate, error_control=error_control)
+                        snapshot.setdefault('extended_settings', {})['dsp.auto_rate'] = switch
+                        file.write_text(json.dumps(data))
+                        with mock.patch.dict(os.environ):
+                            use_factory_settings()
+                            text, secrets, expected = config_migrate.build(self.legacy, table)
+                            store = FileStore(self.legacy.parent / 'trial.json')
+                            for ref, value in secrets.items():
+                                store.put(ref, value)
+                            self.assertEqual(config_migrate.verify(text, store, expected, table), [])
+                        config, _ = parse(text, table)
+                        with mock.patch.dict(os.environ, worker_runtime_environment({}, {'dsp.auto_rate': switch})):
+                            loaded = config_file.profile_snapshot(config, config.modems[0], 0, store, table)
+                        self.assertEqual((loaded['auto_rate_mode'], loaded['error_control']),
+                                         (auto_rate, error_control))
+
+    def test_the_move_keeps_the_power_up_profile(self):
+        profile = self.legacy.parent / 'instances' / 'modem-1' / 'profiles.json'
+        data = json.loads(profile.read_text())
+        for power_up in (0, 1):
+            data['power_up'] = power_up
+            profile.write_text(json.dumps(data))
+            text, secrets, expected = config_migrate.build(self.legacy)
+            store = FileStore(self.legacy.parent / 'trial.json')
+            for ref, value in secrets.items():
+                store.put(ref, value)
+            self.assertEqual(config_migrate.verify(text, store, expected), [])
+            self.assertEqual([m.power_up_profile for m in parse(text)[0].modems], [power_up, 0])
+            if power_up:
+                without = text.replace('power_up_profile = 1\n', '')
+                self.assertEqual(config_migrate.verify(without, store, expected),
+                                 ['modem-1: power-up profile 0 != 1'])
+
+    def test_the_move_keeps_flow_control_and_framing_of_the_port(self):
+        from modem_dce import AtDce
+        real = dict(supports_hardware_flow_control=True, dte_character_formats=(1, 2, 3, 4, 5, 6),
+                    dte_parity_values=(0, 1, 2, 3))
+        profile = self.legacy.parent / 'instances' / 'modem-1' / 'profiles.json'
+        specs, original = json.loads(self.legacy.read_text()), profile.read_text()
+        for backend, port, flow, framing, named in (
+                ('driver', real, (2, 2), (3, 3), False), ('com', real, (0, 0), (5, 1), True),
+                ('driver', real, (1, 1), (1, 3), True), ('tcp', {}, (0, 0), (3, 3), False),
+                ('tcp', {}, (1, 1), (3, 1), True),
+                ('pty', dict(real, supports_hardware_flow_control=False), (0, 0), (5, 1), False)):
+            with self.subTest(backend=backend, flow=flow, framing=framing):
+                specs['modems'][0].update(serial=backend, serial_device='COM3' if backend == 'com' else '')
+                self.legacy.write_text(json.dumps(specs))
+                data = json.loads(original)
+                data['profiles']['0'].update(ifc=flow, icf=framing)
+                profile.write_text(json.dumps(data))
+                text, secrets, expected = config_migrate.build(self.legacy)
+                store = FileStore(self.legacy.parent / 'trial.json')
+                for ref, value in secrets.items():
+                    store.put(ref, value)
+                self.assertEqual(config_migrate.verify(text, store, expected), [])
+                config, _ = parse(text)
+                self.assertEqual('modem.ifc' in config.modems[0].profiles[0].values, named)
+                loaded = config_file.profile_snapshot(config, config.modems[0], 0, store, fresh=AtDce(**port).at_factory)
+                self.assertEqual((tuple(loaded['ifc']), tuple(loaded['icf'])), (flow, framing))
+
     def test_a_standard_written_by_hand_without_a_rate_loads_at_its_top(self):
         for defaults, block, expected in ((' ', "modulation = 'V92'", ('V92', 56000)),
                                           ("[defaults.modem]\nmodulation = 'V92'", '', ('V92', 56000)),
@@ -183,7 +256,7 @@ class MigrationTests(Workspace):
         self.assertEqual(len(journal.pending_refs()), 3)              # the secrets were written and journalled
         report = self.migrate()                                       # the next run completes
         self.assertEqual(report['status'], 'migrated')
-        referenced = config_file.secret_references(config_file.load(self.toml))
+        referenced = config_file.load(self.toml).references
         self.assertEqual(journal.reconcile(self.store, referenced), [])   # every journalled secret is in use
         self.assertEqual(self.store.get(sorted(referenced)[0]) is not None, True)
 
@@ -195,7 +268,7 @@ class MigrationTests(Workspace):
             self.store.put(ref, 'stale')
         journal.begin('retry-a', orphans[:2])
         journal.begin('retry-b', orphans[2:])
-        referenced = config_file.secret_references(config_file.load(self.toml))
+        referenced = config_file.load(self.toml).references
         self.assertEqual(sorted(journal.reconcile(self.store, referenced)), sorted(orphans))
         for ref in orphans:
             self.assertIsNone(self.store.get(ref))

@@ -5,7 +5,8 @@ The decoder and both NCOs still consume all samples/symbols. No payload truth.
 """
 from collections import deque
 import math
-import os
+
+from dsp_native import is_on, setting
 
 
 def gap_recovery_enabled():
@@ -15,7 +16,7 @@ def gap_recovery_enabled():
     trellis metrics and delayed traceback. Keep the older individual switches
     available for controlled A/B work.
     """
-    value=os.environ.get('V34_GAP_RECOVERY','0')
+    value=setting('V34_GAP_RECOVERY','0')
     if value not in ('0','1'):
         raise ValueError('V34_GAP_RECOVERY must be 0 or 1')
     return value=='1'
@@ -23,7 +24,7 @@ def gap_recovery_enabled():
 
 def per_survivor_precoder_erasure_enabled():
     """Select the experimental per-survivor erasure detector for paired tests."""
-    value=os.environ.get('V34_GAP_PRECODER_TRELLIS','0')
+    value=setting('V34_GAP_PRECODER_TRELLIS','0')
     if value not in ('0','1'):
         raise ValueError('V34_GAP_PRECODER_TRELLIS must be 0 or 1')
     if value=='1' and not gap_recovery_enabled():
@@ -36,7 +37,7 @@ def trellis_erasure_enabled(precoder):
     per_survivor=per_survivor_precoder_erasure_enabled()
     if gap_recovery_enabled():
         return not any(precoder) or (any(precoder) and per_survivor)
-    return os.environ.get('V34_GAP_TRELLIS_ERASURE')=='1'
+    return is_on('V34_GAP_TRELLIS_ERASURE')
 
 
 def trellis_hold_enabled(precoder):
@@ -44,7 +45,7 @@ def trellis_hold_enabled(precoder):
     per_survivor=per_survivor_precoder_erasure_enabled()
     if gap_recovery_enabled():
         return not any(precoder) or (any(precoder) and per_survivor)
-    return os.environ.get('V34_GAP_TRELLIS_HOLD')=='1'
+    return is_on('V34_GAP_TRELLIS_HOLD')
 
 
 def feedback_support(eq):

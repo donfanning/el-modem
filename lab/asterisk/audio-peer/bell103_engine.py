@@ -8,6 +8,9 @@ control (V.42 stays off).
 """
 import math
 import struct
+from functools import lru_cache
+
+import numpy as np
 
 from bell103 import SAMPLE_RATE, STANDARDS, Bell103Receiver, Bell103StreamTransmitter
 from g711 import linear_to_ulaw, ulaw_to_linear
@@ -17,11 +20,16 @@ from v42_layer import V42Layer
 BLOCK = 160                                   # 20 ms detector blocks
 
 
-def _energy(block, freq):
-    w = 2.0 * math.pi * freq / SAMPLE_RATE
-    re = sum(s * math.cos(w * i) for i, s in enumerate(block))
-    im = sum(s * math.sin(w * i) for i, s in enumerate(block))
-    return (re * re + im * im) / len(block)
+@lru_cache(maxsize=None)
+def _tones(*freqs):
+    """A row of cosines and one of sines for each of these, over a block."""
+    angle = 2.0 * math.pi * np.outer(freqs, np.arange(BLOCK)) / SAMPLE_RATE
+    return np.concatenate([np.cos(angle), np.sin(angle)])
+
+
+def _energies(block, *freqs):
+    parts = (_tones(*freqs) @ block).tolist()
+    return [(re * re + im * im) / BLOCK for re, im in zip(parts, parts[len(freqs):])]
 
 
 class Bell103Engine(V42Layer):
@@ -50,7 +58,7 @@ class Bell103Engine(V42Layer):
         self._rx = Bell103Receiver("answer" if calling_party else "originate",
                                    standard=standard)
         self._peer = STANDARDS[standard]["answer" if calling_party else "originate"]
-        self._buf: list[int] = []
+        self._buf = b""
         self._on = self._off = 0
         self._power = 0.0
         self._v42_setup()
@@ -75,11 +83,14 @@ class Bell103Engine(V42Layer):
     def tx_samples(self, count: int) -> list[int]:
         return self._tx.samples(count)
 
+    def tx_coded(self, count: int, alaw: bool) -> bytes | None:
+        return self._tx.tx_coded(count, alaw)
+
     def feed_pcm(self, pcm: bytes) -> bytes:
-        self._buf.extend(s for (s,) in struct.iter_unpack("<h", pcm))
-        while len(self._buf) >= BLOCK:
-            block, self._buf = self._buf[:BLOCK], self._buf[BLOCK:]
-            self._carrier(block)
+        self._buf += pcm[:len(pcm) & ~1]
+        while len(self._buf) >= 2 * BLOCK:
+            self._carrier(np.frombuffer(self._buf, "<i2", BLOCK).astype(float))
+            self._buf = self._buf[2 * BLOCK:]
         decoded = self._rx.feed_pcm(pcm)
         # The async tone slicer can frame random mark/space decisions during
         # silence or noise. A modem must not expose those as DTE data while its
@@ -88,9 +99,10 @@ class Bell103Engine(V42Layer):
         return decoded if self.connected else b""
 
     def _carrier(self, block) -> None:
-        self._power = sum(s * s for s in block) / len(block)
-        mark, space = (_energy(block, f) for f in self._peer)
-        between = _energy(block, 2100.0) if self.calling else 0.0     # the V.25 answer tone is not a Bell 103 carrier
+        self._power = float(block @ block) / len(block)
+        mark, space, between = _energies(block, *self._peer, 2100.0)
+        if not self.calling:
+            between = 0.0                                             # the V.25 answer tone is not a Bell 103 carrier
         # Correlator energy grows with the window length, while broadband
         # noise also produces nonzero mark/space energy. Normalize the
         # strongest tone to the full-window power before applying the carrier

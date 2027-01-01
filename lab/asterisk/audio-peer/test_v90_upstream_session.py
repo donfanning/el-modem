@@ -35,7 +35,7 @@ class V90UpstreamPhase3SessionTests(unittest.TestCase):
         session = V90UpstreamPhase3Session(3428.5714285714, 1959.1836734694)
         session.state = session.TRACKING
         session.frontend = SimpleNamespace(
-            update_baseband=lambda pcm: np.asarray(pcm, dtype=np.complex128))
+            update_baseband=lambda pcm, origin: np.asarray(pcm, dtype=np.complex128))
         calls = []
 
         class Receiver:
@@ -260,6 +260,31 @@ class V90UpstreamPhase3SessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             V90UpstreamPhase3Session(control.BAUD, control.CARRIER,
                                      max_seconds=5.0, max_data_seconds=1.0)
+
+    def test_a_long_call_keeps_only_recent_audio(self):
+        # Regression: data stopped both ways after five minutes, when all the audio of the call reached the bound.
+        session = V90UpstreamPhase3Session(
+            control.BAUD, control.CARRIER, max_seconds=1.0, max_data_seconds=4.0)
+        timing = SimpleNamespace(lag=0, LEAD=0, delay=0, spl=2.0)
+        eq = SimpleNamespace(R=timing, k=0, dt=0.0)
+
+        def update_baseband(pcm, origin):
+            self.assertEqual(origin + len(pcm), session.samples_seen)
+            np.testing.assert_array_equal(pcm, np.arange(origin, origin + len(pcm)))
+            return pcm
+
+        def feed(max_symbols=None):
+            eq.k = session.samples_seen // 2 - 100
+            return []
+
+        session.frontend = SimpleNamespace(update_baseband=update_baseband)
+        session.receiver = SimpleNamespace(eq=eq, feed=feed)
+        session.state, session._data_phase = session.TRACKING, True
+        for at in range(0, 160_000, 1600):
+            session.feed(np.arange(at, at + 1600))
+        self.assertEqual(session.state, session.TRACKING, session.failure_reason)
+        self.assertGreaterEqual(session._pcm_length, 16000)
+        self.assertLess(session._pcm_length, 24000)
 
     def test_pcm_history_grows_geometrically_and_preserves_samples(self):
         session = V90UpstreamPhase3Session(

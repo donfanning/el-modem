@@ -152,13 +152,10 @@ if njit is not None:
 
 
 def layouts(points):
-    labels=np.empty((8,8,len(points)),np.int64)
-    for re in range(8):
-        for im in range(8):
-            a=(points.real.astype(np.int64)+re-1)//2
-            b=(points.imag.astype(np.int64)+im-1)//2
-            labels[re,im]=((((a+1)//2^(b+1)//2)&1)<<2)|((a&1)<<1)|((a+b)&1)
-    return labels
+    shift=np.arange(8)[:,None]
+    a=((points.real.astype(np.int64)+shift-1)//2)[:,None]        # of each offset of the real part, and of the imaginary one
+    b=((points.imag.astype(np.int64)+shift-1)//2)[None]
+    return ((((a+1)//2^(b+1)//2)&1)<<2)|((a&1)<<1)|((a+b)&1)
 
 
 def warmup():

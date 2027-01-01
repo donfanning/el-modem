@@ -1039,13 +1039,11 @@ def _initialize_steps(engine, eq, remote_role, baud, policy, capture_budget):
     if (not receiver.diagnostics['qualified'] and policy.label in ('standard',DUAL_CONVENTION)
             and selected_profile.rate==profile.rate and shift==margin):
         plain=windows[shift:shift+len(receiver.linear)]
-        if getattr(engine,'_connected_rate_b1',False):
-            # After an exchange the equalizer has already received data and nothing was trained: a full retrain (about
-            # ten seconds) would only find the same line. B1's errors say that something hit it, or that this rate is
-            # too much for the line. Data mode tells which, and the way back from there is another exchange
-            # (v34_auto_rate).
-            started=receiver.start_from_known([(snapshot['h'],plain,0.)]
-                +([(refined_h,W,timing_delta)] if refined_h is not None else []))
+        # Not a retrain at once (about ten seconds), which would mostly find the same line. B1's errors say that something
+        # hit it, or that this rate is too much for the line. Data mode tells which, and the way back from there is an
+        # exchange (v34_auto_rate), about a second. The far end can have given V.42 up when a retrain is over.
+        started=receiver.start_from_known([(snapshot['h'],plain,0.)]
+            +([(refined_h,W,timing_delta)] if refined_h is not None else []))
         if started is None:
             search=receiver.start_from_decisions(plain,[h for h in (snapshot['h'],trained) if h is not None],states)
             spent=0

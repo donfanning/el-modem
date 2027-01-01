@@ -8,6 +8,7 @@ import v34_call
 import v34_data as vd
 import v34_mp
 import v34_negotiation as vn
+import v34_rate_select
 from v34_preemphasis import PreEmphasis
 from v34_preemphasis_coefficients import COEFFICIENTS
 from v34_tx import SYMBOL_RATES, CARRIERS
@@ -58,6 +59,172 @@ class NegotiationTests(unittest.TestCase):
                     self.assertEqual(mp['max_c2a'], maximum_index)
                     self.assertEqual(mp['max_a2c'], maximum_index)
                     self.assertEqual(mp['mask'], expected_mask)
+
+    def test_no_offer_is_higher_than_its_symbol_rate_carries(self):
+        # Table 8, written out. ENiAC and Neo-Vintage hung up on 33600 at 3200 baud and on 26400 at 2400.
+        table = (21600, 26400, 26400, 28800, 31200, 33600)
+        for index, top in enumerate(table):
+            baud = SYMBOL_RATES[index]
+            self.assertEqual([r for r in range(2400, 33601, 2400) if vn.supported(r, baud) and r > top], [])
+            self.assertTrue(vn.supported(top, baud))
+            sent = vn.at_symbol_rates(vn.offer(33600), baud, SYMBOL_RATES[5])
+            self.assertEqual((sent['max_c2a'], sent['max_a2c'], sent['mask']), (top // 2400, 14, 0x3fff))
+            sent = vn.at_symbol_rates(vn.offer(33600), baud, baud)
+            self.assertEqual((sent['max_c2a'], sent['max_a2c'], sent['mask']),
+                             (top // 2400, top // 2400, (1 << top // 2400) - 1))
+        low = vn.offer(9600)
+        self.assertEqual(vn.at_symbol_rates(low, SYMBOL_RATES[4], SYMBOL_RATES[4]), low)
+        # 2400 bit/s exists at 2400 baud only: an offer of nothing else is none at the other symbol rates
+        self.assertEqual(vn.at_symbol_rates(vn.offer(2400), SYMBOL_RATES[0], SYMBOL_RATES[0])['max_a2c'], 1)
+        for index in range(1, 6):
+            with self.assertRaises(ValueError):
+                vn.at_symbol_rates(vn.offer(2400), SYMBOL_RATES[index], SYMBOL_RATES[index])
+
+    def test_limits_leave_only_the_symbol_rates_that_have_them(self):
+        for minimum, maximum, expected in ((2400, 33600, None), (33600, 33600, [3429]), (31200, 33600, [3200, 3429]),
+                                           (2400, 2400, [2400]), (24000, 26400, [2743, 2800, 3000, 3200, 3429])):
+            for cls in (v34_call.V34Caller, v34_ans.V34Answerer):
+                self.assertEqual(cls(data_rate=maximum, min_data_rate=minimum).symbol_rates, expected)
+
+    def test_what_goes_out_is_what_we_negotiate_with(self):
+        # A line that measures less than the slowest rate there is, or that we are limited to: tried at that one. Both
+        # ends then agree on a rate; one that went by its own reading would retrain while the other went on.
+        for least, minimum, measured, expected in ((3200, 2400, 1, 2), (2400, 2400, 1, 1), (3429, 28800, 8, 12), (3200, 2400, 7, 7)):
+            nominal = (2400, 2743, 2800, 3000, 3200, 3429).index(least)
+            baud = SYMBOL_RATES[nominal]
+            for role, key, cls, heard in (('call', 'max_a2c', v34_call.V34Caller, 'mp_ans'), ('answer', 'max_c2a', v34_ans.V34Answerer, 'mp_call')):
+                with self.subTest(baud=least, minimum=minimum, measured=measured, role=role):
+                    core = cls(data_rate=33600, min_data_rate=minimum)
+                    core.call_baud = core.ans_baud = baud
+                    core._local_mp = v34_rate_select.cap_mp(core._local_mp, role, measured)
+                    sent = vn.at_symbol_rates(vn.current_offer(core), baud, baud)
+                    self.assertEqual(sent[key], expected)
+                    peer = vn.at_symbol_rates(vn.offer(33600), baud, baud)
+                    far = vn.resolve(peer, sent, 'answer' if role == 'call' else 'call', baud, baud)
+                    setattr(core, heard, peer)
+                    core._prepare_data_mode()
+                    self.assertEqual((core.rx_rate, core.data_rate), (far.tx.rate, far.rx.rate))
+                    self.assertEqual(core.rx_rate, expected * 2400)
+
+    def test_no_projection_is_higher_than_its_symbol_rate_carries(self):
+        for probe in ({'snr_db': 60.0}, {'tone_snr_db': {f: 60.0 for f in range(150, 3751, 150)}}):
+            self.assertEqual([b['max_rate'] for b in v34_rate_select.project(probe)], [9, 11, 11, 12, 13, 14])
+        # nor lower than the slowest rate there is: 2400 bit/s at 2400 baud only
+        for probe in ({'snr_db': 9.0}, {'tone_snr_db': {f: 6.0 for f in range(150, 3751, 150)}}):
+            self.assertEqual([b['max_rate'] for b in v34_rate_select.project(probe)], [1, 0, 0, 0, 0, 0])
+        self.assertEqual(v34_rate_select.receive_cap(probe, 4), 1)        # a baud the far end takes all the same
+
+    def test_answerer_never_takes_a_symbol_rate_the_caller_ruled_out(self):
+        caller = v34_call.V34Caller(data_rate=33600, min_data_rate=33600)
+        answerer = v34_ans.V34Answerer(data_rate=2400)
+        answerer.probe_result = caller.probe_result = {'snr_db': 40.0}
+        answerer.info1c = {'blocks': v34_rate_select.project(caller.probe_result, caller.symbol_rates)}
+        answerer._send_info1a()
+        self.assertEqual((answerer.stage, answerer.failure_kind), ('failed', 'unsupported-symbol-rate'))
+
+    def test_nothing_above_28800_for_a_peer_without_1664_points(self):
+        for info0, minimum, expected in (({'pts1664': 0}, 2400, 12), ({'pts1664': 0}, 31200, None), ({'pts1664': 1}, 31200, 13), ({}, 2400, 13)):
+            with self.subTest(info0=info0, minimum=minimum):
+                answerer = v34_ans.V34Answerer(data_rate=33600, min_data_rate=minimum)
+                answerer.info0c, answerer.probe_result = info0, {'snr_db': 60.0}
+                answerer.info1c = {'blocks': [dict(hi_carrier=0, preemph=0, max_rate=n) for n in (0, 0, 0, 0, 12, 0)]}
+                caller = v34_call.V34Caller(data_rate=33600, min_data_rate=minimum)
+                caller._peer_info0, caller.probe_result = info0, {'snr_db': 60.0}
+                caller._publish_info1c(v34_rate_select.project(caller.probe_result, caller.symbol_rates))
+                self.assertEqual(max(b['max_rate'] for b in caller._info1c_blocks), 14 if info0.get('pts1664', 1) else 12)
+                caller.info1a = dict(sym_call=4, sym_ans=4, max_rate=12, hi_carrier=0)
+                with patch.object(v34_ans.vi, 'build_info1a', wraps=v34_ans.vi.build_info1a) as sent:
+                    answerer._send_info1a()
+                started = caller._setup_phase3()
+                if expected is None:
+                    sent.assert_not_called()
+                    self.assertEqual((answerer.failure_kind, started, caller.failure_kind),
+                                     ('unsupported-symbol-rate', False, 'unsupported-symbol-rate'))
+                    continue
+                self.assertTrue(started)
+                self.assertEqual(sent.call_args.kwargs['max_rate'], expected)
+                for core in (caller, answerer):
+                    mp = vn.at_symbol_rates(vn.current_offer(core), SYMBOL_RATES[4], SYMBOL_RATES[4])
+                    self.assertEqual((mp['max_c2a'], mp['max_a2c'], mp['mask'].bit_length()), (expected,) * 3)
+
+    def test_a_retrain_after_the_v90_fallback_remembers_the_peers_constellations(self):
+        from v34_modem import V34Modem
+        from v34_answer_modem import V34AnswerModem
+        blocks = [dict(hi_carrier=1, preemph=0, max_rate=12)] * 6
+        for info0, top in (({'pts1664': 0}, 12), ({'pts1664': 1}, 14), (None, 14)):
+            with self.subTest(info0=info0):
+                caller = V34Modem(data_rate=33600, with_v8=False)
+                caller.begin_v90_v34_fallback(dict(sym_call=5, sym_ans=5, max_rate=12, hi_carrier=1), info0)
+                for _ in range(2):                           # a second retrain replaces a core that never had an INFO0a
+                    caller.caller = caller._new_caller()
+                caller.caller._publish_info1c(v34_rate_select.project({'snr_db': 60.0}))
+                self.assertEqual(max(b['max_rate'] for b in caller.caller._info1c_blocks), top)
+                answer = V34AnswerModem(data_rate=33600, with_v8=False)
+                answer.begin_v90_v34_fallback(dict(blocks=blocks), 5, peer_info0=info0)
+                retained = answer.answerer.info0c
+                core = answer._new_answerer()
+                core.respond_to_retrain(retained)
+                core.info1c, core.probe_result = dict(blocks=blocks), {'snr_db': 60.0}
+                with patch.object(v34_ans.vi, 'build_info1a', wraps=v34_ans.vi.build_info1a) as sent:
+                    core._send_info1a()
+                self.assertEqual(sent.call_args.kwargs['max_rate'], top)
+
+    def test_retrain_at_the_slowest_rate_keeps_a_symbol_rate_that_has_it(self):
+        from v34_modem import V34Modem
+        from v34_answer_modem import V34AnswerModem
+        for cls, new in ((V34Modem, '_new_caller'), (V34AnswerModem, '_new_answerer')):
+            modem = cls(data_rate=33600, with_v8=False)
+            modem._rate_fallback_rates = (2400, 2400)
+            self.assertEqual(getattr(modem, new)().symbol_rates, [2400])
+            modem._rate_fallback_rates = (4800, 2400)
+            self.assertIsNone(getattr(modem, new)().symbol_rates)
+
+    def test_no_call_sends_a_rate_that_does_not_exist(self):
+        # each end's limits, and what is agreed; the last two leave nothing: no MP then, and no call
+        from unittest import mock
+        import v34_evidence
+        full = (2400, 33600)
+        for caller_limits, answerer_limits, rates, agreed in (
+                (full, (33600, 33600), None, 33600), (full, (2400, 2400), None, 2400), ((33600, 33600), full, None, 33600),
+                (full, (33600, 33600), (3200,), None), ((33600, 33600), full, (3200,), None)):
+            with self.subTest(caller=caller_limits, answerer=answerer_limits, rates=rates):
+                sent = []
+                caller = v34_call.V34Caller(data_rate=caller_limits[1], min_data_rate=caller_limits[0], symbol_rates=rates)
+                answerer = v34_ans.V34Answerer(data_rate=answerer_limits[1], min_data_rate=answerer_limits[0], symbol_rates=rates)
+                with mock.patch.object(v34_evidence, 'mp', lambda owner, bits, direction, **kw: sent.append(
+                        (owner, v34_mp.parse_mp(bits))) if direction == 'tx' else None):
+                    for _ in range(700):
+                        c, a = caller.tx(160), answerer.tx(160)
+                        caller.rx(a); answerer.rx(c)
+                        if 'failed' in (caller.stage, answerer.stage) or caller.stage == answerer.stage == 'data':
+                            break
+                for owner, mp in sent:
+                    for key, baud in (('max_c2a', owner.call_baud), ('max_a2c', owner.ans_baud)):
+                        self.assertIn(mp[key], vn.rates_at(baud))
+                        self.assertTrue(set(vn.rates_at(baud, mp['mask'])))
+                if agreed is None:
+                    self.assertEqual(sent, [])
+                    self.assertIn('unsupported-symbol-rate', (getattr(caller, 'failure_kind', None), getattr(answerer, 'failure_kind', None)))
+                else:
+                    self.assertTrue(sent)
+                    self.assertEqual((caller.data_rate, caller.rx_rate), (agreed, agreed), caller.failed_reason)
+
+    def test_both_ends_send_what_the_symbol_rate_carries(self):
+        for nominal, top in ((3200, 13), (2400, 9)):
+            with self.subTest(nominal=nominal):
+                caller = v34_call.V34Caller(data_rate=33600, symbol_rates=(nominal,))
+                answerer = v34_ans.V34Answerer(data_rate=33600, symbol_rates=(nominal,))
+                for _ in range(1000):
+                    c, a = caller.tx(160), answerer.tx(160)
+                    caller.rx(a); answerer.rx(c)
+                    if caller.stage == answerer.stage == 'data':
+                        break
+                self.assertEqual(caller.stage, 'data', caller.failed_reason)
+                self.assertLessEqual(caller.info1a['max_rate'], top)
+                for heard in (caller.mp_ans, answerer.mp_call):
+                    self.assertEqual((heard['max_c2a'], heard['max_a2c'], heard['mask']), (top, top, (1 << top) - 1))
+                self.assertEqual((caller.data_rate, caller.rx_rate), (top * 2400, top * 2400))
+                self.assertEqual((caller._local_mp['max_c2a'], answerer._local_mp['max_a2c']), (14, 14))  # at any of them
 
     def test_asymmetric_waveforms_decode_the_remote_rate(self):
         outgoing = bytes((i * 73 + 19) & 0xff for i in range(4096))
@@ -111,7 +278,7 @@ class NegotiationTests(unittest.TestCase):
         # The current mapper supports a contiguous rate range at each baud.
         # These explicit ceilings make mask-to-rate selection observable rather
         # than deriving the expected answer through vn.supported().
-        ceilings = (10, 11, 11, 12, 13, 14)
+        ceilings = (9, 11, 11, 12, 13, 14)               # Table 8: 21600 ends at 2400 baud
         minimums = (1, 2, 2, 2, 2, 2)
         for symbol_index, (baud, ceiling, minimum) in enumerate(
                 zip(SYMBOL_RATES.values(), ceilings, minimums)):

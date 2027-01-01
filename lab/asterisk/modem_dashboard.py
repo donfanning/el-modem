@@ -103,6 +103,10 @@ class Node:
             return AMBER                    # a LAPM retransmission just happened
         return LIT
 
+    def shown(self):
+        """Everything a page can show of this modem, to compare: the call's length counts in whole seconds."""
+        return {**vars(self), 'call': {**self.call, 'elapsed': int(self.call.get('elapsed') or 0)}}
+
     @property
     def link(self):
         """The connect string the terminal received, after CONNECT (26400/LAPM). The worker sends the exact text;
@@ -192,6 +196,13 @@ class Grid:
 
     def text(self):
         return Text('\n').join(self.line(r) for r in range(self.h))
+
+    def changed(self, old):
+        """The rows that do not look as they did in ``old``: every one if that has another size, or is None."""
+        if old is None or (old.w, old.h) != (self.w, self.h):
+            return list(range(self.h))
+        return [r for r in range(self.h)
+                if self.ch[r] != old.ch[r] or self.fg[r] != old.fg[r] or self.bg[r] != old.bg[r]]
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -575,7 +586,7 @@ def handshake_rows(log, node, limit):
     return rows[:max(0, limit)]
 
 
-def render_panel(node, log, now, w, h, of=None, layout='classic'):
+def draw_panel(node, log, now, w, h, of=None, layout='classic'):
     """The front panel for one modem. ``of`` is the node count when it was opened from the rack."""
     g, gl = Grid(w, h), glyphs()
     title(g, f'Node {node.num} of {of}   {node.port}   {node.name}' if of else node.name, now)
@@ -612,7 +623,11 @@ def render_panel(node, log, now, w, h, of=None, layout='classic'):
                     (47, [('PBX ', DIM), (word, colour)]),
                     (62, [(f'S0={node.auto_answer}', TEXT)])] + badge_field(node, 70), gl)
     keybar(g, active_keys(node), key_labels(bool(of)))
-    return g.text()
+    return g
+
+
+def render_panel(*args, **kwargs):
+    return draw_panel(*args, **kwargs).text()
 
 
 # --------------------------------------------------------------------------- rack
@@ -676,7 +691,7 @@ def short_port(port, width=6):
     port = str(port or '')
     if len(port) <= width:
         return port
-    if port.startswith('tcp://') and ':' in port[6:]:
+    if port.startswith(('tcp://', 'rfc2217://')) and ':' in port.split('//', 1)[1]:
         return (':' + port.rsplit(':', 1)[1])[:width]
     low = port.lower()
     if low.startswith('\\\\.\\pipe\\'):
@@ -727,7 +742,7 @@ def rack_row(g, r, node, cols, now, gl):
         g.put(r, cols['number'], number, TEXT, limit=cols['time'] - 2)
 
 
-def render_rack(nodes, selected, log, now, w, h, layout='classic'):
+def draw_rack(nodes, selected, log, now, w, h, layout='classic'):
     """Every node in fixed order inside one double frame, the selected node's details below a divider, then the
     activity list (outcomes only), the status line and the keys."""
     g, gl = Grid(w, h), glyphs()
@@ -799,7 +814,11 @@ def render_rack(nodes, selected, log, now, w, h, layout='classic'):
                     (24, [('answering ', DIM), (str(answering), TEXT)]),
                     (40, [('Enter ', DIM), (f'opens node {node.num}', TEXT)])] + badge_field(node, 62), gl)
     keybar(g, active_keys(node), key_labels(False))
-    return g.text()
+    return g
+
+
+def render_rack(*args, **kwargs):
+    return draw_rack(*args, **kwargs).text()
 
 
 # --------------------------------------------------------------------------- lists, help, dialogs
@@ -899,7 +918,7 @@ def frame(title_text, rows, width):
     return Text('\n').join(out)
 
 
-def render_welcome(now, w, h):
+def draw_welcome(now, w, h):
     """No modem yet: one line of instruction, the same title and key bar as every other screen."""
     g = Grid(w, h)
     title(g, '', now)
@@ -907,4 +926,8 @@ def render_welcome(now, w, h):
     g.put(5, 2, 'Press N to add one.', AMBER)
     g.put(6, 2, 'It gets the next free serial port and its own extension.', DIM, limit=w - 2)
     keybar(g, {1, 10})
-    return g.text()
+    return g
+
+
+def render_welcome(now, w, h):
+    return draw_welcome(now, w, h).text()

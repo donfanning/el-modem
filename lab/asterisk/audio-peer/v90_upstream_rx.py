@@ -17,6 +17,7 @@ import time
 
 import numpy as np
 
+import v34_native
 import v34_rx
 import v34_tx
 from v90_ja import V90JaScanner
@@ -59,6 +60,8 @@ class V90UpstreamPhase3Receiver:
         self._phase4_constellation = 4
         self._data_decider = None
         self._symbol_callback = None
+        self._run_callback = None
+        self._data_symbols = 0             # tracked in data mode: counted, but not kept in the lists above
         self._sq: float | None = None
         self._last: complex = 0j
         self._ja_search_active = False
@@ -80,6 +83,11 @@ class V90UpstreamPhase3Receiver:
             self._index_storage = storage = expanded
         storage[required - 1] = int(rotation)
         self.indices.append(int(rotation))
+
+    @property
+    def tracked(self) -> int:
+        """How many symbols have been tracked: the number of the next one."""
+        return len(self.indices) + self._data_symbols
 
     def _indices_view(self) -> np.ndarray:
         """View all absolute symbol decisions without rebuilding them per packet."""
@@ -199,7 +207,19 @@ class V90UpstreamPhase3Receiver:
         """Uninstrumented receiver loop; timing wrapper is opt-in."""
         produced = 0
         timed = getattr(self, "_stage_timing_enabled", False)
+        in_data = self._data_decider is not None
         while self.eq.k < self.eq.available() and (max_symbols is None or produced < max_symbols):
+            if in_data and self._run_callback is not None and not timed:
+                limit = self.eq.available()
+                if max_symbols is not None:
+                    limit = min(limit, self.eq.k + max_symbols - produced)
+                run = v34_native.symbols(self.eq, self._data_decider, limit)
+                if run:
+                    first = self.tracked
+                    self._data_symbols += len(run)
+                    produced += len(run)
+                    self._run_callback(first, run)
+                    continue
             stage_started = time.thread_time_ns() if timed else 0
             window = self.eq.window(self.eq.k)
             phase = float(self.eq.phase)
@@ -222,13 +242,16 @@ class V90UpstreamPhase3Receiver:
             if timed:
                 self._stage_cpu_ns["equalizer"] += time.thread_time_ns() - stage_started
                 stage_started = time.thread_time_ns()
-            self._append_rotation(rotation)
-            self.quarters.append(int(quarter))
             if not hasattr(self, "input_powers"):
                 self.input_powers = []
             input_power = getattr(self.eq, "last_input_power", None)
-            self.input_powers.append(input_power)
-            observation = (len(self.indices) - 1, complex(y),
+            if in_data:                 # nothing looks back at these any more, and a call may last hours
+                self._data_symbols += 1
+            else:
+                self._append_rotation(rotation)
+                self.quarters.append(int(quarter))
+                self.input_powers.append(input_power)
+            observation = (self.tracked - 1, complex(y),
                            (rotation, int(quarter)), input_power)
             if self._symbol_callback is None:
                 self._equalized_pending.append(observation)
@@ -236,6 +259,9 @@ class V90UpstreamPhase3Receiver:
                 self._symbol_callback(observation)
             if timed:
                 self._stage_cpu_ns["symbol_routing"] += time.thread_time_ns() - stage_started
+            if in_data:
+                produced += 1
+                continue
             bit1, bit2 = self.scrambler.step(1), self.scrambler.step(1)
             self.mismatch.append(0 if rotation == 2 * bit2 + bit1 else 1)
             produced += 1
@@ -336,6 +362,11 @@ class V90UpstreamPhase3Receiver:
         if not callable(decider):
             raise TypeError("V.90 data decision feedback must be callable")
         self._data_decider = decider
+
+    def set_run_callback(self, callback) -> None:
+        """``callback(first, outputs)`` takes the ordinary symbols of data mode, many at a time, where the compiled
+        receiver runs. The others still go to the symbol callback, in their place."""
+        self._run_callback = callback
 
     def set_symbol_callback(self, callback) -> None:
         if callback is not None and not callable(callback):

@@ -1,10 +1,14 @@
 """Confirmed V.42 establishment stays protocol-owned and recovers; raw only when the peer's own line has left LAPM."""
+import itertools
 import random
 import unittest
 from test_v42_layer import BitEngine, pump
 from v42_detect import ADP_ARM_BITS, adp_bits, odp_bits
 from v42_lapm import N400
 from call_ladder import CallLadder
+
+
+FLAG = [0, 1, 1, 1, 1, 1, 1, 0]
 
 
 class HealthEngine(BitEngine):
@@ -68,9 +72,36 @@ class EstablishmentHealthTests(unittest.TestCase):
             if stream is not None:
                 a.v42_rx_bits(stream(336))
             else:
-                a.v42_rx_bits(([0,1,1,1,1,1,1,0] * 42) if flags else self.UNCLASSIFIED[:336])
+                a.v42_rx_bits((FLAG * 42) if flags else self.UNCLASSIFIED[:336])
             if a._v42_establishment_request is not None or a.v42_mode != 'detect':
                 break
+
+    def test_bits_taken_together_are_those_taken_one_by_one(self):
+        """While establishing, the bits that wait in the link go without a check each: same bits, same end.
+
+        Without a detection phase (V.8 agreed on V.42) the ADP comes after the first block: it was missed where that
+        block went past the bit from which an ADP counts (2026-12-31)."""
+        for detect, calling, flags in itertools.product((True, False), repeat=3):
+            seen = []
+            for together in (True, False):
+                a = HealthEngine(4800)
+                a.start_v42(calling, rate=4800, detect=detect, frame_size=128)
+                sent, checks, check = [], [], a._v42_check
+                a._v42_check = lambda: checks.append(1) or check()
+                if not together:
+                    a._v42_same_answer = lambda link, limit: []
+                for block in range(400):
+                    sent += a.v42_tx_bits((79, 336, 641)[block % 3])
+                    if block == (3 if detect else 0):
+                        a.v42_rx_bits(adp_bits(repeats=10) if calling else [1] * 40)
+                    a.v42_rx_bits(FLAG * 42 if flags else self.UNCLASSIFIED[:336])
+                link = a._v42
+                seen.append((sent, a.v42_mode, a._v42_bits, link.bits_sent, link.state, link.stats, link._tries,
+                             a._v42_adp_armed, a._v42_peer_confirmed, a._v42_establishment_request))
+                seen.append(len(checks))
+            self.assertTrue(seen[0] == seen[2], (detect, calling, flags))      # a diff of the bits would take minutes
+            if calling:
+                self.assertLess(seen[1], seen[3] / 1.5)
 
     def test_unclassified_stream_passes_old_raw_deadline_then_requests_one_recovery(self):
         a = self.confirmed()

@@ -1,7 +1,7 @@
 """Tie a release tag to the exact candidate files that one CI run built and kept.
 
-A passing build is not enough to release from: a run without an encryption recipient builds and tests all four
-targets and keeps none of them. So each target's job writes a receipt once its encrypted files are uploaded, and
+A passing build is not enough to release from: a run without an encryption recipient builds and tests every
+target and keeps none of them. So each target's job writes a receipt once its encrypted files are uploaded, and
 a version tag is accepted only when one run of the tagged commit has a matching receipt for every target.
 
     version VERSION        the candidate version is well formed and is the program's own VERSION
@@ -28,8 +28,9 @@ import subprocess
 import zipfile
 
 WORKFLOW = '.github/workflows/build.yml'
-TARGETS = ('linux-x86_64', 'macos-arm64', 'macos-x86_64', 'windows-x86_64')
-EXTRA = {'linux-x86_64': ('-rpm-sources.tar',), 'windows-x86_64': ('-setup.exe',)}
+TARGETS = ('linux-arm64', 'linux-x86_64', 'macos-arm64', 'macos-x86_64', 'windows-x86_64')
+EXTRA = {'linux-arm64': ('-rpm-sources.tar',), 'linux-x86_64': ('-rpm-sources.tar',),
+         'windows-x86_64': ('-setup.exe',)}
 NOT_PUBLISHED = '-rpm-sources.tar'                          # an input of the source pack
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?')
 HEX = re.compile(r'[0-9a-f]{64}')
@@ -170,7 +171,7 @@ def promote(api, repository, tag, revision, root):
         except (ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
             refused.append(f'run {run["id"]}: {error if isinstance(error, ValueError) else repr(error)}')
     if not qualifying:
-        raise ValueError('\n'.join([f'no run built and kept all four {version} candidates for {revision}; dispatch '
+        raise ValueError('\n'.join([f'no run built and kept all {len(TARGETS)} {version} candidates for {revision}; dispatch '
                                     f'build.yml with candidate_version {version} and a candidate_recipient', *refused]))
     return dict(schema=1, tag=tag, version=version, source_revision=revision, runs=qualifying), refused
 

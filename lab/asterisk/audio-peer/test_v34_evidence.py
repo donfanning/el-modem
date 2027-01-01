@@ -2,6 +2,9 @@
 import json
 import unittest
 from types import SimpleNamespace
+
+import numpy as np
+
 import v34_mp
 from v34_evidence import emit, mp
 from v34_rx import Phase4Receiver
@@ -34,6 +37,24 @@ class EvidenceTests(unittest.TestCase):
         Phase4Receiver._parse(receiver,None)
         self.assertFalse(records[0]['details']['crc_ok'])
         self.assertEqual(receiver.frames,[])
+
+    def test_a_record_does_not_change_afterwards(self):
+        class Name(str):
+            pass
+        seen, name = [], Name("key")
+        name.note = ["then"]
+        rows = dict(list=[1, [2, {"a": [3]}]], tuple=([4],), array=np.arange(3), number=np.float64(5))
+        core = SimpleNamespace(_v34_event_sink=seen.append)
+        emit(core, "x", rows=rows, named={name: 1})
+        rows["list"][1][1]["a"].append(9)
+        rows["tuple"][0].append(9)
+        rows["array"][0] = 9
+        name.note.append("later")
+        kept = seen[0]["details"]
+        self.assertEqual(kept["rows"]["list"], [1, [2, {"a": [3]}]])
+        self.assertEqual(kept["rows"]["tuple"], ([4],))
+        self.assertEqual(kept["rows"]["array"].tolist(), [0, 1, 2])
+        self.assertEqual(next(iter(kept["named"])).note, ["then"])
 
     def test_failing_sink_cannot_fail_modem(self):
         def bad(record):raise OSError('disk unavailable')

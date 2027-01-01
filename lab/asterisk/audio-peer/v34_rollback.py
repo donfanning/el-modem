@@ -11,9 +11,10 @@ has applied a move while the receiver was measurably worse than that. Off unless
 """
 from collections import deque
 import math
-import os
 
 import numpy as np
+
+import dsp_native
 
 FS = 8000
 MIN_ROWS = 8                # good windows that make a level and a rate estimate
@@ -23,10 +24,16 @@ MIN_PARTIAL = 128           # symbols of an unfinished window that can be judged
 
 
 def enabled():
-    value = os.environ.get('V34_ECHO_ROLLBACK', '0')
+    value = dsp_native.setting('V34_ECHO_ROLLBACK', '0')
     if value not in ('0', '1'):
         raise ValueError('V34_ECHO_ROLLBACK must be 0 or 1')
     return value == '1'
+
+
+def median(values) -> float:
+    """``numpy.median`` for the few numbers there are here, in a tenth of the time. None of them is NaN."""
+    ordered, half = sorted(values), len(values) // 2
+    return float(ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2)
 
 
 class StateHistory:
@@ -49,18 +56,27 @@ class StateHistory:
     def limit(self, symbols):
         """The highest NMSE ``symbols`` decisions give on the line as it was: the level plus its own spread, which
         is never less than that of so many squared errors (relative 1/sqrt(n))."""
-        level = np.array([r[0] for r in self.rows])
-        mid = float(np.median(level))
-        typical = float(np.median([r[1] for r in self.rows]))
-        spread = 1.4826 * float(np.median(np.abs(level - mid))) * math.sqrt(max(typical / symbols, 1.0))
+        level = [r[0] for r in self.rows]
+        mid = median(level)
+        return self._limit(symbols, level, mid)
+
+    def _limit(self, symbols, level, mid):
+        typical = median([r[1] for r in self.rows])
+        spread = 1.4826 * median([abs(value - mid) for value in level]) * math.sqrt(max(typical / symbols, 1.0))
         return mid + SIGMAS * max(spread, mid / math.sqrt(symbols))
+
+    def _above(self, nmse, symbols):
+        """``nmse > self.limit(symbols)``, sooner where it is near the level anyway."""
+        level = [r[0] for r in self.rows]
+        mid = median(level)
+        return nmse > mid + SIGMAS * mid / math.sqrt(symbols) and nmse > self._limit(symbols, level, mid)
 
     def window(self, eq, row):
         """A finished quality window."""
         nmse = row.get('decision_nmse')
         if nmse is None or not math.isfinite(nmse):
             return
-        if len(self.rows) >= self.min_rows and nmse > self.limit(row['symbols']):
+        if len(self.rows) >= self.min_rows and self._above(nmse, row['symbols']):
             self.bad += 1
             if self.bad >= self.patience:       # not a disturbance: this is what the line is like now
                 self.rows.clear()
@@ -105,12 +121,12 @@ class StateHistory:
 
 def observe(engine, state, eq, row):
     """Once per receive batch, between symbols, after the quality monitor. ``row``: the window it finished, or None."""
-    if not enabled():
+    history = state.get('rollback')
+    if history is None and not enabled():
         return
     canceller, monitor = getattr(engine, '_ec', None), state.get('quality')
     if canceller is None or monitor is None or getattr(monitor, 'profile', {}).get('precoded'):
         return                                  # with a precoder, what decisions fed back is not restored: untested
-    history = state.get('rollback')
     if history is None or history.ec is not canceller:
         kept = getattr(eq, '_rate_history', None)
         history = state['rollback'] = StateHistory(canceller, kept)

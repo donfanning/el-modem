@@ -13,9 +13,9 @@ on:
         type: string
         default: ''
       candidate_version:
-        description: Candidate version (for example 1.1.0 or 1.2.0-rc1)
+        description: Candidate version (for example 1.2.0 or 1.3.0-rc1)
         type: string
-        default: '1.1.0'
+        default: '1.2.0'
 permissions:
   contents: read
 jobs:
@@ -42,7 +42,43 @@ jobs:
         env:
           PYTHONPATH: lab/asterisk:lab/asterisk/audio-peer:packaging
           OPENBLAS_NUM_THREADS: '1'
-        run: python -m unittest test_modem_desktop test_modem_com test_modem_pipe test_modem_symmetric_rtp test_modem_dce test_modem_portability test_serial_port test_iax_transport test_sip_auth test_sip_uac test_sip_uas
+        run: python -m unittest test_modem_desktop test_modem_com test_modem_pipe test_modem_symmetric_rtp test_modem_dce test_modem_portability test_serial_port test_modem_serial_rfc2217 test_iax_transport test_sip_auth test_sip_uac test_sip_uas
+  # The Linux serial driver packages: the same files twice from the same source; the driver built, loaded and tested
+  # here, and compiled for the kernels of the systems the .rpm is for.
+  linux-driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the packages, reproducibly
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq rpm
+          for out in driver again; do
+            packaging/serial/build-deb.sh "$RUNNER_TEMP/$out"
+            packaging/serial/build-rpm.sh "$RUNNER_TEMP/$out"
+          done
+          diff -r "$RUNNER_TEMP/driver" "$RUNNER_TEMP/again"
+          sha256sum "$RUNNER_TEMP"/driver/*
+      - name: Compile the .rpm's driver for its kernels
+        run: |
+          for system in almalinux:9 almalinux:10 fedora:latest; do
+            docker run --rm -v "$RUNNER_TEMP/driver:/driver:ro" "$system" sh -ec '
+              dnf install -yq kernel-devel gcc make cpio
+              cd /tmp; rpm2cpio /driver/*.rpm | cpio -id --quiet
+              make -C /usr/src/kernels/* M=/tmp/usr/src/el-modem-serial-1.0.0 modules'
+          done
+      - name: Install, load and test it
+        run: |
+          sudo apt-get install -yq "linux-headers-$(uname -r)" "$RUNNER_TEMP"/driver/*.deb
+          sudo usermod -aG dialout "$USER"
+          EL_MODEM_TEST_DRIVER=1 PYTHONPATH=lab/asterisk sg dialout -c "python3 -m unittest test_modem_serial_driver -v"
+          sg dialout -c "python3 packaging/serial/check_driver.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-serial-driver
+          path: ${{ runner.temp }}/driver/*
+          if-no-files-found: error
   driver-overlay:
     strategy:
       fail-fast: false
@@ -62,8 +98,8 @@ jobs:
           python packaging/windows-driver/prepare_source.py "$RUNNER_TEMP/el-modem-driver-source"
   # Which native candidates this event builds and qualifies. Packaged builds used to run only on manual
   # dispatch, so a PR that broke the packaged TUI merged green and the 0.5.0-rc1 release build failed first
-  # (#18, fixed by #19). Now: every PR to main builds Linux and Windows (all four targets when packaging,
-  # version or TUI code changes); every push to main and every dispatch builds all four; docs-only PRs skip.
+  # (#18, fixed by #19). Now: every PR to main builds Linux and Windows (all five targets when packaging,
+  # version or TUI code changes); every push to main and every dispatch builds all five; docs-only PRs skip.
   native-plan:
     runs-on: ubuntu-24.04
     outputs:
@@ -86,7 +122,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           NATIVE: ${{ inputs.native_builds }}
         run: |
-          all='[{"os":"ubuntu-24.04","target":"linux-x86_64","container":"almalinux:8"},{"os":"windows-2022","target":"windows-x86_64"},{"os":"macos-15-intel","target":"macos-x86_64"},{"os":"macos-15","target":"macos-arm64"}]'
+          all='[{"os":"ubuntu-24.04","target":"linux-x86_64","container":"almalinux:8"},{"os":"ubuntu-24.04-arm","target":"linux-arm64","container":"almalinux:8"},{"os":"windows-2022","target":"windows-x86_64"},{"os":"macos-15-intel","target":"macos-x86_64"},{"os":"macos-15","target":"macos-arm64"}]'
           pr='[{"os":"ubuntu-24.04","target":"linux-x86_64","container":"almalinux:8"},{"os":"windows-2022","target":"windows-x86_64"}]'
           targets='[]'
           case "$EVENT" in
@@ -134,8 +170,10 @@ jobs:
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@stable
+      # Numba is here for the tests below, which compare the compiled modules with it. el_modem.spec leaves it out of
+      # the program and stops the build if it is collected.
       - run: python -m pip install numpy==1.26.4 numba==0.61.2 pyinstaller==6.16.0 setuptools==70.3.0 textual==0.89.1 tomlkit==0.13.2 maturin==1.9.4
-      - name: Set the macOS deployment floor for the IAX extension
+      - name: Set the macOS deployment floor for the compiled modules
         if: startsWith(matrix.target, 'macos-')
         shell: bash
         run: |
@@ -144,12 +182,22 @@ jobs:
           else
             printf '%s\n' 'MACOSX_DEPLOYMENT_TARGET=11.0' 'RUSTFLAGS=-C link-arg=-mmacosx-version-min=11.0' >> "$GITHUB_ENV"
           fi
-      - name: Build native IAX2 extension
+      - name: Build the compiled modules (IAX2 and signal processing)
         shell: bash
         run: |
           cargo test --locked --manifest-path native/iax/Cargo.toml
-          maturin build --release --locked --manifest-path native/iax/Cargo.toml --interpreter python --out build/iax-wheel
-          python -m pip install --no-deps build/iax-wheel/*.whl
+          for crate in iax equalizer; do
+            maturin build --release --locked --manifest-path native/$crate/Cargo.toml --interpreter python --out build/$crate-wheel
+            python -m pip install --no-deps build/$crate-wheel/*.whl
+          done
+      - name: Compiled signal processing against the Python code
+        shell: bash
+        working-directory: lab/asterisk/audio-peer
+        run: |
+          PYTHONPATH="$(python -c 'import os; print(os.pathsep.join([".", "..", "../../../packaging"]))')"
+          export PYTHONPATH
+          python -c "import el_modem_dsp"
+          python -m unittest test_v32_native test_v22_native test_fsk_native test_v42_native test_v34_native test_v34_watch_native test_v34_echo_native test_v92_native
       - name: Source desktop and portable worker checks
         shell: bash
         env:
@@ -162,7 +210,7 @@ jobs:
           # (and several tests use AF_UNIX datagram socketpairs unavailable on
           # Windows). Keep native-matrix checks focused on portable components;
           # each built executable still runs the frozen payload/AT gates below.
-          python -m unittest test_modem_desktop test_modem_com test_modem_pipe test_modem_symmetric_rtp test_modem_portability test_serial_port test_iax_transport test_sip_auth test_sip_uac test_sip_uas
+          python -m unittest test_modem_desktop test_modem_com test_modem_pipe test_modem_symmetric_rtp test_modem_portability test_serial_port test_modem_serial_rfc2217 test_iax_transport test_sip_auth test_sip_uac test_sip_uas
       - name: Build native single-file candidate
         run: python packaging/build_with_lineage.py --journal build/native-processing.jsonl --noconfirm --distpath dist --workpath build/el-modem packaging/el_modem.spec
       - name: Compile driver and no-driver installer layouts
@@ -226,7 +274,7 @@ jobs:
           exe=dist/el-modem
           if [ "$RUNNER_OS" = Windows ]; then exe=dist/el-modem.exe; fi
           python packaging/inventory_portable.py "$exe" candidate-notices --lineage build/native-processing.jsonl
-          python packaging/inventory_rust.py native/iax/Cargo.toml candidate-notices/rust
+          python packaging/inventory_rust.py native/iax/Cargo.toml native/equalizer/Cargo.toml candidate-notices/rust
           python packaging/package_native_candidate.py "$exe" "build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip" --target "$CANDIDATE_TARGET" --version "$CANDIDATE_VERSION" --revision "$CANDIDATE_REVISION"
           python packaging/candidate_transport.py "build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip" "encrypted-candidates/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip.age"
       - name: Source RPMs of the bundled AlmaLinux libraries (fetched now, while the repositories carry them)
@@ -234,12 +282,13 @@ jobs:
         env:
           CANDIDATE_RECIPIENT: ${{ inputs.candidate_recipient }}
           CANDIDATE_REVISION: ${{ github.sha }}
+          CANDIDATE_TARGET: ${{ matrix.target }}
           CANDIDATE_VERSION: ${{ inputs.candidate_version }}
         run: |
-          zip="build/el-modem-${CANDIDATE_VERSION}-linux-x86_64.zip"
+          zip="build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}.zip"
           python packaging/fetch_rpm_sources.py candidate-notices/inventory.json build/rpm-sources --revision "$CANDIDATE_REVISION" --archive "$zip"
-          tar -C build -cf "build/el-modem-${CANDIDATE_VERSION}-linux-x86_64-rpm-sources.tar" rpm-sources
-          python packaging/candidate_transport.py "build/el-modem-${CANDIDATE_VERSION}-linux-x86_64-rpm-sources.tar" "encrypted-candidates/el-modem-${CANDIDATE_VERSION}-linux-x86_64-rpm-sources.tar.age"
+          tar -C build -cf "build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}-rpm-sources.tar" rpm-sources
+          python packaging/candidate_transport.py "build/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}-rpm-sources.tar" "encrypted-candidates/el-modem-${CANDIDATE_VERSION}-${CANDIDATE_TARGET}-rpm-sources.tar.age"
       - name: Windows installer (downloads the Microsoft runtime at install time)
         if: inputs.candidate_recipient != '' && runner.os == 'Windows'
         shell: pwsh
@@ -298,7 +347,7 @@ jobs:
           [ "$PLAN" = success ] || exit 1
           case "$NATIVE" in success|skipped) exit 0 ;; *) exit 1 ;; esac
   # Releases are promoted, not rebuilt: a version tag is accepted only on a main commit for which one dispatched
-  # run built, tested and kept all four candidates of exactly this version (packaging/release_gate.py). A run
+  # run built, tested and kept every candidate of exactly this version (packaging/release_gate.py). A run
   # without a candidate_recipient keeps nothing and does not count, nor does one whose encrypted candidates have
   # expired, so tag within their retention-days. This job cannot decrypt them: before publishing, the files must
   # also pass  python packaging/release_gate.py files release-receipt.json DIR  with this job's release-receipt.

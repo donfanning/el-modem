@@ -1,0 +1,18 @@
+Package: el-modem-serial-dkms
+Version: @VERSION@
+Architecture: all
+Maintainer: Don Fanning <donfanning@users.noreply.github.com>
+Section: kernel
+Priority: optional
+Depends: dkms (>= 2.8), kmod, udev
+Recommends: linux-headers-generic | linux-headers-amd64 | linux-headers-arm64, mokutil
+Homepage: https://github.com/donfanning/el-modem
+Installed-Size: @SIZE@
+Description: virtual serial port driver for El-Modem
+ Gives El-Modem a real Linux serial port with all its signals: DTR, RTS, DCD,
+ DSR, CTS, RI and BREAK. Terminal programs open it like a port with a modem
+ attached.
+ .
+ This is the serialsim kernel module by Corey Minyard with El-Modem's changes.
+ DKMS builds it for your kernel, and again after each kernel update. Members of
+ the dialout group may use the ports.

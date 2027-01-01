@@ -108,6 +108,16 @@ def _dce():
     return AtDce()
 
 
+def factory_modem(backend):
+    """A modem object at the factory settings one on this kind of port has, for setup and the move from the old files:
+    they work without the modem, and only that knows its port. What the port turns out not to offer, it drops."""
+    from modem_dce import AtDce
+    if backend == 'tcp':
+        return AtDce()
+    return AtDce(supports_hardware_flow_control=backend != 'pty', dte_character_formats=(1, 2, 3, 4, 5, 6),
+                 dte_parity_values=(0, 1, 2, 3))
+
+
 def keys(dce=None):
     """name -> Key for every setting, in a stable order."""
     dce = dce or _dce()
@@ -262,10 +272,13 @@ VALUE_LABELS = {
     'recording.enabled': _OFF_ON,
     'dsp.input_power_guard': {'off': 'off', 'fade': 'fade'},
     'serial.backend': {'tcp': 'TCP port (terminal program connects to it)',
+                       'rfc2217': 'network serial port with its signals (RFC 2217)',
                        'pipe': 'El-Modem COM port (El-Modem driver)',
                        'com': 'another serial port (not an El-Modem port)',
                        'driver': 'El-Modem tty (Linux driver)', 'pty': 'pseudo-terminal',
                        'device': 'a serial device (/dev/tty...)'},
+    'serial.tcp_host': {'127.0.0.1': 'this computer only',
+                        '0.0.0.0': 'any network: whoever reaches it can use your line'},
     'display.lamps': {'classic': 'classic order', 'grouped': 'grouped by function'},
 }
 # Line rates by standard, fastest first: V.90/V.92 downstream steps of 8000/6 from 28000, V.34 steps of 2400.

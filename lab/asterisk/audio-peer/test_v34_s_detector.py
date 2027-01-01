@@ -55,6 +55,7 @@ def noise_for_score(target, seed=1):
 
 class SDetectorTests(unittest.TestCase):
     def test_cached_reference_preserves_operator_and_is_immutable(self):
+        rx._s_flip_reference.cache_clear()      # another test can have made it with the other switch
         for baud in (2400., 3200., BAUD):
             for length in (40, 64):
                 ref = rx._s_flip_reference(baud, length)

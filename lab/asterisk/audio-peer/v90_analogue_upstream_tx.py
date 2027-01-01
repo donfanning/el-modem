@@ -68,16 +68,15 @@ class V90AnalogueUpstreamTransmitter:
         if not self._b1_sent:
             raise RuntimeError("V.90 analogue upstream data cannot precede B1")
         values = list(bits)
-        if any(isinstance(bit, bool) or not isinstance(bit, Integral)
-               or bit not in (0, 1) for bit in values):
+        if (any(kind is not int and (kind is bool or not issubclass(kind, Integral)) for kind in set(map(type, values)))
+                or not set(values) <= {0, 1}):
             raise ValueError("V.90 upstream input must contain bits")
         if len(values) % self.bits_per_data_frame:
             raise ValueError("V.90 upstream input must contain complete V.34 data frames")
         output: list[complex] = []
+        scrambled = self._scrambler.run(values)
         for offset in range(0, len(values), self.bits_per_data_frame):
-            scrambled = [self._scrambler.step(int(bit))
-                         for bit in values[offset:offset + self.bits_per_data_frame]]
-            output.extend(self._map_scrambled_frame(scrambled))
+            output.extend(self._map_scrambled_frame(scrambled[offset:offset + self.bits_per_data_frame]))
         return output
 
     def _map_scrambled_frame(self, bits: list[int]) -> list[complex]:

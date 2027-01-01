@@ -52,25 +52,21 @@ class MemoryStore:
         self.data.pop(ref, None)
 
 
-def _fresh():
-    from modem_dce import AtDce
-    return AtDce()
-
-
 def _legacy_profiles(path):
-    """profiles.json in either layout -> ({number: snapshot}, {slot: number})."""
+    """profiles.json in either layout -> ({number: snapshot}, {slot: number}, power-up profile)."""
     if not path.exists():
-        return {}, {}
+        return {}, {}, 0
     data = json.loads(path.read_text(encoding='utf-8'))
     if 'profiles' in data:
         return ({int(k): v for k, v in data['profiles'].items()},
-                {int(k): v for k, v in (data.get('numbers') or {}).items()})
-    return {int(k): v for k, v in data.items()}, {}               # the first layout: profiles only
+                {int(k): v for k, v in (data.get('numbers') or {}).items()},
+                1 if data.get('power_up') == 1 else 0)
+    return {int(k): v for k, v in data.items()}, {}, 0            # the first layout: profiles only
 
 
-def normalized(snapshot):
+def normalized(snapshot, backend):
     """A snapshot as the DCE itself would hold it after loading (lists become tuples, bad values are reset)."""
-    dce = _fresh()
+    dce = config_schema.factory_modem(backend)
     dce.profiles = {0: snapshot}
     dce._load_profile(0)
     return dce._profile_snapshot()
@@ -91,9 +87,9 @@ def comparable(snapshot, profile_number):
 ALWAYS_WRITTEN = frozenset(config_schema.modem_settings.MS)
 
 
-def snapshot_values(snapshot, table):
+def snapshot_values(snapshot, table, backend):
     """The keys of one saved profile that differ from the factory values, in file form."""
-    dce, factory = _fresh(), _fresh()
+    dce, factory = config_schema.factory_modem(backend), config_schema.factory_modem(backend)
     dce.profiles = {0: snapshot}
     dce._load_profile(0)
     out = {}
@@ -145,17 +141,19 @@ def build(legacy_path, table=None):
 
     for spec in supervisor.specs:
         effective = supervisor.effective(spec)
-        profiles, numbers = _legacy_profiles(supervisor.root / spec.id / 'profiles.json')
+        profiles, numbers, power_up = _legacy_profiles(supervisor.root / spec.id / 'profiles.json')
         block = tomlkit.table()
         block['id'] = spec.id
         if not spec.enabled:
             block['enabled'] = False
+        if power_up:
+            block['power_up_profile'] = power_up
         block_profiles = {}
         for number in (0, 1):
             if number not in profiles and number != 0:
                 continue
             # A modem that never saved a profile has none: its worker keeps its own power-up defaults.
-            values = snapshot_values(profiles[number], table) if number in profiles else {}
+            values = snapshot_values(profiles[number], table, effective.serial) if number in profiles else {}
             if number == 0:                                       # the modem's own settings, always written
                 for name, attribute in SPEC_KEYS.items():
                     value = getattr(effective, attribute)
@@ -187,9 +185,9 @@ def build(legacy_path, table=None):
                 set_nested(profile_1, name, values1[name])
             block['profile_1'] = profile_1
         modems.append(block)
-        expected[spec.id] = dict(spec=asdict(effective), numbers=numbers,
-                                 profiles={n: comparable(normalized(s), n) for n, s in profiles.items()
-                                           if n in (0, 1)})
+        expected[spec.id] = dict(spec=asdict(effective), numbers=numbers, power_up=power_up,
+                                 profiles={n: comparable(normalized(s, effective.serial), n)
+                                           for n, s in profiles.items() if n in (0, 1)})
     if accounts:
         account_table = tomlkit.table(is_super_table=True)
         for name, values in accounts.items():
@@ -231,8 +229,11 @@ def verify(text, store, expected, table=None):
                 problems.append(f'{ident}: {attribute} {spec.get(attribute)!r} != {value!r}')
         if modem.numbers != old['numbers']:
             problems.append(f'{ident}: stored numbers differ')
+        if modem.power_up_profile != old['power_up']:
+            problems.append(f'{ident}: power-up profile {modem.power_up_profile} != {old["power_up"]}')
         for number in (0, 1):
-            new = config_file.profile_snapshot(config, modem, number, store, table)
+            new = config_file.profile_snapshot(config, modem, number, store, table,
+                                               lambda: config_schema.factory_modem(old['spec']['serial']))
             if number not in old['profiles']:
                 if number == 1 and new is not None:
                     problems.append(f'{ident}: profile 1 appeared')

@@ -451,6 +451,60 @@ class ChainTests(unittest.TestCase):
         finally:
             chain.close()
 
+    def test_an_automode_answerer_with_a_short_answer_tone_gets_v32(self):
+        # Stellar Darkness (12-26): 2.0 s of plain 2100 Hz, too short to be decided on, then USB1. V.32 bis A.2.2: its
+        # AC follows when it hears our AA, or after 3 s of USB1.
+        from v32_answer import V32Answerer
+
+        class Automode:
+            def __init__(self, hears_aa):
+                self.t, self.hears_aa, self.v32, self.heard = 0, hears_aa, None, 0
+
+            def tx_samples(self, count):
+                n = [self.t + i for i in range(count)]
+                self.t += count
+                if self.v32 is not None:
+                    return self.v32.tx_samples(count)
+                if self.t > 8000 * 7 + 600:                         # Ta = 3 s
+                    self.start()
+                if n[0] < 8000 * 2 or 8000 * 4 <= n[0] < 8000 * 4 + 600:
+                    return [0] * count
+                if n[0] < 8000 * 4:                                 # reversed every 450 ms
+                    return [3000 * math.sin(2 * math.pi * 2100 * i / 8000 + math.pi * (i // 3600 % 2)) for i in n]
+                return [3000 * math.cos(2 * math.pi * 2250 * i / 8000) for i in n]
+
+            def start(self):
+                self.v32 = V32Answerer(fs=8000, my_rates=(9600,), use_v8=False)
+                self.v32.state, self.v32._gap_left = "gap", 600     # 75 ms, then AC
+
+            def feed_pcm(self, pcm):
+                if self.v32 is not None:
+                    return self.v32.feed_pcm(pcm)
+                x = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+                tone = abs(sum(v * complex(math.cos(2 * math.pi * 1800 * i / 8000), math.sin(2 * math.pi * 1800 * i / 8000))
+                               for i, v in enumerate(x))) / len(x) * 2
+                self.heard = self.heard + 1 if tone > 300 else 0
+                if self.hears_aa and self.heard >= 5:
+                    self.start()
+                return b""
+
+            def __getattr__(self, name):
+                return getattr(self.__dict__["v32"], name)
+
+            def is_settled(self):
+                return self.v32 is not None and self.v32.is_settled()
+
+        for hears_aa in (True, False):
+            with self.subTest(hears_aa=hears_aa):
+                a, b = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22, v32_rates=(9600,)), Automode(hears_aa)
+                try:
+                    ga, gb = exchange(a, b, 40)
+                    self.assertEqual(a.kind, "v32", a.events)
+                    self.assertTrue(any("without V.8: offering V.32 AA first" in e[1] for e in a.events), a.events)
+                    self.assertEqual((ga, gb), (b"answerer says hi\r\n", b"caller says hi\r\n"))
+                finally:
+                    a.close()
+
     def test_usb1_that_outlasts_the_aa_window_settles_v22bis(self):
         # V.32 bis A.2.1.2: V.22bis only if USB1 is still there after Tc > 3100 ms, counted from USB1's own onset
         # (the first sample of the 0.5 s fed before the AA offer), and decided as soon as Tc has passed.
@@ -474,6 +528,37 @@ class ChainTests(unittest.TestCase):
             self.assertLessEqual(settled_at, 3.1 + 0.2 + 0.02)
             # A.2.1.2: S1 goes out at once, without V.22 bis 6.3.1.1.1's 155 ms + 456 ms wait.
             self.assertEqual((chain.engine._state, chain.engine._tx_mode), ("hs1", "s1"))
+        finally:
+            chain.close()
+
+    def test_an_answerer_that_goes_from_usb1_to_v22_is_followed(self):
+        # TuxedoCat (12-30): 2.3 s into its USB1 it took our AA for a V.22 caller and sent scrambled ones for 45 s,
+        # while we sent AA.
+        import v22  # noqa: PLC0415
+
+        chain = V8Chain(True, allow=V8_MOD_V34 | V8_MOD_V32 | V8_MOD_V22)
+        answerer = v22.V22Modem(False, 2400, min_rate=1200, profile="v22bis")
+        try:
+            chain._v8.status, chain._v8._stage = 1, "cm"
+            heard, back = [[0] * 160] * 10, [[0] * 160] * 10                   # 200 ms each way
+            for blk in range(50 * 8):
+                if blk == 115:
+                    answerer._set_tx("scr1")
+                    answerer._enter_v22()
+                heard.append(answerer.tx_samples(160))
+                back.append(chain.tx_samples(160))
+                told = back.pop(0)
+                if chain.kind == "v22":
+                    answerer.feed_pcm(struct.pack("<160h", *told))
+                # our AA comes back as echo
+                chain.feed_pcm(struct.pack("<160h", *(a + b // 5 for a, b in zip(heard.pop(0), told))))
+                if blk < 124:
+                    self.assertNotEqual(chain.kind, "v22")
+                if chain.kind == "v22" and chain.engine.connected:
+                    break
+            self.assertEqual(chain.kind, "v22")
+            self.assertTrue(chain.engine.connected)
+            self.assertLess(blk, 125 + 50)
         finally:
             chain.close()
 
@@ -822,10 +907,11 @@ class ChainTests(unittest.TestCase):
         import v22
         a = V8Chain(True, v22_rate=2400)
         b = v22.V22Modem(False, 2400, ans_tone_ms=0)
-        loop(a, b, 1)
-        self.assertEqual(a.kind, "v22")
-        self.assertTrue(any("USB1 detected" in event[1] for event in a.events))
         ga, gb = exchange(a, b, 25)
+        texts = [str(event[1]) for event in a.events]
+        offered = next(i for i, text in enumerate(texts) if "offering V.32 AA first" in text)
+        self.assertTrue(any("USB1 detected after our AA" in text for text in texts[offered:]), texts)
+        self.assertEqual(a.kind, "v22")
         self.assertEqual(gb, b"caller says hi\r\n")
         self.assertEqual(ga, b"answerer says hi\r\n")
 
@@ -1036,6 +1122,84 @@ class ChainTests(unittest.TestCase):
 
 
 
+@unittest.skipUnless(v8.available(), "numpy not installed: V.8 tones cannot be generated")
+class LostCjTests(unittest.TestCase):
+    """The answerer hears nothing of our CJ and goes on with JM (Neo-Vintage, 2026-12-27: 45 s of it, then NO CARRIER)."""
+
+    def call(self, allow, delay, lost, seconds):
+        """A call whose first ``lost`` CJs do not arrive, to an answerer that waits for CJ however long that takes."""
+        a, b = V8Chain(True, allow=allow), V8Chain(False, allow=allow)
+        to_a, to_b = [0.0] * delay, [0.0] * delay
+        cjs, was = 0, None
+        for _ in range(int(seconds * 50)):
+            if b._v8 is not None:
+                b._v8._cm_absent = 10 ** 9
+            sa, sb = list(a.tx_samples(160)), list(b.tx_samples(160))
+            stage = a._v8._stage if a._v8 is not None else "gone"
+            if stage == "cj_pending" and was != stage:
+                cjs += 1
+            to_b += [0.0] * 160 if stage != "cm" and 0 < cjs <= lost else sa
+            to_a += sb
+            was = stage
+            pa, pb = to_a[:160], to_b[:160]
+            del to_a[:160], to_b[:160]
+            a.feed_pcm(struct.pack("<160h", *[int(max(-32768, min(32767, v))) for v in pa]))
+            b.feed_pcm(struct.pack("<160h", *[int(max(-32768, min(32767, v))) for v in pb]))
+            if a.is_settled() and b.is_settled():
+                break
+        return a, b, sum("our CJ was lost" in str(text) for _, text in a.events)
+
+    def test_a_lost_cj_is_sent_again(self):
+        for allow, kind in ((V8_MOD_V34 | V8_MOD_V22, "v34"), (V8_MOD_V32 | V8_MOD_V22, "v32")):
+            for delay in (40, 2400):
+                with self.subTest(kind=kind, delay=delay):
+                    a, b, again = self.call(allow, delay, 1, 60)
+                    self.assertEqual((a.kind, b.kind, again), (kind, kind, 1), a.events)
+                    self.assertTrue(a.is_settled() and b.is_settled(), (a.events, b.events))
+
+    def test_a_cj_that_arrives_is_not_repeated(self):
+        for allow in (V8_MOD_V34 | V8_MOD_V22, V8_MOD_V32 | V8_MOD_V22, V8_MOD_V22):
+            for delay in (40, 2400, 6000):
+                with self.subTest(allow=allow, delay=delay):
+                    a, _, again = self.call(allow, delay, 0, 15)
+                    self.assertEqual(again, 0, a.events)
+
+    def test_cj_is_sent_for_as_long_as_jm_goes_on(self):
+        a, b, again = self.call(V8_MOD_V34, 40, 5, 60)
+        self.assertEqual((a.kind, b.kind, again), ("v34", "v34", 5), a.events)
+        self.assertEqual(len(a.measurements.report()["responses_ms"]["v8 cm->jm"]), 1)       # one JM was timed
+        self.assertTrue(a.is_settled() and b.is_settled(), (a.events, b.events))
+
+    def test_what_the_dte_sent_goes_out_after_the_second_cj(self):
+        a, n = V8Chain(True, allow=V8_MOD_V34), v8.V8Negotiator(False, modulations=V8_MOD_V34)
+        a.feed_bytes(b"one ")
+        kinds = [a.kind]
+        for _ in range(500):
+            sent = a.tx_samples(160)
+            n._cm_absent = 10 ** 9
+            n.rx(sent if a.kind == "v8" and a._v8._stage == "cm" else [0] * 160)         # its CJ does not arrive
+            a.feed_pcm(struct.pack("<160h", *[int(s) for s in n.tx(160)]))
+            if a.kind != kinds[-1]:
+                kinds.append(a.kind)
+                if a.kind == "v34":
+                    a.feed_bytes(b"two ")
+                else:
+                    break
+        self.assertEqual(kinds, ["v8", "v34", "v8"])
+        self.assertEqual((a.kind, bytes(a._queued)), ("v8", b"one two "), a.events)
+
+    def test_one_long_block_is_heard_from_where_it_counts(self):
+        n = v8.V8Negotiator(True, modulations=V8_MOD_V34)
+        n.result = {"jm_octets": [193, 69, 16, 16]}
+        n.listen_for_jm(7200)
+        self.assertIsNone(n.jm_goes_on([0] * 8000))
+        answerer = v8.V8Negotiator(False, modulations=V8_MOD_V34)
+        answerer._on_cm([193, 69, 16, 16])
+        n.result = dict(answerer.result, jm_octets=[193, 69, 16, 16])
+        n.listen_for_jm(7200)
+        self.assertTrue(n.jm_goes_on(list(answerer.tx(20000))))
+
+
 class LateAnswerToneTests(unittest.TestCase):
     def test_patience_does_not_cut_off_an_answer_tone_already_under_way(self):
         # A Patton 3120 dial-in began ANSam ~5.2 s after the SIP answer (the DCE saw it later still); the
@@ -1222,6 +1386,7 @@ class NoCommonModulationTests(unittest.TestCase):
 
     class _Done:
         status = 2
+        cj_repeats = 0
         def __init__(self, mods): self.result = {'modulations': mods}
         def close(self): pass
 

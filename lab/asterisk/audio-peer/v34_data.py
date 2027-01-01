@@ -18,6 +18,8 @@ from functools import lru_cache
 
 import numpy as np
 
+import dsp_native
+
 # Table 7 / Table 9 style parameters: symbol rate -> (J, P)
 FRAMING = {2400: (7, 12), 2743: (8, 12), 2800: (7, 14), 3000: (7, 15), 3200: (7, 16), 3429: (8, 15)}
 INVERSION = {7: [0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0], 8: [0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0]}
@@ -236,6 +238,12 @@ def subset_label(y: complex) -> int:
     return ((_f(a) ^ _f(b)) << 2) | ((a & 1) << 1) | ((a + b) & 1)
 
 
+def subset_labels(points: np.ndarray) -> np.ndarray:
+    """``subset_label`` of each of ``points``."""
+    a, b = ((np.rint(part).astype(np.int64) - 1) // 2 for part in (points.real, points.imag))
+    return ((((a + 1) >> 1 ^ (b + 1) >> 1) & 1) << 2) | ((a & 1) << 1) | ((a + b) & 1)
+
+
 class ConvEncoder16:
     """16-state systematic feedback encoder of Figure 10 (inputs Y2 and Y1; Y3, Y4 unused)."""
 
@@ -318,11 +326,45 @@ def _round_complex(z: complex, step: float) -> complex:
     return complex(_round_half_to_smaller(z.real, step), _round_half_to_smaller(z.imag, step))
 
 
+@lru_cache(maxsize=64)
+def _native_tables(b, K, q, M, swp, inversion):
+    return dsp_native.load("V34Frames").V34Frames(b, K, q, M, swp, inversion, QUARTER[:(M or 1) << q])
+
+
+def native_frames(mapper):
+    """The compiled mapping frames of a ``DataTx`` or ``DataRx``, or None: V34_NATIVE is not 1, or
+    the precoder is not the standard's three coefficients."""
+    if len(mapper.h) != 3 or dsp_native.module("V34_NATIVE", "V34Frames") is None:
+        return None
+    return _native_tables(mapper.b, mapper.K, mapper.q, mapper.M if mapper.K else 0, tuple(mapper.swp),
+                          tuple(mapper._inv))
+
+
+def _random_bits(random, count: int) -> list[int]:
+    """``count`` times ``random.randrange(2)``: the top two bits of one 32-bit word after another, 2 and 3 thrown away."""
+    bits: list[int] = []
+    while len(bits) < count:
+        words = count - len(bits)                            # never more than are used up: the next call goes on from here
+        drawn = np.frombuffer(random.getrandbits(32 * words).to_bytes(4 * words, "little"), dtype="<u4") >> 30
+        bits += drawn[drawn < 2].tolist()
+    return bits
+
+
+@lru_cache(maxsize=1)
+def _simulated_bits(count: int) -> bytes:
+    """The first ``count`` bits of every power simulation: always the same ones."""
+    import random
+    return bytes(_random_bits(random.Random(1), count))
+
+
+_SIMULATED_BITS = REFERENCE_POWER_ESTIMATE_FRAMES * frame_params(33600, 2400)["N"]        # the longest frame, 0.28 s / 7
+_simulated_bits(_SIMULATED_BITS)                             # at import, like the shell tables: not on live audio
+
+
 class _PowerEstimateAccumulator:
     """Incremental deterministic power simulation, so media code can time-slice it."""
 
     def __init__(self, rate, baud, expanded, h, nonlinear, linear_power, trellis):
-        import random
         t = DataTx.__new__(DataTx)
         t.baud = baud
         self.rate = int(rate)
@@ -340,20 +382,27 @@ class _PowerEstimateAccumulator:
         t.h, t.x_hist = list(h) if h is not None else [0j, 0j, 0j], [0j, 0j, 0j]
         t.nonlinear, t._linear_power = nonlinear, linear_power
         self._tx = t
-        self._random = random.Random(1)
+        self._drawn = 0
         self._acc = 0.0
         self._symbols = 0
 
     def advance(self, frame_budget: int) -> int:
         """Process at most ``frame_budget`` frames; return the number completed."""
-        completed = 0
-        for _ in range(max(0, int(frame_budget))):
-            sy = self._tx.data_frame([
-                self._random.randrange(2) for _ in range(self._fp["N"])])
-            self._acc += sum(abs(v) ** 2 for v in sy)
-            self._symbols += len(sy)
-            completed += 1
-        return completed
+        frames, N = max(0, int(frame_budget)), self._fp["N"]
+        if not frames:
+            return 0
+        first, self._drawn = self._drawn, self._drawn + frames * N
+        bits = _simulated_bits(max(_SIMULATED_BITS, self._drawn))[first:self._drawn]
+        x = np.asarray(self._tx._linear_frames(bits, frames))
+        if self._tx.nonlinear:                                      # as in DataTx.data_frame
+            zeta = 0.3125 * np.abs(x) ** 2 / self._tx._linear_power
+            x = x * (1 + zeta / 6 + zeta * zeta / 120)
+        energy = (np.abs(x) ** 2).tolist()
+        size = len(energy) // frames
+        for first in range(0, len(energy), size):                   # frame by frame: the shipped table has these sums
+            self._acc += sum(energy[first:first + size])
+        self._symbols += len(energy)
+        return frames
 
     @property
     def power(self) -> float:
@@ -549,13 +598,17 @@ class DataTx:
             self.conv.step(TABLE13[s0][s1])
         return out
 
-    def data_frame(self, bits: list[int]) -> list[complex]:
-        """One data frame: exactly ``bits_per_data_frame`` scrambled bits -> P mapping frames of symbols."""
-        out, pos = [], 0
-        for high in self.swp:
-            n = self.b if high else self.b - 1
-            out += self.mapping_frame(bits[pos:pos + n], bool(high))
-            pos += n
+    def data_frame(self, bits: list[int], scale: float = 1.0) -> list[complex]:
+        """One data frame: exactly ``bits_per_data_frame`` scrambled bits -> P mapping frames of symbols, ``scale``
+        times as large."""
+        bits = bits[:self.bits_per_data_frame]
+        out = self._compiled_frames(bits, 1, self._linear_power if self.nonlinear else 0.0, scale)
+        if out is not None:
+            return out
+        out = self._expanded(self._linear_frames(bits, 1))
+        return out if scale == 1.0 else [x * scale for x in out]
+
+    def _expanded(self, out: list[complex]) -> list[complex]:
         if self.nonlinear:
             # V.34 9.7, equations 9-33..35. Precoding history remains x(n);
             # only the transmitted symbols become x'(n). Power normalization
@@ -565,4 +618,27 @@ class DataTx:
                 zeta = 0.3125 * abs(x) ** 2 / self._linear_power
                 expanded.append(x * (1 + zeta / 6 + zeta * zeta / 120))
             return expanded
+        return out
+
+    def _compiled_frames(self, bits, count: int, linear: float = 0.0, scale: float = 1.0) -> list[complex] | None:
+        """``count`` data frames from the compiled mapper, expanded where ``linear`` gives their mean power."""
+        native = native_frames(self)
+        if native is None:
+            return None
+        out, (self.z, delays, self.m4, self.x_hist) = native.send(
+            dsp_native.as_bits(bits), list(self.swp) * count, (self.z, self.conv.d, self.m4, self.x_hist),
+            self.h, 2.0 ** self.w, self.inv_offset, linear, scale)
+        self.conv.d = list(delays)
+        return out
+
+    def _linear_frames(self, bits: list[int], count: int) -> list[complex]:
+        """``count`` data frames, before the expansion of 9.7. The compiled mapper does them in one call."""
+        out = self._compiled_frames(bits, count)
+        if out is not None:
+            return out
+        out, pos = [], 0
+        for high in list(self.swp) * count:
+            n = self.b if high else self.b - 1
+            out += self.mapping_frame(bits[pos:pos + n], bool(high))
+            pos += n
         return out

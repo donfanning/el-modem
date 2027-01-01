@@ -52,6 +52,16 @@ class AnswerRetrainTests(unittest.TestCase):
             self.assertEqual(answerer.stage,'toneA' if retry<2 else 'failed')
         self.assertEqual(answerer._retrain_first_b_retries,2)
 
+    def test_a_tone_that_begins_halfway_two_packets_is_heard_from_there(self):
+        with patch.dict(os.environ,{'V34_CALLER_RETRAIN':'1'}):
+            modem=V34AnswerModem(data_rate=33600,with_v8=False)
+            modem.state='data';modem.answerer.info0c=dict(rate3429=1)
+            noise=np.random.default_rng(1).normal(0,2000,160)
+            modem._watch_for_caller_retrain(np.r_[noise,self.tone()])
+            self.assertEqual(modem._tone_b_run,160)
+            modem._watch_for_caller_retrain(np.r_[self.tone(),noise])
+            self.assertEqual(modem._tone_b_run,0)
+
     def test_request_replaces_only_core_after_consecutive_tone(self):
         with patch.dict(os.environ,{'V34_CALLER_RETRAIN':'1'}):
             modem=V34AnswerModem(data_rate=33600,with_v8=False)

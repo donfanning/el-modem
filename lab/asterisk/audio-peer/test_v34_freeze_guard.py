@@ -331,6 +331,15 @@ class AnswererRetrainTests(unittest.TestCase):
         self.assertTrue(c.answerer_retrain)
         self.assertEqual(sum("initiated a retrain" in t for _, t in c.events), 1)
 
+    def test_tone_a_that_begins_halfway_two_packets_is_heard_from_there(self):
+        c = self.caller()
+        c.rx(np.r_[np.random.default_rng(1).normal(0, 2000, 160), tone_a()])
+        self.assertEqual(c._tone_a_run, 160)
+        for i in range(1, 4):
+            self.assertFalse(c.answerer_retrain)
+            c.rx(tone_a(t0=i * 160))
+        self.assertTrue(c.answerer_retrain)
+
     def test_smartlink_retrain_without_guard_is_recognized_after_80_ms(self):
         c = self.caller()
         for i in range(4):

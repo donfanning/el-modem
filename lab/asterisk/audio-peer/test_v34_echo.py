@@ -1,11 +1,13 @@
 """Far-echo canceller (v34_echo): finds the echo path from our own probe and removes it."""
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 
 import numpy as np
 
 from v34_call import probing_signal
-from v34_echo import FarEchoCanceller
+from v34_echo import FarEchoCanceller, PathLearner
+from v34_rate_live import KnownSignalEcho
 
 FS = 8000
 
@@ -32,7 +34,41 @@ def scenario(delay, thl_db, far_tone_at=None, seed=1, counter_offset=37, data_s=
     return tx, rx, echo, far, 800, 800 + len(l1), probe_end, counter_offset
 
 
+def probed(delay, thl_db, hint_error=0):
+    """A canceller that has heard the echo of our probe, and what to ask it: ``fit_steps``' arguments."""
+    tx, rx, _, _, l1_tx, step_tx, probe_end, off = scenario(delay, thl_db)
+    ec, hint = FarEchoCanceller(), delay + off + hint_error
+    for k in range(0, probe_end + delay + 800, 160):
+        ec.push_tx(tx[k:k + 160])
+        ec.process(rx[k:k + 160], k + off)
+    return ec, (step_tx + hint - 800 - 1280, probe_end + delay + off, hint - 800, hint + 800, (l1_tx, probe_end), step_tx)
+
+
 class FarEchoCancellerTests(unittest.TestCase):
+    def test_looking_for_a_path_changes_nothing_until_it_is_taken(self):
+        ec, asked = probed(2963, 20)
+        ec.w[7], ec.d0, ec.enabled, ec.reach = .5, 1234, True, 40                      # from a training before
+        before = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in vars(ec).items()}
+        steps = ec.fit_steps(*asked)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as end:
+                fit = end.value
+                break
+        for name, value in vars(ec).items():
+            np.testing.assert_array_equal(value, before[name], name)
+        n0, n1 = 6000, 9000
+        ahead = ec.residual(n0, n1, fit)
+        info = ec.take(fit)
+        self.assertTrue(info['enabled'] and ec.enabled and ec.reach is None)
+        np.testing.assert_array_equal(ec.residual(n0, n1), ahead)
+        other, _ = probed(2963, 20)
+        self.assertEqual(other.train(*asked), info)
+        np.testing.assert_array_equal(other.w, ec.w)
+        self.assertEqual((other.d0, other.learner.first, other.learner.count), (ec.d0, ec.learner.first, ec.learner.count))
+        self.assertEqual(info['path_peak'], 2963 + 37 + 2)
+
     def run_case(self, delay, thl_db, far_tone_at=None, hint_error=120):
         tx, rx, echo, far, l1_tx, step_tx, probe_end, off = scenario(delay, thl_db, far_tone_at)
         ec = FarEchoCanceller()
@@ -375,6 +411,154 @@ class FarEchoCancellerTests(unittest.TestCase):
                 self.assertEqual(ec.enabled, count is None, info)
                 if count is None:
                     self.assertLessEqual(abs(info["path_peak"] - 3013), 2, info)
+
+
+class PathLearnerTests(unittest.TestCase):
+    """The echo that the probe did not show, learned from the error of decided symbols (KEEP BBS, 2026-12-30)."""
+    FC, BAUD, OFFSET = 1959.18, 24000 / 7, 500
+
+    @staticmethod
+    def tail(level, seed=3, n=420):
+        """A long path with its peak at 2100 Hz, that returns ``level`` of our power."""
+        rng, k = np.random.default_rng(seed), np.arange(n)
+        h = rng.normal(size=n) * np.exp(-abs(k - 90) / 70) * np.cos(2 * np.pi * 2100 * k / FS)
+        return h * np.sqrt(level / np.sum(h ** 2))
+
+    def run_line(self, seconds, echo, trained=None, sent=None, noise=20.0, search=(2000, 3600), seed=1):
+        """What a receiver with a flat equalizer hands on when ``echo(n)`` is what is left on the line at sample n, as
+        long as the canceller does not take it out. Returns the canceller, and the error's power at the end over the
+        noise's share of it."""
+        rng = np.random.default_rng(seed)
+        ec = FarEchoCanceller()
+        ec.learner = PathLearner(search[0], search[1] - search[0])
+        if trained is not None:
+            ec.d0, taps = trained
+            ec.w, ec.L, ec.enabled = taps.copy(), len(taps), True
+        n = int(seconds * FS)
+        tx_ = 1000 * rng.normal(size=n) if sent is None else sent
+        hiss = noise * rng.normal(size=n)
+        rx = echo(tx_) + hiss
+        ec.push_tx(tx_)
+        offs = np.arange(-20, 21) * (FS / self.BAUD / 2)
+        R = SimpleNamespace(lag=0., LEAD=0, delay=0, spl=FS / self.BAUD, fc=self.FC, baud=self.BAUD)
+        h = np.hanning(43)[1:-1] * np.sinc(np.arange(-20, 21) / 2) + 0j
+        eq = SimpleNamespace(R=R, k=20, dt=0., phase=0., h=h / np.sum(abs(h)), _offs=offs)
+        tap = KnownSignalEcho(ec, eq, 0)
+        grid = np.arange(n)
+        turn = np.exp(-2j * np.pi * self.FC * grid / FS)
+        clean, done, left = np.zeros(n), 0, []
+        while True:
+            at = R.lag + (eq.k + np.arange(128)) * R.spl
+            need = int(at[-1] + offs[-1]) + 2
+            if need >= n:
+                break
+            ec._rx.append(rx[ec._rx.end:need])
+            old = done
+            clean[old:need] = rx[old:need] - (ec.estimate(old, need - old, ec.d0) if ec.enabled else 0)
+            done = need
+            p = at[:, None] + offs
+            i = np.floor(p).astype(int)
+            y, floor = (((1 - (p - i)) * (x * turn)[i] + (p - i) * (x * turn)[i + 1]) @ eq.h for x in (clean, hiss))
+            left.append(np.mean(abs(y) ** 2) / np.mean(abs(floor) ** 2))
+            for error in y:
+                tap.before()
+                tap.after(error)
+                eq.k += 1
+        return ec, np.mean(left[-20:])
+
+    @staticmethod
+    def through(path, at):
+        return lambda sent: np.r_[np.zeros(at), np.convolve(sent, path)[:len(sent) - at]]
+
+    def test_learns_an_echo_the_probe_did_not_show(self):
+        ec, left = self.run_line(8, self.through(self.tail(.01), 2400))
+        self.assertTrue(ec.enabled)
+        self.assertLess(left, 1.3)                                  # it was 26
+        self.assertLess(abs(ec.d0 + np.argmax(abs(ec.w)) - 2400 - np.argmax(abs(self.tail(1)))), 2)
+
+    def test_adds_what_is_missing_to_a_trained_path(self):
+        near = np.zeros(42)
+        near[[8, 11, 15]] = .3, -.2, .1
+        both = np.zeros(420)
+        both[:42] = near
+        both += self.tail(.01)
+        ec, left = self.run_line(8, self.through(both, 2400), trained=(2400, near))
+        self.assertLess(left, 1.3)
+        self.assertGreater(ec.L, 200)
+        self.assertLess(ec.reach, 60)                               # a move by more than the near path is still a move
+
+    def test_learns_nothing_where_there_is_none(self):
+        for seed in range(4):
+            ec, _ = self.run_line(12, lambda sent: 0 * sent, seed=seed)
+            self.assertFalse(ec.enabled)
+
+    def test_it_listens_less_once_it_has_found_none_and_finds_one_that_comes_later(self):
+        for appears in (None, 22):
+            def echo(sent):
+                out = self.through(self.tail(.01), 2400)(sent)
+                out[:int((appears or 999) * FS)] = 0
+                return out
+            with self.subTest(appears=appears), mock.patch.object(PathLearner, "add", autospec=True,
+                                                                  side_effect=PathLearner.add) as heard:
+                ec, left = self.run_line(30, echo)
+                if appears is None:
+                    self.assertFalse(ec.enabled)
+                    self.assertLess(heard.call_count, 256 + 1.1 * (30 * self.BAUD / 128 - 256) / 4)
+                else:
+                    self.assertTrue(ec.enabled)
+                    self.assertLess(left, 1.3)
+
+    def test_learns_nothing_from_a_tone_or_silence(self):
+        tone = 1000 * np.cos(2 * np.pi * 1800 * np.arange(6 * FS) / FS)
+        for sent in (tone, 0 * tone):
+            ec, _ = self.run_line(6, self.through(self.tail(.01), 2400), sent=sent)
+            self.assertFalse(ec.enabled)
+
+    def test_it_looks_where_the_probe_was_looked_for_and_goes_with_the_echo(self):
+        place = FarEchoCancellerTests().place
+        for error in (-900, 0, 900):                    # the search goes on past either end of 1600 delays
+            with self.subTest(error=error):
+                ec, info, peak = place(error, noise=10)
+                first, count = ec.learner.first, ec.learner.count
+                self.assertLessEqual(first, info["searched"][0] - ec.pre)
+                self.assertGreaterEqual(first + count, info["searched"][1] + ec.taps)
+                self.assertTrue(first < peak < first + count)
+                ec.follow(560, "test")
+                self.assertEqual((ec.learner.first, ec.learner.count), (first + 560, count))
+        ec._search_from(1000, 8000, 1100)                                           # more than it can take
+        self.assertEqual((ec.learner.first, ec.learner.count), (1000 - ec.pre, PathLearner.MOST))
+        ec._search_from(1000, 8000, 7900)
+        self.assertEqual(ec.learner.first + ec.learner.count, 8000 + ec.taps)
+
+    def test_a_retrain_starts_from_paths_of_the_usual_length(self):
+        ec, info, peak = FarEchoCancellerTests().place(0)
+        ec.w, ec.L, ec.reach = np.ones(500), 500, 80                                # learned meanwhile
+        tx, rx, _, _, l1, step, end, off = scenario(2963, 20)
+        hint = 2963 + off
+        again = ec.train(step + hint - 2080, end + hint - 400, hint - 800, hint + 800, tx_span=(l1, end), event_tx=step)
+        self.assertEqual((ec.L, len(ec.w), ec.reach), (ec.taps, ec.taps, None))
+        self.assertTrue(ec.enabled, again)
+        self.assertLessEqual(abs(again["path_peak"] - peak), 2, again)
+
+    def test_an_echo_that_moved_is_left_to_the_trackers_first(self):
+        # Magnum, 2026-12-29: the echo moved by 32 samples, less than the path is long. A path learned from both sides
+        # of the move was put in just before the tracker found it, and the next B1 failed.
+        near = np.zeros(60)
+        near[[8, 11, 15, 40]] = .06, -.04, .02, .01
+        ec = FarEchoCanceller()
+        ec.learner = learner = PathLearner(2000, 1600)
+        ec.d0, ec.w, ec.L, ec.enabled = 2400, near.copy(), 60, True
+        ec.push_tx(np.random.default_rng(1).normal(size=8000))
+        moved = np.zeros(120)
+        moved[:60] -= .4 * near
+        moved[32:92] += .4 * near
+        learner.add = lambda *_: (2400, moved.copy())
+        self.assertFalse(ec.learn(np.ones(600), 5000, 1., 128, None))
+        np.testing.assert_array_equal(ec.w, near)
+        self.assertTrue(learner.doubted)
+        self.assertTrue(ec.learn(np.ones(600), 5000, 1., 128, None))   # seen again in new evidence: no move, then
+        np.testing.assert_allclose(ec.w[:120], np.r_[near, np.zeros(60)] + moved)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -164,7 +164,13 @@ class V90AnalogueDownstreamPhase3Receiver:
         self._events = []
         dil_bytes = bytearray()
         phase4_bytes = bytearray()
-        for offset, raw in enumerate(codewords):
+        if self.state == self.PHASE3_DONE:                  # for the rest of the call
+            phase4_bytes += codewords
+            codewords = phase4_bytes
+            unread = ()
+        else:
+            unread = codewords
+        for offset, raw in enumerate(unread):
             sample = start + offset
             octet = int(raw)
             if self.state == self.PHASE3_DONE:

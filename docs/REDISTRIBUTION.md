@@ -14,12 +14,12 @@ the cached original Fisher files or that the re-expression was clean-room.
 | Original modem/TUI/SIP code | Application | AGPL-3.0-or-later; owner provenance review completed 2026-12-15 |
 | CPython | Bundled interpreter | PSF license and included notices; inspect actual build |
 | NumPy | DSP dependency | BSD notices and licenses of included numerical libraries |
-| Numba / llvmlite / LLVM | Optional compiled DSP | Review pinned package license files and bundled LLVM notices |
+| Numba / llvmlite / LLVM | Optional compiled DSP, in the downloads through 1.1.0; later builds leave it out and use it for development and tests only | Review pinned package license files and bundled LLVM notices for every release that contains it |
 | Textual / Rich and dependencies | TUI | MIT and each actual transitive dependency's notices |
 | tomlkit | Configuration file (`el-modem.toml`) reading and comment-preserving writing | MIT; retain the license file |
 | PyInstaller | Executable builder/bootloader | GPL exception permits applications under other licenses; retain required notices |
 | Windows UMDF2 source overlay and reconstruction helper | Separate virtual COM driver | MS-PL; pinned Microsoft baseline and original notices retained; no binary, certificate or private key included |
-| serialsim patch | Separate Linux driver prerequisite | GPL-2.0-or-later; retain driver provenance and source |
+| serialsim (Corey Minyard) and our patches | Separate Linux driver package, `el-modem-serial-dkms` | GPL-2.0-or-later; the package is the complete patched source with licence, revision and patches |
 | SpanDSP / minimodem | Optional independent lab references | Excluded from this preview; separate upstream repositories |
 | Smart Link modem blob | Independent lab peer | Excluded; do not redistribute |
 | Third-party audio and derived fixtures | Private regression corpus | Excluded pending explicit redistribution rights |
@@ -34,6 +34,17 @@ Primary references:
 - [tomlkit license](https://github.com/python-poetry/tomlkit/blob/master/LICENSE)
 - [Python license](https://docs.python.org/3/license.html)
 - [NumPy license](https://github.com/numpy/numpy/blob/main/LICENSE.txt)
+
+## Release 1.1.0
+
+The [1.1.0 release](https://github.com/donfanning/el-modem/releases/tag/v1.1.0) supplies a
+[notice supplement](https://github.com/donfanning/el-modem/releases/download/v1.1.0/el-modem-1.1.0-notice-supplement.zip)
+and a [source supplement](https://github.com/donfanning/el-modem/releases/download/v1.1.0/el-modem-1.1.0-source-supplement.tar.gz)
+alongside the binaries. The application source and build scripts for those binaries are at
+[the release source revision](https://github.com/donfanning/el-modem/tree/41ee0be80f9e2f6b7b89ebd1d2deae96a1514c5a)
+(tag `v1.1.0`). Corrections on the main branch do not change the source embedded in those bytes.
+The 1.1.0 executables embed CPython 3.11.13 on Linux (built on AlmaLinux 8) and 3.11.9 on Windows and macOS.
+The virtual COM driver installer attached to 1.1.0 is the 1.0.0 one, unchanged.
 
 ## Release 1.0.1
 

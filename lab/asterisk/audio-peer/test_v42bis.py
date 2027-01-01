@@ -6,6 +6,7 @@ import random
 import unittest
 from unittest.mock import patch
 
+import dsp_native
 import v42bis as bis
 
 TEXT = (b"The quick brown fox jumps over the lazy dog. " * 30 + b"pack my box with five dozen liquor jugs. " * 20)
@@ -301,6 +302,85 @@ class InteropTests(unittest.TestCase):
         for offset in range(0, len(data), 251):
             received += dec.decompress(ref.compress(data[offset:offset + 251]))
         self.assertEqual(bytes(received), data)
+
+
+@unittest.skipUnless(dsp_native.load("V42bisEncoder"), "the compiled module is not installed")
+class CompiledTests(unittest.TestCase):
+    """The compiled halves give octet for octet what the Python ones do."""
+    def test_sizes_that_cannot_be(self):
+        import el_modem_dsp
+        for half in (el_modem_dsp.V42bisEncoder, el_modem_dsp.V42bisDecoder):
+            for sizes in ((258, 6), (70000, 6), (512, 5), (512, 251)):
+                self.assertRaises(ValueError, half, *sizes)
+
+    def pair(self, make, *sizes):
+        with patch.dict(os.environ, V42_NATIVE="0"):
+            plain = make(*sizes)
+        with patch.dict(os.environ, V42_NATIVE="1"):
+            compiled = make(*sizes)
+        self.assertIsNot(type(plain), type(compiled))
+        return plain, compiled
+
+    @staticmethod
+    def data(rnd):
+        kind, size = rnd.randrange(5), rnd.randrange(1, 900)
+        if kind == 0:
+            return rnd.randbytes(size)
+        if kind == 1:
+            return bytes(rnd.choice((0, 51, 102, 153, 204, 255)) for _ in range(size))
+        if kind == 2:
+            return bytes([rnd.randrange(256)]) * size
+        start = rnd.randrange(len(TEXT) // 2)
+        return b"".join(word + b" " for word in rnd.sample(TEXT[start:start + size].split(), k=len(TEXT[start:start + size].split())))
+
+    def test_both_ways(self):
+        for seed in range(60):
+            rnd = random.Random(seed)
+            sizes = rnd.choice((512, 513, 1000, 1024, 2048, 4096)), rnd.choice((6, 8, 32, 250))
+            encoders, decoders = self.pair(bis.encoder, *sizes), self.pair(bis.decoder, *sizes)
+            sent, got = bytearray(), bytearray()
+            for _ in range(30):
+                data, what = self.data(rnd), rnd.random()
+                sent += data
+                wire, other = (e.compress(data) + (e.flush() if what < .6 else b"") for e in encoders)
+                self.assertEqual(wire, other, (seed, sizes))
+                if what > .97:
+                    wire += encoders[0].flush() + encoders[0].request_reset()
+                    self.assertEqual(wire, other + encoders[1].flush() + encoders[1].request_reset())
+                out, other = (d.decompress(wire) for d in decoders)
+                self.assertEqual(out, other, (seed, sizes))
+                got += out
+                for one, two in (encoders, decoders):
+                    self.assertEqual((one.compressed, one.escape, one.c1), (two.compressed, two.escape, two.c1))
+            got += decoders[1].decompress(encoders[1].flush())
+            self.assertEqual(got, sent, (seed, sizes))
+            for one in (*encoders, *decoders):
+                one.init()
+            self.assertEqual(*(e.compress(TEXT) + e.flush() for e in encoders))
+
+    def test_a_stream_that_is_not_ours(self):
+        refused = 0
+        for seed in range(400):
+            rnd = random.Random(seed)
+            sizes = rnd.choice((512, 1000, 1024, 2048)), rnd.choice((6, 32))
+            decoders = self.pair(bis.decoder, *sizes)
+            with patch.dict(os.environ, V42_NATIVE="0"):
+                encoder = bis.encoder(*sizes)
+            for _ in range(60):
+                wire = bytearray(encoder.compress(self.data(rnd)) + encoder.flush())
+                if rnd.random() < .1 and wire:
+                    wire[rnd.randrange(len(wire))] ^= 1 << rnd.randrange(8)
+                said = []
+                for decoder in decoders:
+                    try:
+                        said.append(decoder.decompress(bytes(wire)))
+                    except bis.V42bisError as error:
+                        said.append(str(error))
+                self.assertEqual(*said)
+                if type(said[0]) is str:
+                    refused += 1
+                    break
+        self.assertGreater(refused, 100)
 
 
 if __name__ == "__main__":

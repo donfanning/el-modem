@@ -46,6 +46,9 @@ def clear_stale_serial_link(directory):
     link.unlink()
     try:(Path(directory)/'worker.pid').unlink()
     except OSError:pass
+# Port types a terminal program reaches over TCP: serial_host and serial_port say where.
+NETWORK_PORTS=('tcp','rfc2217')
+
 @dataclass
 class ModemSpec:
     id: str
@@ -56,6 +59,7 @@ class ModemSpec:
     media_port: int = 16000
     serial: str = field(default_factory=default_backend)
     serial_port: int = 9100
+    serial_host: str = '127.0.0.1'
     serial_device: str = ''
     serial_baud: int = 115200
     enabled: bool = True
@@ -64,7 +68,7 @@ class ModemSpec:
         import re
         if not re.fullmatch(r'modem-[1-9][0-9]*',self.id): raise ValueError('invalid modem ID')
         if not self.name or len(self.name)>80 or any(ord(c)<32 for c in self.name): raise ValueError('invalid modem name')
-        if self.serial not in ('driver','pty','tcp','com','pipe','device'): raise ValueError('unknown serial backend')
+        if self.serial not in ('driver','pty','com','pipe','device')+NETWORK_PORTS: raise ValueError('unknown serial backend')
         if self.serial=='device':
             if os.name!='posix': raise ValueError('native serial-device backend requires Linux or macOS')
             from modem_serial_device import normalize_device, SUPPORTED_BAUDS
@@ -90,7 +94,11 @@ class ModemSpec:
                 raise ValueError('invalid serial baud (expected %d..%d)' % (BAUD_MINIMUM, BAUD_MAXIMUM))
         for value in (self.sip_port,self.media_port,self.serial_port):
             if isinstance(value,bool) or not isinstance(value,int) or not 1<=value<=65535: raise ValueError('invalid port')
-        for host in (self.sip_host,self.media_host): socket.inet_aton(host)
+        for host in (self.sip_host,self.media_host,self.serial_host): socket.inet_aton(host)
+        if self.serial=='rfc2217':
+            from serial_port import TcpSerial
+            if isinstance(self.serial_baud,bool) or self.serial_baud not in TcpSerial._DTE_BAUD_RATES:
+                raise ValueError('unsupported port speed')
         return self
 
 class Supervisor:
@@ -106,7 +114,7 @@ class Supervisor:
         # Live reload (S2c): the file's revision, when it changed, what each worker was last told, and modems whose
         # own settings (ports, name) changed while running.
         self.revision='';self.revision_since=0.;self._watch_key=None;self._watch_next=0.
-        self._told={};self.restart_needed=set()
+        self._told={};self.restart_needed=set();self._shown_names={}
         self.specs=[]; self.workers={}; self.states={}; self.responses={}; self.events=[]; self.sequence=0; self.started=set()
         # What the dashboard shows besides live state: an event feed across every modem (wall time, modem id, text),
         # and each modem's finished calls, newest last, also kept in instances/<id>/calls.jsonl across restarts.
@@ -129,12 +137,16 @@ class Supervisor:
         specs,removed=[],set()
         for modem in config.modems:
             if modem.removed:removed.add(modem.id);continue
-            values=config_file.modem_spec_values(modem)
-            values.setdefault('name',f"Modem {modem.id.split('-')[1]}")
-            try:specs.append(ModemSpec(**values).validate())
-            except (TypeError,ValueError) as exc:
-                raise ValueError(f'{modem.id} in {self.toml.name}: {exc}; fix it with el-modem setup') from None
+            specs.append(self._spec_of(modem))
         return specs,removed,config.display
+    def _spec_of(self, modem):
+        """One modem block as a ModemSpec; what it does not name is at ModemSpec's default."""
+        import config_file
+        values=config_file.modem_spec_values(modem)
+        values.setdefault('name',f"Modem {modem.id.split('-')[1]}")
+        try:return ModemSpec(**values).validate()
+        except (TypeError,ValueError) as exc:
+            raise ValueError(f'{modem.id} in {self.toml.name}: {exc}; fix it with el-modem setup') from None
     def _load_toml(self):
         import config_file
         self.revision=config_file.revision(self.toml.read_bytes())
@@ -161,23 +173,22 @@ class Supervisor:
                 if display.get(name)!=value:display[name]=value
             if 'modem' not in doc:doc['modem']=tomlkit.aot()
             blocks={b.get('id'):b for b in doc['modem']}
+            in_file={m.id:m for m in config_file.parse(tomlkit.dumps(doc))[0].modems}
             for spec in self.specs:
                 block=blocks.get(spec.id)
                 if block is None:
                     block=tomlkit.table();block['id']=spec.id;doc['modem'].append(block)
                     blocks[spec.id]=block=doc['modem'][-1]
-                flat=config_file.flatten({k:v for k,v in block.items()
-                                          if k not in config_file.MODEM_META+config_file.MODEM_TABLES})
-                theirs={k:flat[k] for k in config_file.SPEC_KEYS if k in flat}
-                theirs['enabled']=bool(block.get('enabled',True))
+                theirs=self._spec_fields(self._spec_of(in_file[spec.id])) if spec.id in in_file else {}
                 result,conflicts=TomlNvram.merge(self._spec_base.get(spec.id,{}),self._spec_fields(spec),theirs)
                 if conflicts:raise ValueError(f'{spec.id}: {", ".join(conflicts)} changed elsewhere; reload first')
                 for name in config_file.SPEC_KEYS:
-                    if name in result and flat.get(name)!=result[name]:config_file.set_nested(block,name,result[name])
+                    if name in result and (name not in theirs or theirs[name]!=result[name]):
+                        config_file.set_nested(block,name,result[name])
                 if result.get('enabled',True):block.pop('enabled',None)
                 else:block['enabled']=False
                 block.pop('removed',None)
-                written[spec.id]=result
+                written[spec.id]=self._spec_fields(spec)      # what we have, so the next save keeps theirs as well
             for ident,block in blocks.items():
                 if ident not in {s.id for s in self.specs}:
                     block['removed']=True        # kept for recovery; the id is never reused
@@ -265,7 +276,7 @@ class Supervisor:
         if last and last.get('wall') is not None:
             self.calls(ident)
             self._record_call(ident,last)
-    BOOT = {'instance.name':'name','serial.backend':'serial','serial.tcp_port':'serial_port',
+    BOOT = {'instance.name':'name','serial.backend':'serial','serial.tcp_port':'serial_port','serial.tcp_host':'serial_host',
             'serial.device':'serial_device','serial.baud':'serial_baud',
             'sip.bind_host':'sip_host','sip.bind_port':'sip_port','sip.media_host':'media_host','sip.media_port':'media_port'}
     def effective(self, spec):
@@ -283,6 +294,20 @@ class Supervisor:
             for name,key in self.BOOT.items():
                 if name in saved: changes[key]=int(saved[name]) if key.endswith(('port','baud')) else saved[name]
         return replace(spec,**changes).validate()
+    def shown_name(self, spec):
+        """effective(spec).name for the dashboard, which asks ten times a second: what it comes from is read again
+        only when the file is another one. Reading el-modem.toml each time was a third of what the dashboard cost.
+        A file that cannot be read is tried again each time."""
+        source=self.toml if self.mode=='toml' else self.root/spec.id/'profiles.json'
+        try:
+            st=source.stat();seen=(st.st_ino,st.st_mtime_ns,st.st_ctime_ns,st.st_size,spec.name)
+        except OSError:seen=(None,spec.name)
+        known=self._shown_names.get(spec.id)
+        if known is None or known[0]!=seen:
+            try:name=self.effective(spec).name
+            except (ValueError,OSError,TypeError):return spec.name
+            known=self._shown_names[spec.id]=(seen,name)
+        return known[1]
     def configure(self, spec, changes):
         from dataclasses import replace
         if self.mode=='toml':
@@ -323,7 +348,7 @@ class Supervisor:
             for host,port in ((spec.sip_host,spec.sip_port),(spec.media_host,spec.media_port)):
                 if (host,port) in ports: raise ValueError('colliding SIP/RTP ports')
                 ports.add((host,port))
-            if spec.serial=='tcp':
+            if spec.serial in NETWORK_PORTS:
                 key=('tcp',spec.serial_port)
                 if key in ports: raise ValueError('colliding serial ports')
                 ports.add(key)
@@ -407,15 +432,16 @@ class Supervisor:
         """A dashboard preference (not a modem setting), kept in the same file as the modems."""
         if value not in self.DISPLAY_CHOICES.get(name,()):raise ValueError(f'{name} must be one of {self.DISPLAY_CHOICES.get(name)}')
         self.display[name]=value;self.save()
-    def _bindable(self, port, stream):
+    def _bindable(self, port, stream, host=None):
         """True when the OS will actually let us bind this TCP/UDP port.
 
         Windows reserves whole ranges (Hyper-V/WSL NAT, virtual adapters,
         exclusive-address holders) and refuses those binds with WSAEACCES
         (10013) rather than address-in-use. That error is invisible to a
-        collision check, so the choice has to be probed.
+        collision check, so the choice has to be probed. ``host`` is where a
+        serial listener will bind; free on another address is no use to it.
         """
-        for addr in ('127.0.0.1','0.0.0.0'):
+        for addr in ((host,) if host else ('127.0.0.1','0.0.0.0')):
             probe=socket.socket(socket.AF_INET,socket.SOCK_STREAM if stream else socket.SOCK_DGRAM)
             try:
                 # Probe the way the TCP serial listener binds (serial_port.py).
@@ -444,13 +470,13 @@ class Supervisor:
             try: spec=self.effective(row)
             except (ValueError,TypeError,OSError): spec=row
             if stream:
-                if row.id!=skip_ident and spec.serial=='tcp': reserved.add(spec.serial_port)
+                if row.id!=skip_ident and spec.serial in NETWORK_PORTS: reserved.add(spec.serial_port)
             elif row.id==skip_ident:
                 reserved.add(spec.sip_port)
             else:
                 reserved.update((spec.sip_port,spec.media_port))
         return reserved
-    def _pick_port(self, base, step, number, stream, kind, exclude=()):
+    def _pick_port(self, base, step, number, stream, kind, exclude=(), host=None):
         """Walk the documented ladder from its default until the OS allows a bind.
 
         Keeps the published defaults wherever they are free, and only moves on
@@ -462,13 +488,13 @@ class Supervisor:
         ceiling=base+step*64
         excluded=set(exclude)
         for port in range(base+number*step,ceiling,step):
-            if port not in excluded and self._bindable(port,stream): return port
+            if port not in excluded and self._bindable(port,stream,host): return port
         # Whole ladder refused. Let the OS hand out a free high port rather
         # than refusing to start; the chosen port is recorded in the config.
         for _ in range(128):
             probe=socket.socket(socket.AF_INET,socket.SOCK_STREAM if stream else socket.SOCK_DGRAM)
             try:
-                probe.bind(('',0)); port=probe.getsockname()[1]
+                probe.bind((host or '',0)); port=probe.getsockname()[1]
                 if port not in excluded: return port
             finally:
                 probe.close()
@@ -493,7 +519,7 @@ class Supervisor:
         # Probe each port so a host with reserved ranges still starts. Only the
         # serial and media ports need this: SIP uses 5060+2n, which stays clear.
         media_port=self._pick_port(15996,4,number,False,'media',self._configured_ports(False))
-        serial_port=self._pick_port(9099,1,number,True,'serial',self._configured_ports(True)) if serial=='tcp' else 9099+number
+        serial_port=self._pick_port(9099,1,number,True,'serial',self._configured_ports(True)) if serial in NETWORK_PORTS else 9099+number
         spec=ModemSpec(f'modem-{number}',name or f'Modem {number}',sip_port=5060+number*2,
                        media_port=media_port,serial_port=serial_port,serial=serial,
                        serial_device=str(device or '').strip(),serial_baud=baud).validate()
@@ -558,9 +584,10 @@ class Supervisor:
         digits=''.join(c for c in spec.id if c.isdigit())
         if not digits: return spec
         number=int(digits); changes={}
-        if spec.serial=='tcp' and not self._bindable(spec.serial_port,True):
+        if spec.serial in NETWORK_PORTS:self._check_serial_host(spec)
+        if spec.serial in NETWORK_PORTS and not self._bindable(spec.serial_port,True,spec.serial_host):
             changes['serial_port']=self._pick_port(9099,1,number,True,'serial',
-                self._configured_ports(True,skip_ident=ident))
+                self._configured_ports(True,skip_ident=ident),spec.serial_host)
         if not self._bindable(spec.media_port,False):
             changes['media_port']=self._pick_port(15996,4,number,False,'media',
                 self._configured_ports(False,skip_ident=ident))
@@ -571,6 +598,18 @@ class Supervisor:
             self.configure(stored,changes)
             spec=self.effective(next(s for s in self.specs if s.id==ident))
         return spec
+    @staticmethod
+    def _check_serial_host(spec):
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
+            try: probe.bind((spec.serial_host,0))
+            except OSError as exc:
+                raise ValueError(f'serial.tcp_host {spec.serial_host} is not an address of this machine ({exc}); '
+                                 '127.0.0.1 is this computer only, 0.0.0.0 every network') from exc
+    @staticmethod
+    def open_port_warning(spec):
+        """What to tell the user about a serial port that other computers can reach, or None."""
+        from serial_port import open_port_warning
+        return open_port_warning(spec.serial_host,spec.serial_port) if spec.serial in NETWORK_PORTS else None
     def start(self, ident):
         if ident in self.workers: raise ValueError('modem is already running')
         self.restart_needed.discard(ident); self._told.pop(ident,None)
@@ -580,8 +619,9 @@ class Supervisor:
         # A missing driver is checked first: it is the cause a first run needs to see,
         # and a busy SIP or media port must not hide it.
         if spec.serial=='driver' and not modem_serial.driver_available():
-            raise ValueError('the Linux serial driver is not available here (the serialsim prerequisite is missing or not '
-                             'accessible). Use TCP or PTY instead: choose Port type tcp or pty in `el-modem setup`, '
+            why,remedy=modem_serial.driver_problem()
+            raise ValueError(f'the Linux serial driver is not available here: {why}. {remedy}. Or use TCP or PTY: '
+                             'choose Port type tcp or pty in `el-modem setup`, '
                              'or on a new configuration start `el-modem --serial-backend tcp`')
         directory=self.root/ident
         directory.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -601,6 +641,9 @@ class Supervisor:
                                  'sip.server instead.'%(field,host,port,exc)) from exc
             finally:
                 probe.close()
+        if spec.serial in NETWORK_PORTS:
+            warning=self.open_port_warning(spec)
+            if warning:self.note(ident,warning,'fail')
         if spec.serial=='com':
             if sys.platform!='win32':
                 raise ValueError('COM serial backend requires Windows; choose PTY/TCP')

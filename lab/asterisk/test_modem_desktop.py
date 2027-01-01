@@ -118,6 +118,36 @@ class WorkerEnvironmentTests(unittest.TestCase):
             'EL_MODEM_RECORDING':'0','EL_MODEM_RECORDING_SECONDS':'30',
             'V34_GAP_FEEDBACK':'observe','V34_NATIVE_FEEDBACK':'1',
             'V34_SYMBOL_INTERP_NATIVE':'1'})
+    def test_compiled_signal_processing_is_on_unless_the_modem_says_no(self):
+        from el_modem import worker_runtime_environment
+        from native_runtime import COMPILED_MODES
+        for settings,want in (({},'1'),({'dsp.compiled':'1'},'1'),({'dsp.compiled':'0'},'0'),({'dsp.compiled':0},'0')):
+            with self.subTest(settings=settings):
+                result=worker_runtime_environment({'V34_NATIVE':'5','V32_NATIVE':'5'},settings)
+                self.assertEqual({result[name] for name in COMPILED_MODES},{want})
+        from el_modem import use_compiled_modes
+        for environ,want in (({},'1'),({'EL_MODEM_COMPILED':'0'},'0')):          # flags on the command line: this process
+            with patch.dict(os.environ,environ,clear=True):
+                use_compiled_modes();self.assertEqual({os.environ[name] for name in COMPILED_MODES},{want})
+        with patch.dict(os.environ,{'V34_NATIVE':'0'},clear=True):
+            use_compiled_modes();self.assertEqual((os.environ['V34_NATIVE'],os.environ['V32_NATIVE']),('0','1'))
+        import re
+        from pathlib import Path
+        used={name for path in Path(__file__).parent.glob('**/*.py') if not path.name.startswith('test_')
+              for name in re.findall(r"""module\(["'](\w+)["']""",path.read_text(encoding='utf-8'))}
+        self.assertEqual(used,set(COMPILED_MODES))
+    def test_setup_shows_the_factory_settings_a_modem_has(self):
+        import config_schema
+        import el_modem
+        import modem_setup
+        table=config_schema.keys()
+        names=[n for n,k in table.items() if k.scope=='defaults' and n not in config_schema.modem_settings.ENV]
+        with patch.dict(os.environ,el_modem.worker_runtime_environment({})):
+            modem=AtDce();expected={n:config_schema.read(modem,n,table) for n in names}
+        with patch.dict(os.environ),patch.dict(modem_setup._FACTORY,clear=True):
+            el_modem.use_factory_settings()
+            self.assertEqual({n:modem_setup.factory_value(n,table,'tcp') for n in names},expected)
+            self.assertEqual(modem_setup.factory_value('modem.ifc',table,'driver'),'2,2')
 
 class SupervisorTests(unittest.TestCase):
     @unittest.skipUnless(os.name=='posix','POSIX serial backend only')
@@ -223,6 +253,20 @@ class SupervisorTests(unittest.TestCase):
             reloaded=Supervisor(path)
             self.assertEqual(reloaded.effective(reloaded.specs[0]).serial_port,chosen.serial_port)
     @unittest.skipIf(os.name=='nt','TIME_WAIT does not block binds on Windows')
+    @unittest.skipUnless(sys.platform.startswith('linux'),'needs a second loopback address')
+    def test_serial_port_is_probed_where_it_will_listen(self):
+        with tempfile.TemporaryDirectory() as root,socket.socket() as taken:
+            taken.bind(('127.0.0.2',0));taken.listen(1);port=taken.getsockname()[1]
+            s=Supervisor(root+'/config.json');s.add(serial='rfc2217')
+            s.configure(s.specs[0],{'serial_port':port})
+            self.assertEqual(s._refresh_ports_for_start('modem-1').serial_port,port)       # free on 127.0.0.1
+            self.assertIsNone(s.open_port_warning(s.specs[0]))
+            s.configure(s.specs[0],{'serial_host':'127.0.0.2'})
+            self.assertNotEqual(s._refresh_ports_for_start('modem-1').serial_port,port)
+            s.configure(s.specs[0],{'serial_host':'0.0.0.0'})
+            self.assertIn('without a password',s.open_port_warning(s.specs[0]))
+            s.configure(s.specs[0],{'serial_host':'192.0.2.1'})
+            with self.assertRaisesRegex(ValueError,'serial.tcp_host'):s._refresh_ports_for_start('modem-1')
     def test_tcp_serial_port_in_time_wait_is_kept(self):
         # A modem that just quit leaves its accepted connection in TIME_WAIT.
         # The listener binds with SO_REUSEADDR, so the configured port is still
@@ -300,9 +344,9 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         patcher=patch.object(ModemApp,'FIRST_RUN',False);patcher.start();self.addCleanup(patcher.stop)
     def test_serial_choices_are_platform_specific(self):
         from modem_tui import serial_backend_choices
-        self.assertEqual(serial_backend_choices('win32'),('tcp','pipe','com'))
-        self.assertEqual(serial_backend_choices('darwin'),('pty','tcp','device'))
-        self.assertEqual(serial_backend_choices('linux'),('driver','pty','tcp','device'))
+        self.assertEqual(serial_backend_choices('win32'),('tcp','rfc2217','pipe','com'))
+        self.assertEqual(serial_backend_choices('darwin'),('pty','tcp','rfc2217','device'))
+        self.assertEqual(serial_backend_choices('linux'),('driver','pty','tcp','rfc2217','device'))
     async def test_dial_prompt_typing_replaces_the_last_number(self):
         # Demo finding 3: the prompt was pre-filled with the last number and typing appended to it.
         from modem_tui import DialPrompt, ModemApp
@@ -373,6 +417,53 @@ class UITests(unittest.IsolatedAsyncioTestCase):
                 app.tick()
                 lamps=str(app.query_one('#view',Static).renderable).splitlines()
                 self.assertNotIn('\u25a0','\n'.join(lamps[:6]),'a stopped worker leaves a dark panel')
+            s.close()
+
+    async def test_only_the_rows_that_changed_are_drawn_again(self):
+        # The whole page ten times a second cost more than the call: 15 % of a core and 115 KB/s to the terminal.
+        import datetime as clock_module
+        from modem_dashboard import draw_panel
+        from modem_tui import ModemApp,Page
+        from textual.geometry import Region
+        at=[1798650000.]
+        class Clock(clock_module.datetime):
+            @classmethod
+            def now(cls,tz=None):return cls.fromtimestamp(at[0],tz)
+        def up(rd=False,received=100,connected=1798649993.):
+            return dict(state='connected',port='COM3',lights={'MR':True,'TR':True,'CTS':True,'RD':rd},
+                        call=dict(number='5505105',result_text='CONNECT 26400/LAPM',elapsed=at[0]-connected,
+                                  chars_received=received,chars_sent=0))
+        with tempfile.TemporaryDirectory() as root,patch('datetime.datetime',Clock):
+            s=Supervisor(root+'/config.json');spec=s.add(serial='pty');app=ModemApp(s);s.poll=lambda:None
+            async with app.run_test(size=(80,25)) as pilot:
+                await pilot.pause()
+                s.workers[spec.id]=None;drawn=[];render=Page.render_line
+                async def rows(state=None):
+                    """The rows drawn for this state. What the screen kept of the others has to be right as well."""
+                    drawn.clear()
+                    if state is not None:s.states[spec.id]=state
+                    app.tick();await pilot.pause();seen=sorted(set(drawn))
+                    page=app.query_one('#view',Page)
+                    kept=[strip.text for strip in page.render_lines(Region(0,0,80,25))]
+                    whole=draw_panel(app.nodes()[0],list(s.log),Clock.now(),80,25,None,'classic').text()
+                    self.assertEqual(kept,whole.plain.split('\n'))
+                    self.assertEqual(page.renderable,whole)
+                    return seen
+                with patch.object(Page,'render_line',lambda page,y:(drawn.append(y),render(page,y))[1]):
+                    try:
+                        await rows(up())
+                        self.assertEqual(await rows(up()),[],'nothing changed')
+                        at[0]+=.4
+                        self.assertEqual(await rows(up()),[],'the same second')
+                        self.assertEqual(await rows(up(rd=True)),[3],'one lamp')
+                        self.assertEqual(await rows(up(rd=True,received=90000)),[9],'data')
+                        at[0]+=1
+                        self.assertEqual(await rows(up()),[0,3,5,9],'the clock, the lamp, the length of the call, data')
+                        self.assertEqual(await rows(up(connected=1798649983.)),[5,10],'its length and its start')
+                        await pilot.resize_terminal(70,20);await pilot.pause();app.tick();await pilot.pause()
+                        page=app.query_one('#view',Page)
+                        self.assertEqual((page.grid.w,page.grid.h),(70,20))
+                    finally:s.workers.clear()
             s.close()
 
     async def test_two_modems_are_a_rack_and_enter_opens_a_front_panel(self):

@@ -55,6 +55,7 @@ PATTERNS = {
     "su-bar": np.array([-_A, 0.0, -_A, _A, 0.0, _A]),
 }
 _NAMES = tuple(PATTERNS)
+_RU, _SU = _NAMES.index("ru"), _NAMES.index("su")
 # Unit-norm, zero-mean templates. Ru and Su sum to zero already, so the mean is removed only
 # from the received block.
 _TEMPLATES = np.stack([PATTERNS[n] / np.linalg.norm(PATTERNS[n]) for n in _NAMES])
@@ -188,7 +189,15 @@ class PatternTracker:
         else:
             classified = np.empty(0, dtype=np.intp)
         scan_start = self._scan
+        plain = None                                      # where a first lock is possible
         while self._scan + PERIOD <= self._base + len(self._buf):
+            if self.current_phase is None and not self._run:
+                if plain is None:
+                    plain = np.flatnonzero((classified == _RU) | (classified == _SU))
+                after = plain.searchsorted(self._scan - scan_start)
+                self._scan = scan_start + int(plain[after] if after < len(plain) else len(classified))
+                if after == len(plain):
+                    break
             name_id = int(classified[self._scan - scan_start])
             name = None if name_id < 0 else _NAMES[name_id]
             locked = self.current_phase is not None

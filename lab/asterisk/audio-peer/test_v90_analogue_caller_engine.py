@@ -15,8 +15,9 @@ from v90_analogue_caller_engine import (
     select_v90_analogue_symbol_rate,
 )
 from v90_analogue_caller_phase2 import AnaloguePhase2Action
-from v90_analogue_caller_phase3 import V90AnalogueCallerPhase3
+from v90_analogue_caller_phase3 import AnaloguePhase3Action, V90AnalogueCallerPhase3
 from v90_analogue_phase2_tx import AnalogueTxHandoff
+from v90_analogue_phase3_tx import V90AnaloguePhase3Transmitter
 import v34_info
 import v90_info_reference as v90
 from v90_dce_factory import install_v90_analogue_caller
@@ -826,7 +827,7 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
                     encode = _ENCODERS[engine.law]
                     tone = bytes(int(encode(int(3000 * math.sin(2 * math.pi * 1200 * n / 8000))))
                                  for n in range(480))
-                    link = SimpleNamespace(v42_resolved=True, v42_lost=False, v42_mode="lapm")
+                    link = SimpleNamespace(v42_resolved=True, v42_lost=False, v42_mode="lapm", v42_unheard=lambda: None)
                     engine._was_connected = was_connected
                     engine._phase4_controller = SimpleNamespace(
                         state="wait-mp", FAILED="failed", DATA="data", lapm=None,
@@ -848,7 +849,7 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
         engine = self.make_engine()
         try:
             engine._controller.info0d = {"rate3429": 1, "v90_3429_upstream": 1}
-            link = SimpleNamespace(v42_resolved=True, v42_lost=False, v42_mode="lapm")
+            link = SimpleNamespace(v42_resolved=True, v42_lost=False, v42_mode="lapm", v42_unheard=lambda: None)
             encode = _ENCODERS[engine.law]
             tone = bytes(int(encode(int(3000 * math.sin(2 * math.pi * 1200 * n / 8000)))) for n in range(480))
             data = bytes((n * 37 + 11) & 0x7F for n in range(4000))        # not a tone
@@ -964,6 +965,41 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
         finally:
             engine.close()
 
+    def test_cp_has_the_points_the_server_asks_for_in_jd(self):
+        # V.90 Table 13, bit 47 (training) and bit 48 (renegotiation). A Cisco MICA asks for 16 and 4.
+        for training, renegotiation in ((True, False), (False, True)):
+            with self.subTest(training=training):
+                engine = self.make_engine()
+                self.addCleanup(engine.close)
+                engine._phase3_jd_descriptor = {"rate_mask": (1 << 22) - 1, "phase3_16point": training,
+                                                "renegotiation_16point": renegotiation}
+                engine._phase3_baud, engine._phase3_carrier = 3200.0, 1828.57
+                engine._start_phase4(ready_at=0)
+                self.assertEqual(engine._phase4_controller.constellation, 16 if training else 4)
+                self.assertEqual(engine._phase4_controller.renegotiation_constellation, 16 if renegotiation else 4)
+
+    def test_cpt_follows_s_bar_without_a_gap(self):
+        # It began at the next packet of ours: up to 20 ms of silence, and another symbol clock.
+        ja = v90.build_ja_descriptor(N=0, LSP=1, LTP=1, SP=[0], TP=[0], H=[0] * 8, REF=[0] * 8, Ucodes=[])
+        engine = self.make_engine()
+        self.addCleanup(engine.close)
+        engine._phase3_baud, engine._phase3_carrier = 3200.0, 1828.57
+        tx = engine._phase3_tx = V90AnaloguePhase3Transmitter(
+            V90AnalogueCallerPhase3(baud=3200.0, ja_bits=ja, descriptor=v90.parse_ja_descriptor(ja)),
+            carrier=1828.57, rms=2000.0)
+        tx.start(0)
+        tx.read_pcm(tx.controller._ja_start + 160)
+        tx.notify_sd_transition(tx.cursor)
+        engine._tx_media = tx.cursor
+        begin = tx.cursor + 37
+        tx.schedule_actions([AnaloguePhase3Action(begin, "S", 320, 128), AnaloguePhase3Action(begin + 320, "Sbar", 40, 16)])
+        engine._start_phase4(ready_at=begin + 360)
+        engine._phase4_timeout_at = None                                # it runs on the wall clock, which this test has not
+        sent = np.array(engine.tx_samples(160) + engine.tx_samples(160) + engine.tx_samples(160) + engine.tx_samples(160),
+                        dtype=float)
+        level = [float(np.sqrt(np.mean(sent[i:i + 16] ** 2))) for i in range(48, 624, 16)]
+        self.assertGreater(min(level), 1000.0, [round(x) for x in level])
+
     def test_the_users_upstream_limit_holds_from_the_first_phase4(self):
         engine = self.make_engine(configured={**profile(), "phase4_upstream_max_rate": 14400})
         try:
@@ -999,16 +1035,16 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
                 try:
                     engine._controller.info0d = {"v90_3429_upstream": 0}
                     engine._controller.info1d = {"blocks": blocks}
-                    engine._prepare_v90_info1a([
+                    actions = engine._prepare_v90_info1a([
                         AnaloguePhase2Action(100, "info1a", 6),
                         AnaloguePhase2Action(None, "handoff-v90-phase3", 6, after="info1a-complete")])
-                    with patch("v34_answer_modem.V34AnswerModem") as fallback:
-                        engine._start_v34_fallback(5)
-                    if highest is None:
-                        fallback.assert_not_called()
+                    if highest is None:                       # nothing we are limited to is on offer: no INFO1a at all
+                        self.assertEqual(actions, [])
                         self.assertTrue(engine._failed)
-                        self.assertIn("below the configured minimum", engine.events[-1][1]["reason"])
+                        self.assertEqual(engine.events[-1][1]["v34_limits"], [31200, 33600])
                     else:
+                        with patch("v34_answer_modem.V34AnswerModem") as fallback:
+                            engine._start_v34_fallback(5)
                         self.assertEqual((fallback.call_args.kwargs["data_rate"],
                                           fallback.call_args.kwargs["min_data_rate"]), (highest, lowest))
                 finally:
@@ -1330,6 +1366,39 @@ class V90AnalogueCallerEngineTests(unittest.TestCase):
             {"lo3200": 1, "rate3429": 0}, {"blocks": blocks}, 5), 4)
         self.assertIsNone(select_v34_fallback_symbol_rate(
             {"rate3429": 1, "allow3429": 0}, {"blocks": blocks}, 5))
+
+    def test_v34_fallback_selects_a_symbol_rate_that_has_our_speeds(self):
+        info0a = {"rate2743": 1, "rate2800": 1, "lo3000": 1, "lo3200": 1, "rate3429": 1, "allow3429": 1}
+        def choice(offered, lowest, highest):
+            return select_v34_fallback_symbol_rate(
+                info0a, {"blocks": [{"hi_carrier": 0, "max_rate": n} for n in offered]}, 5, lowest, highest)
+        everywhere = [9, 11, 11, 12, 13, 14]
+        self.assertEqual(choice(everywhere, 2400, 33600), 5)
+        self.assertEqual(choice(everywhere, 33600, 33600), 5)
+        self.assertEqual(choice(everywhere, 2400, 2400), 0)
+        self.assertEqual(choice([9, 11, 11, 12, 14, 0], 31200, 33600), 4)
+        self.assertIsNone(choice([9, 11, 11, 12, 14, 0], 33600, 33600))      # 14 offered at 3200 baud is no 33600
+        self.assertEqual(choice([1] * 6, 2400, 33600), 0)                     # 2400 bit/s exists at 2400 baud only
+
+    def test_v34_fallback_names_nothing_above_28800_to_a_peer_without_1664_points(self):
+        for info0d, limits, expected in (({"pts1664": 0}, {}, 12), ({"pts1664": 1}, {}, 14), ({}, {}, 14),
+                                         ({"pts1664": 0}, {"v34_fallback_min_rate": 31200}, None)):
+            with self.subTest(info0d=info0d, limits=limits):
+                engine = self.make_engine(configured={**profile(), **limits})
+                try:
+                    engine._controller.info0d = {"v90_3429_upstream": 0, **info0d}
+                    engine._controller.info1d = {"blocks": [{"max_rate": 0} for _ in range(5)]
+                                                 + [{"hi_carrier": 0, "preemph": 0, "max_rate": 14}]}
+                    actions = engine._prepare_v90_info1a([AnaloguePhase2Action(100, "info1a", 6)])
+                    if expected is None:
+                        self.assertEqual((actions, engine._failed), ([], True))
+                        continue
+                    self.assertEqual(v34_info.parse_info1a(engine._build_info1a(5))["max_rate"], expected)
+                    with patch("v34_answer_modem.V34AnswerModem") as fallback:
+                        engine._start_v34_fallback(5)
+                    self.assertEqual(fallback.call_args.kwargs["data_rate"], expected * 2400)
+                finally:
+                    engine.close()
 
     def test_selected_v34_fallback_starts_answer_phase3_after_info1a(self):
         engine = self.make_engine()

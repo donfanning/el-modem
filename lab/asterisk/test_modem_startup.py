@@ -80,5 +80,31 @@ class PreimportTests(unittest.TestCase):
         for name in ('v92_digital_session', 'v92_info', 'v92_equaliser'):
             self.assertIn(name, sys.modules)
 
+    def test_the_line_modes_load_and_build_their_tables_before_media(self):
+        # Choosing V.22 or V.32 imported the mode and built its filters on the RTP thread: up to 38 ms (2026-12-30).
+        # In a process of its own: here the other tests have imported everything already.
+        import subprocess
+        code = """
+import sys, modem_dce
+modem_dce.preimport_v34_modules()
+before = set(sys.modules)
+import v32_stream
+from v32_caller import V32CallerTx, rrc_pulse
+from v32_stream import _low_pass_table
+from v32_answer import V32Answerer
+from v22 import V22Modem
+from v23 import V23Modem
+import bell103_engine
+tables = rrc_pulse.cache_info().misses, _low_pass_table.cache_info().misses
+v32_stream.V32Modem(), V32Answerer(), V22Modem(calling_party=True)
+print(sorted(set(sys.modules) - before))
+print((rrc_pulse.cache_info().misses, _low_pass_table.cache_info().misses) == tables)
+"""
+        path = [name for name in sys.path if name]
+        out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120,
+                             env={**os.environ, 'PYTHONPATH': os.pathsep.join(path)}, cwd=os.path.dirname(modem_dce.__file__))
+        self.assertEqual(out.stdout.split('\n')[:2], ['[]', 'True'], out.stderr[-2000:])
+
+
 if __name__ == '__main__':
     unittest.main()

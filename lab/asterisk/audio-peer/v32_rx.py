@@ -20,6 +20,7 @@ import math
 import os
 from functools import lru_cache
 
+import dsp_native
 from v32_caller import (GPA, NR_DIFF, POINTS, Scrambler, TCM_BITS, TFSM, TE_DIFF, V32_TCM, V32_TCM_9600,
                         ZTAB4)
 
@@ -36,14 +37,16 @@ def expected_trn(n: int, tap: int = GPA) -> list[complex]:
 
 @lru_cache(maxsize=16)
 def _expected_trn(n: int, tap: int) -> tuple[complex, ...]:
-    scr = Scrambler(tap)
-    out = []
-    for m in range(n):
-        b1, b2 = scr.fwd(1), scr.fwd(1)
-        if m < TRN_AC:
-            b2 = b1
-        out.append(POINTS[(b1 << 1) | b2])
-    return tuple(out)
+    native = dsp_native.module("V32_NATIVE", "v34_scramble")         # the same scrambler as V.34's
+    if native is None:
+        scr = Scrambler(tap)
+        line = [scr.fwd(1) for _ in range(2 * n)]
+    else:
+        line, _ = native.v34_scramble(b"\x01" * (2 * n), [0] * 23, tap)
+    import numpy as np
+    b1, b2 = np.frombuffer(bytes(line), dtype=np.uint8).reshape(-1, 2).T
+    b2 = np.concatenate([b1[:TRN_AC], b2[TRN_AC:]])                     # A and D only, to begin with
+    return tuple(map(POINTS.__getitem__, (2 * b1 + b2).tolist()))
 
 
 def lowpass_taps(fs: float, cutoff: float = 1500.0, n: int = 41) -> list[float]:
@@ -111,12 +114,23 @@ class Equalizer:
         """Equalizer output for symbol k; window u[c+2k-n+1 .. c+2k] (newest first)."""
         base = c + 2 * k
         x = u[base - self.n + 1: base + 1][::-1]
+        return self.filter(x), x
+
+    def filter(self, x) -> complex:
+        """What the taps give for the window ``x``, newest first."""
+        native = dsp_native.module("V32_NATIVE", "v32_output")
+        if native is not None and len(x) == len(self.w):
+            return native.v32_output(self.w, x)
         y = 0j
         for wi, xi in zip(self.w, x):
             y += wi * xi
-        return y, x
+        return y
 
     def adapt(self, x, err: complex, mu: float, leak: float = 0.0) -> None:
+        native = dsp_native.module("V32_NATIVE", "v32_adapt")
+        if native is not None and len(x) == len(self.w):            # at the edge of the signal the window is shorter
+            self.w, self._norm_avg = native.v32_adapt(self.w, x, self._norm_avg, err, mu, leak)
+            return
         norm = sum(v.real * v.real + v.imag * v.imag for v in x) + 1e-9
         avg = self._norm_avg = norm if self._norm_avg is None else self._norm_avg + self.NORM_AVG * (norm - self._norm_avg)
         g = mu * err / max(norm, self.NORM_FLOOR * avg)
@@ -270,8 +284,11 @@ class ViterbiStream:
         path = self.paths[best_state]
         if len(path) < TLEN:
             return None
-        r = path[0]
-        k, low_bits = r >> 8, r & 0xFF
+        return self.undo(path[0])
+
+    def undo(self, step: int) -> int:
+        """The bits of one step of a path, the steps taken in order."""
+        k, low_bits = step >> 8, step & 0xFF
         if self.rate == 7200:
             q = ((self.prev << 2) | k) & 0xF
             self.prev = k

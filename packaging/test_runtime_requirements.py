@@ -21,6 +21,7 @@ Version needs section '.gnu.version_r':
   Name: GLIBCXX_3.4.99
 ''')
         result = floor([dict(name='library', version_requirements=names)], 'linux-x86_64')
+        self.assertEqual(floor([dict(name='library', version_requirements=names)], 'linux-arm64'), result)
         self.assertEqual(result['version'], '2.38')
         self.assertNotIn('GLIBC_99.0', names)
 

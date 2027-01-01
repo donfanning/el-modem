@@ -1,4 +1,5 @@
 """Tests for the exact-codeword V.90 Phase 4 receive mapper."""
+import copy
 import random
 import unittest
 
@@ -44,6 +45,18 @@ class V90DigitalPhase4ReceiverTests(unittest.TestCase):
                 decoded.extend(receiver.decode_codewords(codewords[offset:]))
                 self.assertEqual(decoded, source)
                 self.assertEqual(receiver._pending, [])
+
+    def test_a_copy_decodes_on_from_the_same_state_and_leaves_the_original_alone(self):
+        profile = _profile("pcmu")
+        encoder = V90DigitalPhase4Encoder(profile, "pcmu")
+        source = [random.Random(3).randrange(2) for _ in range(20 * (encoder.s + encoder.k))]
+        codewords = encoder.encode_bits(source)
+        receiver = V90DigitalPhase4Receiver(profile, "pcmu")
+        head = receiver.decode_codewords(codewords[:33])          # five frames and half of one
+        other = copy.deepcopy(receiver)
+        rest = other.decode_codewords(codewords[33:])
+        self.assertEqual(head + rest, source)
+        self.assertEqual(receiver.decode_codewords(codewords[33:]), rest)
 
     def test_discarded_frame_lets_decoding_resume(self):
         law = "pcmu"

@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 import numpy as np
-from v34_startup_work import StartupWork, CallbackBudget
+from v34_startup_work import SpareTime, StartupWork, CallbackBudget
 from v34_call import V34Caller
 
 
@@ -12,6 +12,25 @@ class Clock:
 
 
 class WorkTests(unittest.TestCase):
+    def test_spare_time_goes_on_after_every_packet_and_finishes_when_asked(self):
+        clock=Clock()
+        def steps():
+            for _ in range(30):
+                clock.now+=.001
+                yield
+            return 'found'
+        with patch('v34_startup_work.time.perf_counter',clock):
+            work=SpareTime(steps());taken=[]
+            for service in (.002,.019,.025,.002,.002):
+                before=clock.now;work.after(.02,service);taken.append(round(1000*(clock.now-before)))
+            self.assertTrue(all(taken),taken)                          # at least one step, however late we are
+            self.assertEqual(taken[1:3],[1,1])
+            self.assertLess(max(t+s for t,s in zip(taken,(2,19,25,2,2)) if s<19),20)
+            self.assertFalse(work.done)
+            self.assertEqual(work.finish(),'found')
+            self.assertTrue(work.done)
+            self.assertEqual((work.after(.02,.002),work.finish()),(None,'found'))
+
     def budget_with_prediction(self,cost=.05):
         budget=CallbackBudget();budget.packet_seconds=.02
         for _ in range(20):budget.service.observe(.001)
@@ -334,6 +353,29 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(c.stage,'info1c_sent')
         self.assertEqual(c._info1c_blocks,blocks)
         self.assertTrue(c._info1c_work_stats['expired'])
+
+    def test_the_log_says_which_estimate_went_out_at_the_deadline(self):
+        blocks=[dict(hi_carrier=0,preemph=0,max_rate=9) for _ in range(6)]
+        said={'projection-plan':'no rate tried out','projection-widest':'only the widest band tried out',
+              'prediction-finished':None,'projection-complete-rate':None}
+        for step,words in said.items():
+            with self.subTest(step):
+                c=V34Caller();c._toneb2_t0=0;c.rx_t=1000
+                def steps():
+                    yield dict(step='projection-plan',blocks=blocks)
+                    if step!='projection-plan':
+                        yield dict(step=step,blocks=blocks)
+                    while True:
+                        yield dict(step='not completed')
+                with patch.object(c,'_info1c_steps',steps):
+                    c._begin_info1c();c._info1c_work.budget=0
+                    for _ in range(3):c._advance_info1c()
+                    c.rx_t=c._info1c_work.deadline_sample;c._advance_info1c()
+                self.assertEqual(c.stage,'info1c_sent')
+                deadline=[text for _,text in c.events if text.startswith('INFO1c preparation deadline')]
+                self.assertEqual(len(deadline),1 if words else 0,deadline)
+                if words:
+                    self.assertIn(words,deadline[0])
 
     def test_recovered_attempt_is_not_expired_by_its_old_tone_b(self):
         c=V34Caller();c.rx_t=26400;c.t=26400

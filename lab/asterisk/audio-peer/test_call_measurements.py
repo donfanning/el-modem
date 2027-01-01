@@ -78,7 +78,7 @@ class RoundTripTests(unittest.TestCase):
 class PathTests(unittest.TestCase):
     def feed(self, m, arrivals, step=160, ssrc=1, ts0=0):
         for i, t in enumerate(arrivals):
-            m.note_packet(t, ts0 + i * step, ssrc)
+            m.note_packet(t, ts0 + i * step, ssrc, step)
 
     def test_steady_arrivals_have_no_jitter_and_20_ms_gaps(self):
         m = CallMeasurements()
@@ -110,6 +110,18 @@ class PathTests(unittest.TestCase):
         m.note_packet(0.08, 640, 1)
         self.assertEqual(m.lost_samples, 160)
         self.assertEqual(m.packets, 4)
+
+    def test_a_short_packet_or_timestamp_step_is_no_loss_nor_the_new_normal(self):
+        m, ts, t = CallMeasurements(), 0, 0.0
+        for n in (160, 160, 80, 160, 160):                          # one packet of 10 ms
+            m.note_packet(t, ts, 1, n)
+            ts, t = ts + n, t + n / 8000
+        for step in (80, 80, 160, 160, 160):                        # the sender's timestamps step short, twice
+            m.note_packet(t, ts, 1, 160)
+            ts, t = ts + step, t + .02
+        self.assertEqual(m.lost_samples, 0)                         # one short step made every packet after it a loss
+        m.note_packet(t + .02, ts + 160, 1, 160)
+        self.assertEqual(m.lost_samples, 160)
 
     def test_a_new_source_restarts_the_deltas(self):
         m = CallMeasurements()

@@ -20,9 +20,12 @@ equaliser, no timing recovery and no gain control in this class.
 from __future__ import annotations
 
 import os
+import sys
+from functools import lru_cache
 
 import numpy as np
 
+import dsp_native
 import v34_data
 import v34_g711
 from pcm_slip import FrameSlip
@@ -30,6 +33,15 @@ import v92_pcm_upstream as pu
 
 B1_FRAMES = 48
 TAP = 5
+
+
+@lru_cache(maxsize=8)
+def _pair_labels(offset: int) -> np.ndarray:
+    """[a + offset, b + offset]: the subset label of a pair of points, -offset <= a, b < offset."""
+    odd = 2. * np.arange(-offset, offset) + 1
+    labels = v34_data.subset_labels(odd[:, None] + 1j * odd).astype(np.uint8)
+    labels.setflags(write=False)
+    return labels
 
 
 class _SoftTrellis32:
@@ -53,12 +65,7 @@ class _SoftTrellis32:
         # repeated encoder object construction for every candidate branch.
         # eta runs over -L..L-1 for the largest set (L <= 64 in a CPd).
         self._offset = max(len(levels) for levels in profile.constellations)
-        span = range(-self._offset, self._offset)
-        self._subset = np.empty((len(span), len(span)), dtype=np.uint8)
-        for ia, a in enumerate(span):
-            for ib, b in enumerate(span):
-                self._subset[ia, ib] = v34_data.subset_label(
-                    complex(2 * a + 1, 2 * b + 1))
+        self._subset = _pair_labels(self._offset)
         self._grids = {}
         self._points = []
         for levels in profile.constellations:
@@ -66,15 +73,17 @@ class _SoftTrellis32:
             etas = np.arange(-n, n, dtype=np.int64)
             self._points.append((np.array([-levels[-eta - 1] if eta < 0 else levels[eta] for eta in etas],
                                           dtype=float), etas))
-        self._next = np.empty((32, 8, 8), dtype=np.uint8)
-        for state in range(32):
-            for s0 in range(8):
-                for s1 in range(8):
-                    conv = v34_data.ConvEncoder32()
-                    conv.d = [(state >> i) & 1 for i in range(5)]
-                    conv.step(v34_data.TABLE13[s0][s1])
-                    self._next[state, s0, s1] = sum(
-                        bit << i for i, bit in enumerate(conv.d))
+        self._next = pu.trellis_next(1)
+        native = dsp_native.module("V92_NATIVE", "V92Trellis")
+        self._native = None if native is None else native.V92Trellis(          # it then keeps metrics and history
+            [points.tolist() for points, _ in self._points], profile.interval_set, _pair_labels(4)[4:, 4:].tobytes(),
+            self._next.tobytes(), min(self.candidates, 2 * self._offset), min(self.traceback_groups, sys.maxsize))
+
+    def any_state(self) -> None:
+        """What comes next may start from any trellis state."""
+        self.metrics[:] = 0.0
+        if self._native is not None:
+            self._native.any_state()
 
     def _candidate_sets(self, values: np.ndarray):
         """Per slot the ``candidates`` nearest points as (etas, costs) arrays, nearest first (ties: lower eta);
@@ -122,6 +131,8 @@ class _SoftTrellis32:
         samples = np.asarray(values, dtype=float).reshape(-1)
         if samples.size != 4:
             raise ValueError("soft trellis consumes four intervals at a time")
+        if self._native is not None:
+            return self._native.push(samples.tolist())
         (ea, ca), (eb, cb), (ec, cc), last = self._candidate_sets(samples)
         hard = (int(ea[0]), int(eb[0]), int(ec[0]))
         (e0, c0), (e1, c1) = last
@@ -163,6 +174,8 @@ class _SoftTrellis32:
         return []
 
     def flush(self) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+        if self._native is not None:
+            return self._native.flush()
         if not self.history:
             return []
         path = self._traceback(full=True)
@@ -173,6 +186,16 @@ class _SoftTrellis32:
         return path
 
 
+def _descrambled(bits: list[int], reg: list[int]) -> tuple[list[int], list[int]]:
+    """``bits`` descrambled, and ``reg`` (the 23 line bits before them, newest first) after them."""
+    line = reg[::-1] + bits
+    return [y ^ a ^ b for y, a, b in zip(bits, line[23 - TAP:], line)], line[:-24:-1]
+
+
+def _register(value: int) -> list[int]:
+    return [value >> i & 1 for i in range(23)]
+
+
 class _HardFrames:
     """Data frames to bits without the soft trellis, to compare frame boundaries with (pcm_slip)."""
 
@@ -181,14 +204,20 @@ class _HardFrames:
         self._reg = [0] * 23
 
     def decode_codewords(self, points) -> list[int]:
-        out = []
-        for y in self._rx.decode_frame(points):
-            out.append(y ^ self._reg[TAP - 1] ^ self._reg[22])
-            self._reg = [y] + self._reg[:-1]
+        out, self._reg = _descrambled(self._rx.decode_frame(points), self._reg)
         return out
 
     def discard_frame(self) -> None:
         """The sign (2 r0 > total - 1) and the descrambler both follow the received data by themselves."""
+
+    def faults(self, points, hdlc: bool) -> int | None:
+        """What ``FrameSlip._count`` finds in these, all at once; None without the compiled module."""
+        native = dsp_native.module("V92_NATIVE", "v92_faults")
+        if native is None:
+            return None
+        profile = self._rx.profile
+        return native.v92_faults(points, self._rx._signed, profile.interval_set,
+                                 [int(m) for m in profile.moduli], profile.bits_per_frame, hdlc)
 
 
 class PcmUpstreamStreamReceiver:
@@ -226,7 +255,8 @@ class PcmUpstreamStreamReceiver:
                       if decoder_mode == "viterbi32" else None)
         self._soft_input_frames = 0
         self._soft_ks: list[int] = []
-        self._soft_group_etas: list[int] = []
+        self._total_modulus, self._bits_per_frame = profile.total_modulus, profile.bits_per_frame
+        self._moduli = [int(m) for m in profile.moduli]
         self.soft_representative_corrections = 0
         self._skip = int(start_skip)
         self._pending: list[float] = []
@@ -293,6 +323,8 @@ class PcmUpstreamStreamReceiver:
                 self._drop -= here
             if len(self._pending) < pu.INTERVALS:
                 break
+            if self.state == self.DATA and self._run():
+                continue
             frame, self._pending = self._pending[:pu.INTERVALS], self._pending[pu.INTERVALS:]
             if self.state == self.DATA:
                 self.slip.feed(frame)
@@ -302,24 +334,57 @@ class PcmUpstreamStreamReceiver:
                     continue
             self._frame(frame)
 
+    RUN = 20                                    # frames: fewer than the first look at the boundary waits for
+
+    def _run(self) -> bool:
+        """The whole data frames that are waiting, in the compiled module: what ``slip.look`` (which says nothing before
+        its time) and ``_frame`` would do with each. False where they have to do it themselves."""
+        trellis = None if self._soft is None else self._soft._native
+        if not hasattr(trellis, "receive"):
+            return False
+        frames = min(len(self._pending) // pu.INTERVALS, self.RUN)
+        if self.slip.waiting is not None:
+            frames = min(frames, (self.slip.waiting - 1) // pu.INTERVALS)
+        if frames < 1:
+            return False
+        rx, size = self._rx, self._bits_per_frame
+        got = trellis.receive(self._pending[:frames * pu.INTERVALS], self._moduli, size,
+                              (bool(rx._sign), sum(bit << i for i, bit in enumerate(self._reg)),
+                               sum(bit << i for i, bit in enumerate(rx.conv.d)), self._soft_ks))
+        if got is None:
+            return False
+        bits, after, (sign, reg, state, self._soft_ks), corrected, broken, used, bad = got
+        self.soft_representative_corrections += corrected
+        rx.trellis_violations += broken
+        rx.conv.d = [state >> i & 1 for i in range(5)]
+        rx._sign, self._reg = int(sign), _register(reg)
+        self._soft_input_frames += used
+        self.slip.run(self._pending[:used * pu.INTERVALS], bits, size, used - len(after) - (bad is not None))
+        del self._pending[:used * pu.INTERVALS]
+        if after:
+            self.consecutive_lost_frames = 0
+            if self.frame_states is not None:
+                self.frame_states += [(self.frames + n, int(sign), _register(reg))
+                                      for n, (sign, reg) in enumerate(after, 1)]
+                del self.frame_states[:-self.FRAME_STATES]
+            self.frames += len(after)
+            self._data_bits.extend(bits)
+        if bad is not None:
+            self._undecodable(bad)
+        return True
+
     def _follow_slip(self, move: int) -> None:
         """Go on with the frame that starts ``move`` samples later; the trellis starts over from any state."""
         self.delay_steps.append(move)
         self._drop = move
         self.consecutive_lost_frames = 0
         self._soft_ks.clear()
-        self._soft_group_etas.clear()
         if self._soft is not None:
             self._soft = _SoftTrellis32(self.profile, **self._viterbi)
-            self._soft.metrics[:] = 0.0
+            self._soft.any_state()
 
     def _descramble(self, bits) -> list[int]:
-        out = []
-        reg = self._reg
-        for y in bits:
-            out.append(y ^ reg[TAP - 1] ^ reg[22])
-            reg = [y] + reg[:-1]
-        self._reg = reg
+        out, self._reg = _descrambled(bits, self._reg)
         return out
 
     def _frame(self, samples) -> None:
@@ -483,42 +548,36 @@ class PcmUpstreamStreamReceiver:
                 })
 
     def _soft_group(self, etas: tuple[int, ...], hard: tuple[int, ...]) -> None:
-        self.soft_representative_corrections += sum(a != b for a, b in zip(etas, hard))
-        for offset, eta in enumerate(etas):
-            interval = len(self._soft_ks) % pu.INTERVALS
-            modulus = self.profile.moduli[interval]
-            if interval % pu.TRELLIS_FRAME < 3:
-                self._soft_ks.append(eta % modulus)
-            else:
-                parity = eta & 1
-                expected = (sum(self._soft_group_etas[-3:]) + self._rx.conv.y0) & 1
-                if parity != expected:
-                    self._rx.trellis_violations += 1
-                self._soft_ks.append(((eta - parity) // 2) % modulus)
-                pu._trellis_step(self._rx.conv, self._soft_group_etas[-3:] + [eta])
-            self._soft_group_etas.append(eta)
-            if len(self._soft_group_etas) == 4:
-                self._soft_group_etas.clear()
-            if len(self._soft_ks) == pu.INTERVALS:
-                try:
-                    scrambled, next_sign = pu.modulus_decode(
-                        self._soft_ks, self.profile.moduli, self.profile.total_modulus,
-                        self._rx._sign, self.profile.bits_per_frame)
-                except ValueError:
-                    if self.state == self.DATA:
-                        scrambled, next_sign = self._best_effort_data_decode(self._soft_ks)
-                        self._rx._sign = next_sign
-                        self._soft_ks.clear()
-                        self._lose_frame(data_guess=scrambled)
-                        continue
-                    self._soft_ks.clear()
-                    self._lose_frame()
-                    continue
-                self._soft_ks.clear()
-                self._rx._sign = next_sign
-                self.consecutive_lost_frames = 0
-                self._accept_scrambled(scrambled)
+        """Take the four decided points of a trellis group; the third group of a frame completes it."""
+        if etas != hard:
+            self.soft_representative_corrections += sum(a != b for a, b in zip(etas, hard))
+        ks, moduli, conv = self._soft_ks, self.profile.moduli, self._rx.conv
+        at = len(ks)
+        a, b, c, d = etas
+        parity = d & 1
+        if parity != (a + b + c + conv.y0) & 1:
+            self._rx.trellis_violations += 1
+        ks += (a % moduli[at], b % moduli[at + 1], c % moduli[at + 2], ((d - parity) // 2) % moduli[at + 3])
+        pu._trellis_step(conv, etas)
+        if len(ks) < pu.INTERVALS:
+            return
+        self._soft_ks = []
+        try:
+            scrambled, self._rx._sign = pu.modulus_decode(
+                ks, moduli, self._total_modulus, self._rx._sign, self._bits_per_frame)
+        except ValueError:
+            self._undecodable(ks)
+            return
+        self.consecutive_lost_frames = 0
+        self._accept_scrambled(scrambled)
 
+    def _undecodable(self, ks: list[int]) -> None:
+        """A frame decided to more than its bits can say."""
+        if self.state == self.DATA:
+            scrambled, self._rx._sign = self._best_effort_data_decode(ks)
+            self._lose_frame(data_guess=scrambled)
+        else:
+            self._lose_frame()
 
     def _fail(self, reason: str) -> None:
         self.state, self.failure = self.FAILED, reason

@@ -32,14 +32,14 @@ import tomlkit
 
 import config_schema
 import modem_settings
-from secret_store import SecretError, is_reference
+from secret_store import Journal, SecretError, is_reference, reference
 
 SCHEMA = 1
 MODEM_META = ('id', 'enabled', 'removed', 'power_up_profile', 'account')
 MODEM_TABLES = ('numbers', 'profile_1')
 # The modem's own settings; they are the supervisor's ModemSpec (Supervisor.BOOT), so they live in profile 0 only.
 SPEC_KEYS = {
-    'instance.name': 'name', 'serial.backend': 'serial', 'serial.tcp_port': 'serial_port',
+    'instance.name': 'name', 'serial.backend': 'serial', 'serial.tcp_port': 'serial_port', 'serial.tcp_host': 'serial_host',
     'serial.device': 'serial_device', 'serial.baud': 'serial_baud', 'sip.bind_host': 'sip_host',
     'sip.bind_port': 'sip_port', 'sip.media_host': 'media_host', 'sip.media_port': 'media_port'}
 
@@ -100,6 +100,7 @@ class Config:
     modems: list
     unknown: list                                       # 'where: key' for keys this version does not know
     revision: str = ''
+    references: frozenset = frozenset()                 # every secret reference, those of unknown keys included
 
 
 def _value(key, value, where, problems):
@@ -193,7 +194,19 @@ def parse(text, table=None):
         modems.append(modem)
     if problems:
         raise ConfigError(problems)
-    return Config(display, defaults, accounts, modems, unknown, revision(text.encode('utf-8'))), doc
+    return Config(display, defaults, accounts, modems, unknown, revision(text.encode('utf-8')),
+                  frozenset(_references(doc))), doc
+
+
+def _references(value):
+    if is_reference(value):
+        yield str(value)
+    elif hasattr(value, 'values'):
+        for item in value.values():
+            yield from _references(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _references(item)
 
 
 def power_up_value(path, modem_id, name):
@@ -212,13 +225,23 @@ def load(path, table=None):
     return config
 
 
-def secret_references(config):
-    """Every secret reference the file names (profile 0 and 1 of every modem)."""
-    refs = set()
-    for modem in config.modems:
-        for profile in modem.profiles.values():
-            refs.update(v for v in profile.values.values() if is_reference(v))
-    return refs
+def new_reference(config, modem_id, number, name):
+    """The next version of a password's reference: one that nothing in the file names, whoever uses it."""
+    prefix = reference(modem_id, number, name, '')
+    versions = [int(ref[len(prefix):]) for ref in config.references
+                if ref.startswith(prefix) and ref[len(prefix):].isdigit()]
+    return reference(modem_id, number, name, max(versions, default=0) + 1)
+
+
+def settle_secrets(path, store, txn=None, table=None):
+    """After a save: commit its journal entry and delete journalled secrets the file no longer names. Under the file's
+    lock, as every writer journals and stores its new secrets under it: what is not named then is nobody's."""
+    path = Path(path)
+    journal = Journal(path.parent / 'secrets.journal.json')
+    with locked(path):
+        if txn:
+            journal.commit(txn)
+        return journal.reconcile(store, load(path, table).references)
 
 
 # ---- turning a modem block into today's running state ------------------------------------------------------------
@@ -254,33 +277,39 @@ def _set(dce, key, value):
 def _max_rate_after(standard, old_standard, old_max):
     """The highest rate once the standard changes and none is given with it (modem_dce.ms_max_for)."""
     from modem_dce import MS_TOP_RATE, ms_max_for
-    if standard not in MS_TOP_RATE:
+    if standard == old_standard or standard not in MS_TOP_RATE:
         return old_max
     return ms_max_for(standard, {'mod': old_standard, 'max': old_max})
 
 
-def profile_snapshot(config, modem, number, store, table=None):
+def apply_layer(dce, layer, table, secret=None):
+    """Put one section's values over what ``dce`` has. ``secret(name, reference)`` gives a password."""
+    if 'modem.modulation' in layer and 'modem.max_rate' not in layer:
+        dce.ms['max'] = _max_rate_after(layer['modem.modulation'], dce.ms['mod'], dce.ms['max'])
+    for name, value in layer.items():
+        key = table[name]
+        if key.scope != 'display':
+            _set(dce, key, secret(name, value) if key.secret and value else value)
+
+
+def profile_snapshot(config, modem, number, store, table=None, fresh=None):
     """Profile ``number`` of ``modem`` in the DCE's own snapshot form (what profiles.json holds), with secrets
-    resolved through ``store``. Raises SecretError if a referenced secret is missing."""
+    resolved through ``store``. ``fresh`` makes the modem object it is read into, at the factory settings of the
+    modem's port (default: of none, which has no hardware flow control and one framing). Raises SecretError if a
+    referenced secret is missing."""
     table = table or config_schema.keys()
     profile = modem.profiles.get(number)
     if profile is None:
         return None
-    dce = _fresh_dce()
-    layers = [config.defaults, config.accounts.get(profile.account, {}), profile.values]
-    for layer in layers:
-        if 'modem.modulation' in layer and 'modem.max_rate' not in layer:
-            dce.ms['max'] = _max_rate_after(layer['modem.modulation'], dce.ms['mod'], dce.ms['max'])
-        for name, value in layer.items():
-            key = table[name]
-            if key.scope == 'display':
-                continue
-            if key.secret and value:
-                secret = store.get(value)
-                if secret is None:
-                    raise SecretError(f'{modem.id}: {name} names a secret the store does not have')
-                value = secret
-            _set(dce, key, value)
+    dce = (fresh or _fresh_dce)()
+
+    def secret(name, ref):
+        value = store.get(ref)
+        if value is None:
+            raise SecretError(f'{modem.id}: {name} names a secret the store does not have')
+        return value
+    for layer in (config.defaults, config.accounts.get(profile.account, {}), profile.values):
+        apply_layer(dce, layer, table, secret)
     dce._normalize_stored_settings()
     return dce._profile_snapshot()
 
@@ -398,8 +427,24 @@ def update(path, change, base=None):
         return write_text(path, tomlkit.dumps(doc))
 
 
+def _spellings(table, dotted):
+    """Where a table holds ``a.b.c``, in the order flatten() reads: [(table, key), ...] per spelling. TOML also has
+    ``"a.b.c" = 1`` and ``a."b.c" = 1``, which are other keys to it and the same one to us."""
+    for key, value in table.items():
+        if key == dotted:
+            yield [(table, key)]
+        elif dotted.startswith(f'{key}.') and hasattr(value, 'items'):
+            for rest in _spellings(value, dotted[len(key) + 1:]):
+                yield [(table, key), *rest]
+
+
 def set_nested(table, dotted, value):
-    """Set ``a.b.c = value`` in a tomlkit table, as a dotted key (the form the file uses), reusing tables that exist."""
+    """Set ``a.b.c = value`` in a tomlkit table: where the file has it, else as a dotted key, reusing tables that exist."""
+    found = list(_spellings(table, dotted))
+    if found:
+        holder, key = found[-1][-1]                     # the one that counts
+        holder[key] = value
+        return
     parts = dotted.split('.')
     for index, part in enumerate(parts[:-1]):
         if part in table and hasattr(table[part], 'items'):
@@ -412,13 +457,9 @@ def set_nested(table, dotted, value):
 
 
 def remove_nested(table, dotted):
-    parts = dotted.split('.')
-    chain = [table]
-    for part in parts[:-1]:
-        if part not in chain[-1]:
-            return
-        chain.append(chain[-1][part])
-    chain[-1].pop(parts[-1], None)
-    for depth in range(len(parts) - 1, 0, -1):          # drop tables the removal left empty
-        if not chain[depth]:
-            chain[depth - 1].pop(parts[depth - 1], None)
+    """Remove ``a.b.c`` in every spelling, and the tables that leaves empty."""
+    for chain in list(_spellings(table, dotted)):
+        for holder, key in reversed(chain):
+            holder.pop(key, None)
+            if holder:
+                break

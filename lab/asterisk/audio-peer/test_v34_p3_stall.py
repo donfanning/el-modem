@@ -10,7 +10,7 @@ def stalled(rx_seconds, rtd=0):
     a._ev = lambda msg: a.events.append(msg)
     a.ans_baud, a.p3_start, a._p3, a.rtd_samples = 3429, 0, None, rtd
     a.rx_t = int(rx_seconds * FS)
-    a.failed_reason, a.b1_failed = None, False
+    a.failed_reason, a.b1_failed, a.info1c = None, False, None
     return a
 
 
@@ -78,6 +78,51 @@ class OwnEchoTests(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(V34Answerer, '_p3_poll', poll):
             self.assertAlmostEqual(self.hears(5000), 128 * 7 / 24000, delta=.005)
+
+
+class MakersSignalTests(unittest.TestCase):
+    """A caller may send a signal of its own (MD) between two S / S-bar, as long as its INFO1c says (11.3.1.2.4)."""
+
+    def hears(self, md_units):
+        import numpy as np
+        import v34_tx
+        baud, fc = 24000 / 7, 1959.1836734693877
+        flip = np.concatenate([v34_tx.s_signal(128), v34_tx.s_signal(16, True)])
+        md = np.random.default_rng(3).choice([1, -1, 1j, -1j], int(md_units * .035 * baud)) * 2 ** .5
+        md[400:544] = flip[:len(md[400:544])]                                                     # its content is the maker's own
+        theirs = v34_tx.qam_modulate(np.concatenate([flip, md, flip, v34_tx.pp_signal() * 2 ** .5]), baud, fc, 1.0).real
+        s_at = int(3432 / baud * FS) + 800
+        x = np.random.default_rng(1).normal(0, 3, s_at + len(theirs) + 1600)
+        x[s_at:s_at + len(theirs)] += 2000 * theirs
+        a = stalled(0, rtd=0)
+        a.call_fc, a.call_baud, a.ans_baud, a.probe_result, a._flip_checked = fc, baud, baud, None, 0
+        a.info1c = dict(md_len=md_units)
+        silent = []
+        a._play = lambda source: silent.append(a.rx_t)
+        for a.rx_t in range(160, len(x), 160):
+            a._rx = x[:a.rx_t]
+            a._p3_poll()
+            if a._p3 is not None:
+                return (a._p3['flip'] - s_at) / FS, (silent[0] - s_at) / FS
+        return None
+
+    def test_the_s_after_it_is_the_one_that_counts(self):
+        first = 128 * 7 / 24000
+        for units in (13, 20):
+            with self.subTest(units=units):
+                flip, silent = self.hears(units)
+                self.assertLess(silent, first + .1)                            # the first ends our J
+                self.assertAlmostEqual(flip, first + 144 * 7 / 24000 + units * .035, delta=.005)
+
+    def test_without_one_the_first_counts(self):
+        self.assertAlmostEqual(self.hears(0)[0], 128 * 7 / 24000, delta=.005)
+
+    def test_the_stall_limit_waits_for_its_end(self):
+        a = stalled(8)
+        a._p3_md_end = a.p3_start + int(6 * FS)
+        self.assertFalse(a._p3_stall_due())
+        a.rx_t = a._p3_md_end + int((V34Answerer.P3_STALL_S + .1) * FS)
+        self.assertTrue(a._p3_stall_due())
 
 
 class _Rcv:

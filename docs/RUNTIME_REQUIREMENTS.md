@@ -20,6 +20,15 @@ bundled libraries need **GLIBC 2.28 or newer**. A build of the same source passe
 offline gates on Ubuntu 22.04.5 LTS (GLIBC 2.35) and Ubuntu 20.04 (GLIBC 2.31). The table above
 still describes the published rc1 Linux ZIP, which needs GLIBC 2.38.
 
+**Linux ARM64, from 1.2.0:** built inside AlmaLinux 8 for ARM64, so it needs **GLIBC 2.28 or newer**, which I
+read from its libraries. A build of the same source passed the 33 native offline gates, and offline test calls on
+Debian 12 (GLIBC 2.36) and Ubuntu 20.04 (GLIBC 2.31), all on an Apple M1. No small ARM board was tested.
+
+**Builds after 1.1.0:** Numba and llvmlite are no longer in the downloads. This page's
+statements about them (the Mac floors they raise, the optional CUDA/TBB extensions) describe
+the published downloads up to 1.1.0. The floors of later builds have not been read from their
+libraries yet.
+
 The Mac deployment floors are **necessary metadata constraints, not proof that
 every feature works on those oldest OS versions**. SDK versions, generic wheel
 tags and the launcher's lower target do not establish the whole application's
@@ -74,9 +83,10 @@ GLIBC 2.36 result does not apply to this rc1 Linux ZIP.
   [Windows Terminal](https://learn.microsoft.com/en-us/windows/terminal/install)
   is an available option; its own OS requirements also apply. Headless modem
   operation does not require a graphical desktop or interactive TUI.
-- Linux defaults to the separately installed
-  [serialsim driver](../packaging/serial/README.md), built for the running kernel,
-  with read/write access to `/dev/ttyPipe`. PTY/TCP are explicit alternatives.
+- Linux uses the separately installed
+  [Linux serial driver](../packaging/serial/README.md) when it is there, and TCP
+  otherwise. The driver package needs DKMS, the headers of the running kernel, and
+  membership of the group `dialout`. PTY/TCP are explicit alternatives.
   The release's wire tests used TCP DTE, not a legacy application through that
   kernel driver.
 - macOS defaults to PTY. Windows defaults to TCP; a legacy Windows COM application

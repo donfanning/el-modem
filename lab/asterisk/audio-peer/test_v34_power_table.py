@@ -61,6 +61,22 @@ class ShippedPowerTests(unittest.TestCase):
             self.assertEqual(v34_data.DataTx._estimate_power(24000, 3200, False, None, trellis=2), table.POWER[key][0])
             self.assertEqual(sim.call_count, 3)
 
+    def test_in_pieces_and_frame_by_frame(self):
+        h = (0.01 + 0.02j, -0.03 + 0j, 0.004 - 0.01j)
+        for rate, baud, expanded in ((4800, 2400, False), (31200, 3200, False), (33600, 3429, True)):
+            for nonlinear in (False, True):
+                with self.subTest(rate=rate, nonlinear=nonlinear):
+                    drawn, sums, count = random.Random(1), 0., 0
+                    tx = v34_data.DataTx(rate, baud, expanded, h, nonlinear, 0, (300., 310.))
+                    tx.inv_offset = 0
+                    for _ in range(40):
+                        frame = tx.data_frame(v34_data._random_bits(drawn, tx.bits_per_data_frame))
+                        sums, count = sums + sum(abs(x) ** 2 for x in frame), count + len(frame)
+                    for pieces in ((40,), (1,) * 40, (0, 7, 33)):
+                        job = v34_data._PowerEstimateAccumulator(rate, baud, expanded, h, nonlinear, 300., 0)
+                        self.assertEqual([job.advance(piece) for piece in pieces], list(pieces))
+                        self.assertAlmostEqual(job.power, sums / count, delta=REL * job.power)
+
     def test_data_tx_built_from_the_table_matches_a_simulated_one(self):
         shipped = v34_data.DataTx(26400, 3200, nonlinear=True, trellis=2)
         lin = simulate(26400, 3200, False, False, 1.0, 2)

@@ -34,12 +34,15 @@ def info1_retry(core):
 
 
 class TrainingCycleTests(unittest.TestCase):
-    def test_the_same_infoc1_stopping_at_the_same_stage_twice_is_a_repeat(self):
+    def test_the_same_infoc1_stopping_at_the_same_stage_three_times_is_a_repeat(self):
+        # Not twice: a far end that lost 0.15 s of the first INFO1c can connect on the third cycle.
         t, core = TrainingCycles(), SimpleNamespace(stage="info0", _info1_retries=0)
+        for _ in range(2):
+            run_cycle(t, core, SILVER)
+            info1_retry(core)
         run_cycle(t, core, SILVER)
-        info1_retry(core)
-        run_cycle(t, core, SILVER)
-        self.assertIsNone(t.repeated())                  # one closed cycle: nothing to compare yet
+        self.assertEqual(len(t.cycles), 2)
+        self.assertIsNone(t.repeated())
         info1_retry(core)
         self.assertTrue(t.observe(core))
         same = t.repeated()
@@ -60,7 +63,8 @@ class TrainingCycleTests(unittest.TestCase):
     def test_deadline_truncated_projections_compare_by_outcome_not_numbers(self):
         # Replay of the Silver Millennium capture on a slower host: every cycle hit the preparation deadline at a
         # different point, so each truncated INFO1c had different numbers, and the far end retrained every time.
-        truncated = [[(11, 1), (12, 1), (0, 0), (0, 0), (0, 0), (0, 1)], [(11, 1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 1)]]
+        truncated = [[(11, 1), (12, 1), (0, 0), (0, 0), (0, 0), (0, 1)], [(11, 1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 1)],
+                     [(11, 1), (12, 1), (12, 0), (0, 0), (0, 0), (0, 1)]]
         t, core = TrainingCycles(), SimpleNamespace(stage="info0", _info1_retries=0)
         for n, blocks in enumerate(truncated):
             run_cycle(t, core, [dict(max_rate=r, hi_carrier=c) for r, c in blocks], expired=True)
@@ -109,7 +113,10 @@ class TrainingCycleTests(unittest.TestCase):
         second = SimpleNamespace(stage="silence75", _info1_retries=0)
         self.assertTrue(t.observe(second, 1))
         run_cycle(t, second, SILVER, retrains=1)
-        self.assertTrue(t.observe(SimpleNamespace(stage="silence75", _info1_retries=0), 2))
+        third = SimpleNamespace(stage="silence75", _info1_retries=0)
+        self.assertTrue(t.observe(third, 2))
+        run_cycle(t, third, SILVER, retrains=2)
+        self.assertTrue(t.observe(SimpleNamespace(stage="silence75", _info1_retries=0), 3))
         self.assertIsNotNone(t.repeated())
 
 

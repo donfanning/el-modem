@@ -6,11 +6,28 @@ import math
 import time
 from collections import deque
 
-import numpy as np
-
+import dsp_native
 import media_time
 
 FS = 8000
+
+
+def _median(values: list[float]) -> float:
+    """``np.median`` of a few values."""
+    values = sorted(values)
+    half = len(values) // 2
+    return values[half] if len(values) % 2 else (values[half - 1] + values[half]) / 2
+
+
+def _low_percentile(values: list[float], percent: float) -> float:
+    """``np.percentile`` of a few values."""
+    values = sorted(values)
+    at = percent / 100.0 * (len(values) - 1)
+    low = int(at)
+    if low + 1 == len(values):
+        return values[low]
+    step, part = values[low + 1] - values[low], at - low
+    return values[low] + step * part if part < 0.5 else values[low + 1] - step * (1 - part)
 
 
 class RtpMediaClock:
@@ -61,7 +78,27 @@ class RtpMediaClock:
         self._offset_history: deque[float] = deque(maxlen=16)
         self.slope = 1.0
         self.intercept = float(media_at)
-        self.last_fit: dict | None = None
+        self._last_fit: tuple[float, float, int, list[tuple[float, float]], float] | None = None
+
+    @property
+    def last_fit(self) -> dict | None:
+        """The latest fit with the anchors it was made from."""
+        if self._last_fit is None:
+            return None
+        slope, sample_span, low_count, anchors, limit = self._last_fit
+        return {
+            "slope": slope,
+            "error_ppm": (slope - 1.0) * 1_000_000.0,
+            "persistent_offset_step_samples": self.offset_step_samples,
+            "configured_limit_ppm": self.max_rate_error * 1_000_000.0,
+            "effective_limit_ppm": max(self.max_rate_error, 0.02) * 1_000_000.0,
+            "anchor_count": len(anchors),
+            "low_delay_anchor_count": low_count,
+            "low_delay_percentile": self.low_delay_percentile,
+            "sample_span": sample_span,
+            "anchors": [
+                {"rx_sample": rx, "media_sample": media, "offset_samples": media - rx, "low_delay": media - rx <= limit}
+                for rx, media in anchors]}
 
     def observe(self, rx_at: int, context: dict) -> None:
         deadline = context.get("packet_playout_deadline_monotonic")
@@ -70,12 +107,15 @@ class RtpMediaClock:
         media_at = self.media_at + (float(deadline) - self.origin) * FS
         anchor = (float(rx_at), media_at)
         offset = media_at - anchor[0]
-        previous_offsets = list(self._offset_history)
         self._offset_history.append(offset)
         if not self.anchors:
             self.anchors.append(anchor)
             self.intercept = media_at - rx_at
             return
+
+        # Every test below asks whether medians of these lie so far apart. Nearly always they all lie closer together.
+        history = list(self._offset_history)[-11:]
+        steady = max(history) - min(history) < min(self.offset_step_samples, 80.0)
 
         # Engine selection can replay two RTP pre-roll packets whose media
         # deadlines belong to the preceding V.8 chain epoch. The first packet
@@ -84,10 +124,10 @@ class RtpMediaClock:
         # as two old plus three new offsets are available; waiting for the
         # longer steady-state window below lets stale anchors make the playout
         # delay change look like an impossible sample rate.
-        if len(self._offset_history) >= 5:
+        if not steady and len(self._offset_history) >= 5:
             recent = list(self._offset_history)[-5:]
-            before = float(np.median(recent[:2]))
-            after = float(np.median(recent[-3:]))
+            before = _median(recent[:2])
+            after = _median(recent[-3:])
             if abs(after - before) >= self.offset_step_samples:
                 self.anchors.clear()
                 self.anchors.append(anchor)
@@ -101,10 +141,9 @@ class RtpMediaClock:
         # either clock rate. Do not fit across that discontinuity: three
         # consecutive samples must establish a persistent offset step, while
         # isolated late packets remain ordinary jitter outliers.
-        if len(self._offset_history) >= 11:
-            history = list(self._offset_history)
-            before = float(np.median(history[-11:-3]))
-            after = float(np.median(history[-3:]))
+        if not steady and len(history) >= 11:
+            before = _median(history[-11:-3])
+            after = _median(history[-3:])
             if abs(after - before) >= self.offset_step_samples:
                 # The three-point detector may include old-epoch samples;
                 # seed the new epoch with only the current anchor.
@@ -118,14 +157,22 @@ class RtpMediaClock:
         # Keep isolated early/late arrivals out of the regression. If the
         # offset change persists, the three-point step detector above starts
         # a new epoch; until then it is packet jitter, not clock evidence.
-        if previous_offsets and abs(offset - float(np.median(
-                previous_offsets[-8:]))) >= 80.0:
+        if not steady and len(history) > 1 and abs(offset - _median(history[-9:-1])) >= 80.0:
             return
         self.anchors.append(anchor)
 
-        x = np.fromiter((row[0] for row in self.anchors), dtype=float)
-        y = np.fromiter((row[1] for row in self.anchors), dtype=float)
-        offsets = y - x
+        # Plain numbers: for so few, twice as fast as arrays, and this runs for every packet.
+        anchors = list(self.anchors)
+        native = dsp_native.module("V92_NATIVE", "clock_fit")
+        if native is not None:
+            fitted, limit, intercept = native.clock_fit(
+                anchors, self.low_delay_percentile, self.min_fit_span_samples, self.slope)
+            if fitted is None:
+                self.intercept = intercept
+            else:
+                self._take_fit(rx_at, media_at, *fitted, anchors, limit, intercept)
+            return
+        offsets = [media - rx for rx, media in anchors]
         # Arrival/playout deadlines can move abruptly when RTP packets arrive
         # in a burst and the jitter buffer changes its delay. Fitting all
         # anchors treats that delay step as a sample-clock-rate change. Use
@@ -133,40 +180,24 @@ class RtpMediaClock:
         # retain the sender clock while late packets contribute as positive
         # delay outliers. Wait for a sufficiently long span and at least six
         # low-delay anchors before trusting a slope.
-        low_delay_limit = float(np.percentile(offsets, self.low_delay_percentile))
-        low_delay = offsets <= low_delay_limit
-        if (x.max() - x.min() < self.min_fit_span_samples
-                or int(np.count_nonzero(low_delay)) < 6):
-            self.intercept = float(np.median(y - self.slope * x))
+        low_delay_limit = _low_percentile(offsets, self.low_delay_percentile)
+        fit = [anchor for anchor, offset in zip(anchors, offsets) if offset <= low_delay_limit]
+        sample_span = max(anchors)[0] - min(anchors)[0]
+        if sample_span < self.min_fit_span_samples or len(fit) < 6:
+            self.intercept = _median([media - self.slope * rx for rx, media in anchors])
             return
-        fit_x = x[low_delay]
-        fit_y = y[low_delay]
-        x_mean = float(fit_x.mean())
-        y_mean = float(fit_y.mean())
-        centered = fit_x - x_mean
-        denom = float(centered @ centered)
+        x_mean = math.fsum(rx for rx, _ in fit) / len(fit)
+        y_mean = math.fsum(media for _, media in fit) / len(fit)
+        centered = [rx - x_mean for rx, _ in fit]
+        denom = math.fsum(c * c for c in centered)
         if denom <= 0:
             raise ValueError("RTP timing anchors do not advance")
-        slope = float(centered @ (fit_y - y_mean)) / denom
-        sample_span = float(x.max() - x.min())
-        self.last_fit = {
-            "slope": slope,
-            "error_ppm": (slope - 1.0) * 1_000_000.0,
-            "persistent_offset_step_samples": self.offset_step_samples,
-            "configured_limit_ppm": self.max_rate_error * 1_000_000.0,
-            "effective_limit_ppm": max(self.max_rate_error, 0.02) * 1_000_000.0,
-            "anchor_count": int(len(x)),
-            "low_delay_anchor_count": int(np.count_nonzero(low_delay)),
-            "low_delay_percentile": self.low_delay_percentile,
-            "sample_span": sample_span,
-            "anchors": [
-                {"rx_sample": float(rx), "media_sample": float(media),
-                 "offset_samples": float(media - rx),
-                 "low_delay": bool(is_low)}
-                for rx, media, is_low in zip(x.tolist(), y.tolist(),
-                    (offsets <= low_delay_limit).tolist())
-            ],
-        }
+        slope = math.fsum(c * (media - y_mean) for c, (_, media) in zip(centered, fit)) / denom
+        self._take_fit(rx_at, media_at, slope, sample_span, len(fit), anchors, low_delay_limit,
+                       _median([media - slope * rx for rx, media in fit]))
+
+    def _take_fit(self, rx_at, media_at, slope, sample_span, count, anchors, limit, intercept) -> None:
+        self._last_fit = slope, sample_span, count, anchors, limit
         if abs(slope - 1.0) > max(self.max_rate_error, 0.02):
             self.consecutive_violations += 1
             if self.consecutive_violations < self.violation_epochs:
@@ -174,20 +205,20 @@ class RtpMediaClock:
                     self.discarded_fits.append({"rx_sample": float(rx_at), "error_ppm": (slope - 1.0) * 1_000_000.0,
                                                 "consecutive": self.consecutive_violations})
                 self.anchors.clear()
-                self.anchors.append(anchor)
+                self.anchors.append((float(rx_at), media_at))
                 self._offset_history.clear()
-                self._offset_history.append(offset)
+                self._offset_history.append(media_at - rx_at)
                 self.intercept = media_at - self.slope * rx_at
                 return
             raise ValueError(
                 "RTP receive clock exceeds configured V.90 timing envelope "
                 f"(fit={slope:.6f}, error_ppm={(slope - 1.0) * 1_000_000.0:+.0f}, "
                 f"limit_ppm={max(self.max_rate_error, 0.02) * 1_000_000.0:.0f}, "
-                f"anchors={len(x)}, low_delay={int(np.count_nonzero(low_delay))}, "
+                f"anchors={len(anchors)}, low_delay={count}, "
                 f"span_samples={sample_span:.0f})")
         self.consecutive_violations = 0
         self.slope = slope
-        self.intercept = float(np.median(fit_y - slope * fit_x))
+        self.intercept = intercept
 
     def rx_to_media(self, rx_sample: int) -> int:
         if not self.anchors:

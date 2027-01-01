@@ -12,8 +12,8 @@ from v32_stream import V32Modem
 def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller says hello\r\n",
         answerer_text=b"answerer says hello\r\n", fs=8000, v42=False, use_v8=True, verbose=False,
         ans_trn=None, drops_to_caller=(), echo_jump=None, caller_echo_ms=None, drops_to_answerer=(), report_drops=False):
-    """``drops_to_caller``: (start seconds, milliseconds) stretches of what the caller hears replaced by silence, as a
-    lost packet arrives after concealment, and ``drops_to_answerer`` the same for the other end. ``report_drops``: each
+    """``drops_to_caller``: (start seconds, milliseconds) stretches of what the caller hears replaced by silence, its own echo
+    as well, as a lost packet arrives after concealment, and ``drops_to_answerer`` the same for the other end. ``report_drops``: each
     end is told, as the media layer does for packets it knows to be missing. ``echo_jump``: (seconds, milliseconds)
     from which the caller's echo of its own signal arrives that much later, as a packet path's jitter buffer grows.
     ``caller_echo_ms``: its echo comes from
@@ -46,6 +46,13 @@ def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller s
         to_caller.extend(a_out)
         rx_a = [to_ans.popleft() for _ in range(blk)]
         rx_c = [to_caller.popleft() for _ in range(blk)]
+        if g:                                           # each side hears a delayed copy of its own signal
+            c_hist.extend(c_out)
+            a_hist.extend(a_out)
+            hc, ha = list(c_hist), list(a_hist)
+            dc = c_echo + (extra if echo_jump and b * blk >= echo_jump[0] * fs else 0)
+            rx_c = [int(v + g * hc[len(hc) - dc - blk + i]) if len(hc) >= dc + blk else v for i, v in enumerate(rx_c)]
+            rx_a = [int(v + g * ha[len(ha) - 2 * d - blk + i]) if len(ha) >= 2 * d + blk else v for i, v in enumerate(rx_a)]
         for modem, heard, drops in ((caller, rx_c, drops_to_caller), (ans, rx_a, drops_to_answerer)):
             for t_s, ms in drops:
                 a0, a1 = int(t_s * fs), int(t_s * fs) + int(ms * fs / 1000)
@@ -54,13 +61,6 @@ def run(rate=9600, delay_ms=40, seconds=60, echo_db=None, caller_text=b"caller s
                     heard[i - b * blk] = 0
                 if report_drops and lost:
                     modem.note_concealed_rx(len(lost))
-        if g:                                           # each side hears a delayed copy of its own signal
-            c_hist.extend(c_out)
-            a_hist.extend(a_out)
-            hc, ha = list(c_hist), list(a_hist)
-            dc = c_echo + (extra if echo_jump and b * blk >= echo_jump[0] * fs else 0)
-            rx_c = [int(v + g * hc[len(hc) - dc - blk + i]) if len(hc) >= dc + blk else v for i, v in enumerate(rx_c)]
-            rx_a = [int(v + g * ha[len(ha) - 2 * d - blk + i]) if len(ha) >= 2 * d + blk else v for i, v in enumerate(rx_a)]
         got_c += caller.feed_pcm(struct.pack(f"<{blk}h", *[max(-32768, min(32767, v)) for v in rx_c]))
         got_a += ans.feed_pcm(struct.pack(f"<{blk}h", *[max(-32768, min(32767, v)) for v in rx_a]))
         if caller.connected and ans.connected:

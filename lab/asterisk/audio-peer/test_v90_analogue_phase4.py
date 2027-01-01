@@ -1,4 +1,5 @@
 import math
+import contextlib
 import unittest
 from unittest.mock import patch
 
@@ -6,6 +7,7 @@ import numpy as np
 import v34_data
 import v34_tx
 import v34_g711 as g711
+import v90_analogue_phase4
 from v90_analogue_upstream_tx import V90AnalogueUpstreamTransmitter
 from v90_analogue_phase4 import (V90AnaloguePhase4Controller,
                                  V90AnaloguePhase4Encoder,
@@ -15,6 +17,7 @@ from v90_digital_phase4_session import V90DigitalAnswererPhase4Session
 from v90_digital_phase4 import (V90DigitalPhase4Encoder, ri_codewords,
                                 rbar_i_codewords)
 from v90_digital_phase4_rx import V90DigitalPhase4Receiver
+from v90_digital_phase4_tx import V90DigitalPhase4Transmitter
 from v90_dil import g711_ucode_codewords
 from v90_lapm import V90LapmLink
 from v90_mp_policy import answerer_mp_profile
@@ -681,6 +684,249 @@ class V90AnaloguePhase4EncoderTests(unittest.TestCase):
         self._exercise_rate_renegotiation({"mp_type": 0, "max_a2d_drn": 12, "trellis": 0, "nonlinear": 1,
                                            "shaping": 1, "rate_mask": 2047})
 
+    ZERO_MP = {"mp_type": 1, "max_a2d_drn": 12, "trellis": 0, "nonlinear": 0, "shaping": 0, "rate_mask": 2047,
+               "precoder": [0] * 6}
+
+    @contextlib.contextmanager
+    def _mp_prime_repeats(self, count=5):
+        """An answerer that sends MP-prime ``count`` times before Ed, as a Cisco MICA does."""
+        original = V90DigitalPhase4Transmitter.next_mp
+
+        def repeating(transmitter):
+            transmitter.repeats = getattr(transmitter, "repeats", 0) + (transmitter.state == transmitter.WAIT_CP_PRIME)
+            end, transmitter._end_signal = transmitter._end_signal, None
+            transmitter._end_signal = end if transmitter.repeats >= count else None
+            try:
+                return original(transmitter)
+            finally:
+                transmitter._end_signal = end
+
+        def latch(transmitter, signal):
+            transmitter._end_signal = signal
+            return b""
+        with patch.object(V90DigitalPhase4Transmitter, "next_mp", repeating), \
+                patch.object(V90DigitalPhase4Transmitter, "_latch_end_signal", latch):
+            yield
+
+    def test_zeros_within_an_mp_prime_are_not_ed(self):
+        # MP type 1 without precoding holds 97 zero bits: more than two frames of them under this CPt. An answerer
+        # that repeats MP-prime a few times before Ed had us switch to CP in the middle of one.
+        with self._mp_prime_repeats():
+            caller, _media, answerer, _pump, exchange = self._reneg_harness(self.ZERO_MP)
+            self.assertGreaterEqual(answerer.transmitter.repeats, 5)
+            self.assertNotIn("b1d-transition-frame", [name for name, _ in caller.events])
+            exchange(3)
+
+    def _lose(self, start, pieces):
+        """Lose ``pieces`` octets in a row, from ``start`` octets after MP-prime was accepted on."""
+        original, seen = V90AnaloguePhase4MediaTx.feed_downstream, {"octets": 0, "state": None}
+        cuts = [start + sum(pieces[:i]) for i in range(len(pieces) + 1)]
+
+        def feed(media, codewords):
+            output, rest = [], bytes(codewords)
+            while rest:
+                at = seen["octets"]
+                if at >= cuts[-1]:
+                    return output + original(media, rest)
+                step = min(len(rest), next(cut for cut in cuts if cut > at) - at)
+                if at >= start:
+                    seen["state"] = seen["state"] or media.controller.state
+                    self.assertTrue(media.controller.conceal_downstream(step))
+                else:
+                    output += original(media, rest[:step])
+                if at or media.controller.state == media.controller.WAIT_ED:
+                    seen["octets"] += step
+                rest = rest[step:]
+            return output
+        return patch.object(V90AnaloguePhase4MediaTx, "feed_downstream", feed), seen
+
+    def test_lost_audio_from_mp_prime_to_b1d_is_never_ed(self):
+        # Concealed frames made an Ed out of the zeros within MP-prime, and two losses in a row counted the frame
+        # they share twice, which moved the place where Ed can be.
+        states = set()
+        for pieces in ((160,), (160, 160, 160), (7, 160), (80, 80)):
+            for start in range(1, 900, 31):
+                with self.subTest(start=start, pieces=pieces), self._mp_prime_repeats():
+                    lose, seen = self._lose(start, pieces)
+                    with lose:
+                        caller, _media, answerer, _pump, exchange = self._reneg_harness(self.ZERO_MP)
+                        exchange(3)
+                    self.assertGreaterEqual(answerer.transmitter.repeats, 5)
+                    states.add(seen["state"])
+                    self.assertIsNone(caller._ed_probe)                 # nothing left for a renegotiation
+        self.assertLessEqual({V90AnaloguePhase4Controller.WAIT_ED, V90AnaloguePhase4Controller.WAIT_B1D}, states)
+
+    def test_losses_in_a_row_count_the_frame_they_share_once(self):
+        counts = []
+        for pieces in ((480,), (160, 160, 160), (1, 2, 1, 476)):
+            caller = V90AnaloguePhase4Controller(cpt_fields=self.fields("cpt"), cp_fields=self.fields("cp", ack=0),
+                                                 law="pcmu", constellation=4, baud=3200.0, carrier=1828.57)
+            caller.start()
+            caller._awaiting_trn2d, caller.state, caller._mp_phase = False, caller.WAIT_ED, 13
+            for piece in pieces:
+                self.assertTrue(caller.conceal_downstream(piece))
+            counts.append((caller._mp_phase, caller._ed_wait_frames, caller._maybe_b1d_frames))
+        self.assertEqual(counts, [(93, 80, 80)] * 3)
+
+    def test_losses_after_ed_leave_as_much_leeway_in_pieces_as_in_one(self):
+        # Ed has come and B1d begins within the loss, so B1d may end early by all the frames lost after Ed.
+        for start in (460, 464):
+            leeway = []
+            for pieces in ((160,), (80, 80), (40, 40, 80)):
+                with self._mp_prime_repeats(5), self._lose(start, pieces)[0]:
+                    caller, _media, _answerer, _pump, _exchange = self._reneg_harness(self.ZERO_MP)
+                leeway += [detail["slack_frames"] for name, detail in caller.events
+                           if name == "ed-latched-after-erasure"]
+            with self.subTest(start=start):
+                self.assertEqual(len(leeway), 3)
+                self.assertEqual(len(set(leeway)), 1, leeway)
+                self.assertGreaterEqual(leeway[0], 160 // 6)
+
+    def test_a_loss_over_the_end_of_b1d_counts_only_the_rest_as_data(self):
+        for pieces, data in (((24,), 2), ((6, 6, 12), 2), ((12,), 0), ((6,), None)):
+            caller = V90AnaloguePhase4Controller(cpt_fields=self.fields("cpt"), cp_fields=self.fields("cp", ack=0),
+                                                 law="pcmu", constellation=4, baud=3200.0, carrier=1828.57)
+            caller.start()
+            caller._awaiting_trn2d, caller.state, caller._b1d_frames_seen = False, caller.WAIT_B1D, 46
+            for piece in pieces:
+                self.assertTrue(caller.conceal_downstream(piece))
+            self.assertEqual(caller.state, caller.WAIT_B1D if data is None else caller.DATA)
+            self.assertEqual(getattr(caller, "data_erased_frames", 0), data or 0)
+
+    def _spoil_b1d(self, number):
+        """One wrong bit in frame ``number`` of the answerer's B1d."""
+        original = V90DigitalPhase4Transmitter._emit_ed_and_b1d
+
+        def spoiled(transmitter):
+            sent = bytearray(original(transmitter))
+            at = len(sent) - 48 * 6 + (number - 1) * 6
+            sent[at] ^= 0x80                                            # the sign carries a bit
+            return bytes(sent)
+        return patch.object(V90DigitalPhase4Transmitter, "_emit_ed_and_b1d", spoiled)
+
+    def test_a_faulty_b1d_is_not_taken_for_its_end(self):
+        # Leeway for B1d's end comes only from frames that can have been B1d: not from a loss long before it.
+        for frame, repeats, loss in ((48, 5, None), (5, 12, (100, (320,))), (30, 12, (100, (320,))), (5, 5, None),
+                                    (46, 5, (460, (160,))), (46, 5, (460, (80, 80)))):
+            with self.subTest(frame=frame, loss=loss), self._mp_prime_repeats(repeats), self._spoil_b1d(frame):
+                lose = self._lose(*loss)[0] if loss else contextlib.nullcontext()
+                with lose, self.assertRaisesRegex(AssertionError, "B1d frame was not all ones"):
+                    self._reneg_harness(self.ZERO_MP)
+
+    @contextlib.contextmanager
+    def _first_data_not_ones(self):
+        """One wrong bit in the first data frame: B1d's last octet is 747, counted as ``_lose`` does."""
+        inner, count = V90AnaloguePhase4MediaTx.feed_downstream, [0]
+
+        def feed(media, codewords):
+            sent, at = bytearray(codewords), 750 - count[0]
+            if count[0] and 0 <= at < len(sent):
+                sent[at] ^= 0x80
+            output = inner(media, bytes(sent))
+            if count[0] or media.controller.state == media.controller.WAIT_ED:
+                count[0] += len(sent)
+            return output
+        with patch.object(V90AnaloguePhase4MediaTx, "feed_downstream", feed):
+            yield
+
+    def test_the_first_data_after_a_loss_over_ed_is_never_taken_for_a_faulty_b1d(self):
+        # Nor when our count of MP-prime's frames, or of its length, is wrong.
+        accept = V90AnaloguePhase4Controller._accept_mp
+        for phase, period, starts in ((0, None, range(290, 480, 13)), (-1, None, (446, 453, 459, 466)),
+                                      (1, None, (446, 453, 459, 466)), (0, 1000, (446, 453, 459, 466))):
+            def miscounted(caller, message):
+                output = accept(caller, message)
+                if caller.state == caller.WAIT_ED and caller._mp_phase is not None:
+                    caller._mp_phase += phase
+                    caller._mp_period = period or caller._mp_period
+                return output
+            for pieces in ((160,), (80, 80), (40, 40, 80), (20, 160), (320,)):
+                for start in starts:
+                    lose, seen = self._lose(start, pieces)
+                    with self.subTest(start=start, pieces=pieces, phase=phase, period=period), \
+                            self._mp_prime_repeats(5), lose, self._first_data_not_ones(), \
+                            patch.object(V90AnaloguePhase4Controller, "_accept_mp", miscounted):
+                        caller, *_ = self._reneg_harness(self.ZERO_MP)
+                        self.assertEqual(caller.state, caller.DATA)
+                        self.assertIsNotNone(seen["state"])             # the audio really was lost
+
+    def test_b1d_still_ends_mp_prime_when_our_count_of_its_length_is_wrong(self):
+        # Also when MP-prime has no zeros of its own, and CPt can't read the first frame of B1d.
+        original = V90AnaloguePhase4Controller._accept_mp
+
+        def wrong(caller, message):
+            output = original(caller, message)
+            if caller.state == caller.WAIT_ED and caller._mp_phase is not None:
+                caller._mp_period = 1000
+            return output
+        for profile in (self.ZERO_MP, answerer_mp_profile(2400.0 * 10 / 7)):
+            with self.subTest(mp_type=profile["mp_type"]), \
+                    patch.object(V90AnaloguePhase4Controller, "_accept_mp", wrong):
+                caller, _media, _answerer, _pump, exchange = self._reneg_harness(profile)
+                self.assertIn("ed-latched-after-erasure", [name for name, _ in caller.events])
+                self.assertEqual(len([name for name, _ in caller.events if name == "b1d-qualified"]), 1)
+                exchange(3)
+
+    def test_cp_before_the_answerers_first_mp(self):
+        # V.90 9.4.2.3: CP doesn't wait for MP. Our answerer uses it once its first MP is out.
+        with patch.object(v90_analogue_phase4, "SCR_BEFORE_CP", 0.0):
+            caller, _media, _answerer, _pump, exchange = self._reneg_harness(answerer_mp_profile(2400.0 * 10 / 7))
+            exchange(5)
+
+    def test_one_early_cp_is_enough_for_the_answerer(self):
+        received = []
+        original = V90DigitalAnswererPhase4Session.receive_profile
+
+        def first_only(session, profile):
+            if profile["kind"] == "cp" and profile["ack"] == 0:
+                received.append(session.transmitter.mp_frames_sent)
+                if len(received) > 1 and not inside:
+                    return False                                        # every other copy is lost
+            return original(session, profile)
+        inside = []
+        read = V90DigitalAnswererPhase4Session.read_g711
+
+        def reading(session, *args, **kwargs):
+            inside.append(1)
+            try:
+                return read(session, *args, **kwargs)
+            finally:
+                inside.pop()
+        with patch.object(v90_analogue_phase4, "SCR_BEFORE_CP", 0.0), \
+                patch.object(V90DigitalAnswererPhase4Session, "receive_profile", first_only), \
+                patch.object(V90DigitalAnswererPhase4Session, "read_g711", reading):
+            caller, _media, _answerer, _pump, exchange = self._reneg_harness(answerer_mp_profile(2400.0 * 10 / 7))
+            exchange(5)
+        self.assertEqual(received[0], 0)
+        names = [name for name, _ in caller.events]
+        self.assertLess(names.index("mp-accepted"), names.index("mp-prime-accepted"))
+
+    def test_after_rbar_i_come_scr_and_then_cp_although_no_mp_has_come(self):
+        for constellation in (4, 16):
+            with self.subTest(constellation=constellation):
+                caller = V90AnaloguePhase4Controller(
+                    cpt_fields=self.fields("cpt", law="pcmu"), cp_fields=self.fields("cp", law="pcmu", ack=0),
+                    law="pcmu", constellation=constellation, baud=3200.0, carrier=1828.57)
+                decoder = V90CpSymbolDecoder(constellation)
+                self.assertEqual([p["kind"] for p in decoder.feed(caller.start() + caller.repeat_cpt())], ["cpt"] * 2)
+                caller._awaiting_trn2d = False                          # R-bar-i has come
+                sent, kinds = 0, []
+                while not kinds and sent < 3200:
+                    symbols = caller.repeat_cpt()
+                    sent += len(symbols)
+                    kinds = [p["kind"] for p in decoder.feed(symbols)]
+                self.assertEqual(kinds, ["cp"])
+                self.assertGreaterEqual(sent, 0.4 * 3200)
+                self.assertLess(sent, 0.6 * 3200)
+
+    def test_a_renegotiation_uses_the_points_of_jd_bit_48(self):
+        caller = V90AnaloguePhase4Controller(
+            cpt_fields=self.fields("cpt", law="pcmu"), cp_fields=self.fields("cp", law="pcmu", ack=0),
+            law="pcmu", constellation=16, renegotiation_constellation=4, baud=3200.0, carrier=1828.57)
+        caller.start()
+        caller._begin_renegotiation()
+        self.assertEqual([p["kind"] for p in V90CpSymbolDecoder(4).feed(caller.repeat_cpt())], ["cp"])
+
     def _reneg_harness(self, mp_profile):
         """A caller and digital answerer paired into DATA with LAPM; returns (caller, media, answerer, pump, exchange)."""
         law, constellation, drn = "pcmu", 4, 22
@@ -843,7 +1089,7 @@ class V90AnaloguePhase4EncoderTests(unittest.TestCase):
         caller, media, answerer = self._paired_caller_at_mp()
         retimed = []
         from types import SimpleNamespace
-        carried = SimpleNamespace(set_v42_rate=retimed.append)
+        carried = SimpleNamespace(resume=retimed.append)
         caller.carried_lapm = carried
         for _ in range(60):
             if media.feed_downstream(answerer.read_g711(160, "pcmu")):

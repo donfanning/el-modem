@@ -25,7 +25,7 @@ from pathlib import Path
 
 import config_file
 import config_schema
-from secret_store import Journal, SecretError, is_reference, open_store, reference
+from secret_store import Journal, SecretError, is_reference, open_store
 
 EXIT_OK, EXIT_USAGE, EXIT_INVALID, EXIT_BUSY = 0, 2, 3, 4
 
@@ -219,6 +219,7 @@ def write_settings(toml, table, changes, also=None):
     wizard sets a modem's account link with it). A password value is the password itself: it
     goes to the secret store under a new versioned reference (journalled) before the file names it. Shared by
     `el-modem config`, the setup editor and the first-run wizard."""
+    import tomlkit
     toml = Path(toml)
     directory = toml.parent
     prepared = []
@@ -234,6 +235,7 @@ def write_settings(toml, table, changes, also=None):
 
     def change(doc):
         staged['refs'].clear()
+        before, _ = config_file.parse(tomlkit.dumps(doc), table)
         if also is not None:
             also(doc)
         for key, where, name, profile, value in prepared:
@@ -243,12 +245,7 @@ def write_settings(toml, table, changes, also=None):
                 config_file.remove_nested(target, dotted)
                 continue
             if key.secret:
-                old = _flat(target, where).get(key.name, '')
-                version = 1
-                prefix = reference(name, profile, key.name, '')
-                if is_reference(old) and old.startswith(prefix) and old[len(prefix):].isdigit():
-                    version = int(old[len(prefix):]) + 1
-                ref = reference(name, profile, key.name, version)
+                ref = config_file.new_reference(before, name, profile, key.name)
                 staged['refs'][ref] = value
                 config_file.set_nested(target, dotted, ref)
                 continue
@@ -256,6 +253,9 @@ def write_settings(toml, table, changes, also=None):
                 _follow_standard(doc, target, where, value)
             config_file.set_nested(target, dotted, value)
         check_modems(doc, table, {name for _, where, name, _, _ in prepared if where == 'modem'})
+        after, _ = config_file.parse(tomlkit.dumps(doc), table)
+        if before.references - after.references:       # a password replaced or removed: out of the store as well
+            staged['store'] = open_store(directory)
         if staged['refs']:                             # journal, then the store, then the file names them
             staged['store'] = staged.get('store') or open_store(directory)
             staged['txn'] = f'config-set-{time.time_ns()}'
@@ -264,11 +264,10 @@ def write_settings(toml, table, changes, also=None):
                 staged['store'].put(ref, secret)
 
     config_file.update(toml, change)
-    if staged.get('txn'):
+    if staged.get('store'):
         try:
-            journal.commit(staged['txn'])
-            journal.reconcile(staged['store'], config_file.secret_references(config_file.load(toml, table)))
-        except (OSError, SecretError):
+            config_file.settle_secrets(toml, staged['store'], staged.get('txn'), table)
+        except (OSError, ValueError, SecretError):
             pass                                        # the file is committed: the next start reconciles
 
 

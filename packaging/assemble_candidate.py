@@ -55,7 +55,9 @@ def assemble(executable, notices, sources, output):
         public_files = {name: bundle.extractfile('el-modem/' + name).read() for name in (
             'LICENSE', 'NOTICE', 'CREDITS.md', 'docs/DESKTOP.md', 'docs/AT_COMMANDS.md',
             'docs/SERIAL.md', 'packaging/serial/README.md',
-            'packaging/serial/build-driver.sh', 'packaging/serial/serialsim-flow.patch')}
+            'packaging/serial/build-driver.sh', 'packaging/serial/fetch-source.sh',
+            'packaging/serial/serialsim-flow.patch', 'packaging/serial/serialsim-close.patch',
+            'packaging/serial/serialsim-order.patch', 'packaging/serial/deb/udev.rules')}
         build_files = {name: bundle.extractfile('el-modem/packaging/' + name).read()
                        for name in ('build.sh', 'el_modem.spec', 'Dockerfile.build', 'Dockerfile.lto-libpython')}
 

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+[ ! -d /run/systemd/system ] || udevadm control --reload || true
+exit 0

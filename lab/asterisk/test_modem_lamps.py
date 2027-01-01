@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import unittest
+from unittest import mock
 
 from modem_control import WorkerControl
 
@@ -142,6 +143,33 @@ class LampTest(unittest.TestCase):
         self.assertTrue(status, "poll() must publish a status event")
         return status[-1]["value"]
 
+    def test_a_full_terminal_queue_waits_instead_of_ending_the_modem(self):
+        class Busy(Serial):
+            terminal_is_internal = True
+            full, taken = True, b""
+
+            def terminal_write(self, data):
+                if self.full:
+                    raise BufferError("terminal input queue full")
+                self.taken += bytes(data)
+
+            def terminal_read(self):
+                return b""
+        control_sock, peer = socket.socketpair()
+        try:
+            control, serial = WorkerControl(control_sock), Busy()
+            control.terminal = control.terminal_backend = serial
+            control.pending += b"ATI3\r"
+            control.poll(Dce(), serial, None, None)
+            self.assertEqual((bytes(control.pending), serial.taken), (b"ATI3\r", b""))
+            serial.full = False
+            control.poll(Dce(), serial, None, None)
+            self.assertEqual((bytes(control.pending), serial.taken), (b"", b"ATI3\r"))
+        finally:
+            control.terminal = None
+            control.channel.close()
+            peer.close()
+
     # --- busy-out and the ARQ flash --------------------------------------
 
     def test_busy_out_lights_oh_and_reports_busy(self):
@@ -161,6 +189,42 @@ class LampTest(unittest.TestCase):
         value = [json.loads(l) for l in data.splitlines() if l][-1]["value"]
         self.assertEqual(value["state"], "busy")
         self.assertIs(value["lights"]["OH"], True)
+
+    def test_busying_out_hides_no_result_that_is_still_to_be_shown(self):
+        from modem_dce import AtDce
+        dce = AtDce(dial=lambda number: None, hangup=lambda: None)
+        dce.feed(b"ATE0\r")
+        dce.feed(b"ATD555\r")
+        dce.notify_call_progress("NO CARRIER")
+        control_sock, peer = socket.socketpair()
+        try:
+            control = WorkerControl(control_sock)
+            peer.sendall(b'{"id": 1, "action": "busy"}\n')
+            control.poll(dce, Serial(), None, None)
+            control.channel.close()
+        finally:
+            peer.close()
+        self.assertTrue(dce.busy_out)
+        self.assertEqual(dce.take_notifications(), b"\r\nNO CARRIER\r\n")
+
+    def test_counts_alone_are_told_twice_a_second_and_a_light_at_once(self):
+        control_sock, peer = socket.socketpair()
+        try:
+            control, dce = WorkerControl(control_sock), Dce()
+            dce.online, dce._call = True, dict(chars_received=0, chars_sent=0)
+            self.assertTrue(control.status_wanted(dce, None, False, 99.0))
+            self.assertTrue(control.status_wanted(dce, None, False, 99.5))
+            dce._call["chars_received"] = 5
+            self.assertTrue(control.status_wanted(dce, None, False, 100.0))     # the first at once
+            dce._call["chars_received"] = 9
+            self.assertFalse(control.status_wanted(dce, None, False, 100.2))
+            self.assertTrue(control.status_wanted(dce, None, False, 100.5))
+            control.rd_until = 100.85
+            self.assertTrue(control.status_wanted(dce, None, False, 100.7))
+            self.assertFalse(control.status_wanted(dce, None, False, 100.8))
+            self.assertTrue(control.status_wanted(dce, None, False, 100.9))
+        finally:
+            control.channel.close(); peer.close()
 
     def test_arq_flashes_when_lapm_resends(self):
         from types import SimpleNamespace
@@ -411,6 +475,73 @@ class LampTest(unittest.TestCase):
     def test_arq_on_when_lapm_is_engaged(self):
         session = Session(Engine(bit_rate=9600, v42_mode="lapm"), settled=True)
         self.assertIs(self.lamps(session=session)["lights"]["ARQ"], True)
+
+
+class ChannelTests(unittest.TestCase):
+    """The main loop waits on the channel itself, and tells poll() whether anything has come."""
+
+    def setUp(self):
+        ours, self.panel = socket.socketpair()
+        self.addCleanup(self.panel.close)
+        self.control = WorkerControl(ours)
+        self.addCleanup(self.control.channel.close)
+        self.seen = []
+
+    def poll(self, **kwargs):
+        with mock.patch('modem_settings.set_value', lambda dce, name, value: self.seen.append(value)):
+            self.control.poll(Dce(), Serial(), None, None, **kwargs)
+
+    def ask(self, *values):
+        for value in values:
+            self.panel.sendall(json.dumps(dict(action='set', name='s7', value=value)).encode() + b'\n')
+
+    def test_the_channel_is_left_alone_when_nothing_has_come(self):
+        self.ask(1)
+        self.poll(commands=False)
+        self.assertEqual(self.seen, [])
+        self.poll(commands=True)
+        self.assertEqual(self.seen, [1])
+
+    def test_a_quiet_call_is_told_less_often(self):
+        """Ten times a second while anything goes on, twice while nothing does; a change is told within a tenth."""
+        now, sent, dce = [100.0], [], Dce()
+        dce.online, dce._call = True, dict(chars_received=0, chars_sent=0)
+        self.control.channel.send = lambda message: sent.append(round(now[0], 2))
+        with mock.patch('modem_control.time.monotonic', lambda: now[0]):
+            for tick in range(300):
+                if tick == 130 or tick == 250:
+                    dce._call['chars_received'] += 5
+                self.control.poll(dce, Serial(), None, None, commands=False)
+                now[0] += .02
+        quiet = [at for at in sent if at < 102.5]
+        self.assertEqual(len(quiet), 5)
+        for changed in (102.6, 105.0):
+            self.assertTrue(any(0 <= at - changed <= .1 for at in sent), sent)
+        self.assertLess(len(sent), 20)
+
+    def test_messages_read_but_not_yet_handled_are_not_forgotten(self):
+        self.ask(*range(40))                    # poll() handles sixteen at a time
+        self.poll(commands=True)
+        self.assertEqual(self.seen, list(range(16)))
+        for _ in range(3):
+            self.poll(commands=False)
+        self.assertEqual(self.seen, list(range(40)))
+
+    def test_a_panel_that_goes_away_ends_the_modem_in_order(self):
+        """KeyboardInterrupt is what the main loop hangs up on. Also when the panel went after select() had looked,
+        and when it left something unread."""
+        for commands in (True, False):
+            for unread in (False, True):
+                with self.subTest(commands=commands, unread=unread):
+                    ours, panel = socket.socketpair()
+                    control = WorkerControl(ours)
+                    self.addCleanup(control.channel.close)
+                    if unread:
+                        control.poll(Dce(), Serial(), None, None)
+                        control.next_status = 0.
+                    panel.close()
+                    with self.assertRaises(KeyboardInterrupt):
+                        control.poll(Dce(), Serial(), None, None, commands=commands)
 
 
 class DashboardLampTest(unittest.TestCase):

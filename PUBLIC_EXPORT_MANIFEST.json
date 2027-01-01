@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "baseline_private_source_commit": "35f7635b4adc2aec030d6304c0fc69b37a9aa299",
-  "public_base_revision": "ca623b0612d5dcc672799a28688850d9469eb820",
+  "public_base_revision": "41ee0be80f9e2f6b7b89ebd1d2deae96a1514c5a",
   "scope": "Current regular tracked public files; manifest itself excluded. Base revisions are historical anchors, not claims that changed files were built at those revisions.",
   "files": {
     ".gitattributes": {
@@ -9,7 +9,7 @@
       "mode": "100644"
     },
     ".github/workflows/build.yml": {
-      "sha256": "6b9f56e5c81b9c1fca8f45c361e733d8d6b23f367905d7c4c0f2cceb8b204768",
+      "sha256": "e792198af7d1bcd87ccbf26e01efe3afd0b33c25cf8e002f5f438e1a6376af49",
       "mode": "100644"
     },
     ".github/workflows/macos-pty.yml": {
@@ -25,7 +25,7 @@
       "mode": "100644"
     },
     "CHANGELOG.md": {
-      "sha256": "6843dfe2ec819cdb559008a26ba3b8fb2ebeae26565ffc4cb341c1df61b54a56",
+      "sha256": "411a7a5b6b82c4512f289d61bc3d380fa0a7f36aaa6f2a001fa92c7d7d9256ad",
       "mode": "100644"
     },
     "CONTRIBUTING.md": {
@@ -33,7 +33,7 @@
       "mode": "100644"
     },
     "CREDITS.md": {
-      "sha256": "4061540f03493f705bc6b2f557983eaeec0872ff5ac274fbed7e0646e4285d96",
+      "sha256": "5f5b4e2511b9b29fb526aa5b29ec056ce3d550862b74c9fccc810aeb39969804",
       "mode": "100644"
     },
     "LICENSE": {
@@ -45,7 +45,7 @@
       "mode": "100644"
     },
     "README.md": {
-      "sha256": "4aaf60f943cb2833a10863b1e6fe7265ec0b676a8da72d4d75020b8e00ebe081",
+      "sha256": "5a942ecc74699ca0e663b7df36af8fe1acc853510005855f3624575706945895",
       "mode": "100644"
     },
     "docs/ASTERISK_NAT.md": {
@@ -53,11 +53,11 @@
       "mode": "100644"
     },
     "docs/AT_COMMANDS.md": {
-      "sha256": "6a2f0ffbe55d5277be56fbeb647f1508e9d860aa3c1e30084a50e8cb8e7181de",
+      "sha256": "51030ba53a594659cede986c16832d6bf4684cc9671fde1f00e30e3519e2bac7",
       "mode": "100644"
     },
     "docs/DESKTOP.md": {
-      "sha256": "4e8dd743fc40be4e6e4f78af84cf07ad7c8d34670a7f2875b526dcf6a6354be8",
+      "sha256": "23833069c09bf76d57118f090d8ff983920bd64985770866008f2e992f27fbc3",
       "mode": "100644"
     },
     "docs/KNOWN_LIMITATIONS.md": {
@@ -81,7 +81,7 @@
       "mode": "100644"
     },
     "docs/REDISTRIBUTION.md": {
-      "sha256": "9af04ebb9a3fb8f365a7efd04472befbe221b90a528a5fae0f73705209420d15",
+      "sha256": "57bfdbc5359dbc3b5187df2199e09539ac1542152789e6bb8baf5d36af09a5d9",
       "mode": "100644"
     },
     "docs/RUNTIME_REQUIREMENTS.json": {
@@ -89,11 +89,11 @@
       "mode": "100644"
     },
     "docs/RUNTIME_REQUIREMENTS.md": {
-      "sha256": "4539812fa2bea75e0a1a8d0164325fbf5004b427f2b13241d962dab65574ab64",
+      "sha256": "f212b44e8679b972540261458ffe557d994257aed006300647ae51ee5f7ccdac",
       "mode": "100644"
     },
     "docs/SERIAL.md": {
-      "sha256": "cd1041731492748e9deb8e5885af2ea43da3498057f0b0cb878cc7ba9ca0a2d6",
+      "sha256": "e9602aa29e209d1dd8e3117ee19ff383c291df2dc1960e3d00c9571d7f6ca2b4",
       "mode": "100644"
     },
     "docs/SOURCE_PROVENANCE.md": {
@@ -138,18 +138,6 @@
     },
     "docs/WINDOWS_INSTALLER_WITHDRAWAL.md": {
       "sha256": "0fd3a74351576388c29dba4f8fc7beb01c97570f164f74a87b37bbffe3bd4c3e",
-      "mode": "100644"
-    },
-    "docs/ads/christmas-first-modem.png": {
-      "sha256": "e0fa7d10deb0943a12c4587bb35f5b9262ab7515b49d170a6dd87f4f828af912",
-      "mode": "100644"
-    },
-    "docs/ads/christmas-she-knows.png": {
-      "sha256": "cbb22863e6cfd39462235d55a7915ced8f9c87c1696840b42af27a37e9f0e19d",
-      "mode": "100644"
-    },
-    "docs/ads/christmas-wrapping-paper.png": {
-      "sha256": "a79533ee5c7061368ac5fa12b5b552491098607cd3e7e20512cb75ad7908f0f9",
       "mode": "100644"
     },
     "docs/demo/01-startup.gif": {
@@ -357,7 +345,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/autochain.py": {
-      "sha256": "a3a725d09cd130b49daa9988140f55236d7f3ad2d4439b91da04aa3e7c05dd26",
+      "sha256": "5090bb12612f28551bdb47a16a286a98b43bdefbb628063ef30fb1c0a2a509ca",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/autodetect.py": {
@@ -365,11 +353,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/bell103.py": {
-      "sha256": "c44eb17b859bb7859007f22defe76bab43727e1854332a7a385664fd5f214e85",
+      "sha256": "f44101d5a488894d4b8a24a2e795bf2f0319c813beb54e30343d902f49576a5b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/bell103_engine.py": {
-      "sha256": "cd736691a1b9216e5d4b52b2a94b32f17b39c2a13cdaee8ca1722072380e9eaf",
+      "sha256": "cc8c55524a1d59da40a9d49d46c61cc71561f628baa700df50549c93e1f3bcf7",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/bell212.py": {
@@ -381,7 +369,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/call_measurements.py": {
-      "sha256": "61208341b7a8d1c409cce7d3cfcb51745767844fbc8c93a3cc8d48525cad4980",
+      "sha256": "e2c9acff7402aaa763ad9ef28567efbb6bb5e0e256b32e70644fe51196243c36",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/data_quality_probe.py": {
@@ -392,12 +380,16 @@
       "sha256": "1276e616755f2f09b501d8ff90df72e9500f8a31bf0d7faa038f4be9d09778fa",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/dsp_native.py": {
+      "sha256": "53b43a8c5f9e441add44715e2e8afaf6f9718b25b5dce9ce173e4fcaded572c9",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/dump_const.py": {
-      "sha256": "8a45c436c16432ecfb9b0f114f2ebff7e654af30543cfd076eb66743abc46134",
+      "sha256": "923c25cbda7d36a57d92beb67b1307ede2f72a86eaa62cdfa62d9e10d51591bb",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/g711.py": {
-      "sha256": "ebde470f48e63ec48a8f4824504db8796855fbee9e341f1da8017d8b9bd12cfe",
+      "sha256": "7f3fa7da70be363c4dcaf585f62399b73f6178dc723c099800a65cbe887db48e",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/jfit.py": {
@@ -421,7 +413,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/media_time.py": {
-      "sha256": "2d023f4ca7ff096bb2899cd8840b362405eff61553211180c5a65085dc6773f4",
+      "sha256": "e452f64817de2ad734d4ea0dd3041b76bea295e7db2b34960e697d566616057b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/mnp_link.py": {
@@ -433,7 +425,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/pcm_slip.py": {
-      "sha256": "d8239fad769b09a4cb04e94fc6a913abf57304b085d32d60a9a6c0decae96d4d",
+      "sha256": "4dcd1f81a22d6d39d1bd9d52e2326ad44e765d82056146f85d353eb22a89d298",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/probe_p3.py": {
@@ -497,7 +489,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_autochain.py": {
-      "sha256": "5979bc32bf0761ff62a3026dc93ebd2b9682b2f6e38aa5f8da828f2a4147bdef",
+      "sha256": "a7e1736a62037f878e4f5a89fb431cf476d807440d9f09bbce85a19ba955b350",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_autochain_ringback.py": {
@@ -521,7 +513,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_call_measurements.py": {
-      "sha256": "b859316bb67a1c8567db83e12d993350e9c306793ea2ac7075afa5f0c048d353",
+      "sha256": "f1843ba8215f28beba29d92f1cf53d4cdbee0335ebdcffbe6b29933ef30eb4fb",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_capture_npcap.py": {
@@ -533,11 +525,19 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_delay_steps_paired.py": {
-      "sha256": "2fc029d942efa945ae68c28e0261a9ca5eb78248a12a24680306dac297216e2b",
+      "sha256": "59d40b0d1dc6b5043be26cae04bd251e96c41055daeb855077b6b199b69b38d5",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_fsk_native.py": {
+      "sha256": "f6e3cc513c8d9b808602b30f80898abee58f8b68ae8dea497169bc8d8e3c790b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_full_dce_stalls.py": {
       "sha256": "8e82904ea51199b4fb8153dae682d9426499663b8788c697c80fccb240f8372b",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_g711_blocks.py": {
+      "sha256": "52e4e04aa036662382d8c7a8ea7e56d847dbb40b8250ce55d61a0b628f284f3b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_lapm_lite.py": {
@@ -545,7 +545,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_media_time.py": {
-      "sha256": "a9163aaa88a43306829405d40b16354a794efc79a82dddc6fba4da49c6b91781",
+      "sha256": "e95404257d337f86c2cfd5b4da3c32d7f823486bea41d251f12e0c877f3ac754",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_mnp_link.py": {
@@ -558,6 +558,10 @@
     },
     "lab/asterisk/audio-peer/test_pcm_slip.py": {
       "sha256": "2750c6c4bd6a7835c86a577cd76ac6d41f691d9b3343fca30006729f4c11921a",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_plain_after_training.py": {
+      "sha256": "ea0210a8983e2b80b4862d8a8b0fe7e2cf24b5de235f523e2d57d802234bf2f8",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_spandsp_v22.py": {
@@ -576,12 +580,16 @@
       "sha256": "c60dc3111fce99f5a59cd9e37352a66dc9f35abb7ed22955e078683f3d8cc19c",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v22_native.py": {
+      "sha256": "cce06d99c4b198bd4b81383b0db45ccc2500e49b607e3597037c218cba923c1a",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v22_rate_stepdown.py": {
       "sha256": "f6ee0f5b51ffe89603c005911741511ee95fd6ed10c044c105be688b58d5de91",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v22_s1_fallback.py": {
-      "sha256": "08bc870d6954d669f94cca3acbb856cb0f9bc56a9a97f33737011a35d10fe827",
+      "sha256": "f3b4d2760f2d46717c2c84fc450c17c703fafb2e6edb66efb2e140b7e0c8f1a4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v23.py": {
@@ -596,8 +604,12 @@
       "sha256": "ba5390b379babf205021f6e7e1af92e91fe5fab6093709af9b1bc303357339b8",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v32_asked_speed.py": {
+      "sha256": "94954ca6071fe68a34e495e4d41c26e699ccb6bbad6ece2ddad5b48a4596933d",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v32_caller.py": {
-      "sha256": "078eae40261875d924381249c62edf7ba2081385d740b7e565eef4acf9551a2c",
+      "sha256": "58dca29f3aa72a357fd2fe2b25ed04df861e36d02d3e11743f477b39bc72c427",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_capture.py": {
@@ -605,11 +617,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_echo_follow.py": {
-      "sha256": "ee2b1bee6d03e1fe4695dd40791eef3ddc954e3b5336af3428353b14cec637df",
+      "sha256": "2464176f4cfec44dd3fed6befd9dab411bf05d90d4076f3aac3cfbc99c6d281b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_echo_pair.py": {
-      "sha256": "3165952dd165f88e125394379333d37e9d27b5c86e5c8f5349c071d620e28921",
+      "sha256": "f5390a46c602bae1d13d43416790c8b07eecb18f9add71d7bf6843ab16f16d39",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_echo_safe.py": {
@@ -621,11 +633,15 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_lost_audio.py": {
-      "sha256": "cb3522cd5e5bb814c66059ec83ce9f8d222f4a7cf33502c56cc57bb584614e41",
+      "sha256": "b4ba6ec69d9dba640e0b3563cfdf9d8b44709531d695c8e07fa4124f8ef1e93f",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v32_native.py": {
+      "sha256": "9f8486d172863de1f9e2d02f90b11d29d01c3235714e7d17f6f515e7c98f6efc",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_no_echo.py": {
-      "sha256": "a730a33ed9ef5f2b062c7fa428e2d99b90caf43cd8e55e14dd4b4a8bc8388160",
+      "sha256": "bc0ae8679dbf202bb13368e54cb23a642b8feefb35e0972aeaf83e6b1c6efab2",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_numpy_metrics.py": {
@@ -645,7 +661,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_retrain.py": {
-      "sha256": "735d315670c579b4dadbd0368eabc9914c3df14401620f4b70219899c2dc9099",
+      "sha256": "876564e4c4fe851beed254a23810c929ff918f5516a0c1333ff9a73187c86a0a",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_retrain_budget.py": {
@@ -665,11 +681,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_stream.py": {
-      "sha256": "22e9ba26e8828fbfb75efcd14eb8534401d3ccb3e7e1c904b5a73bd6d8ecaeb2",
+      "sha256": "0ad068569cb38cbe2f9311929dce1a591f31403ba1ff2e9de51e0b14cf3ab378",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v32_sync_stepdown.py": {
-      "sha256": "29e7e98c85370db2f2066d8255d4ae0ffe6f4b3b9642f3a19dfb205beb54f558",
+      "sha256": "8266c96fbe5c930fb6fd538f29fe44afa8fc40302279182f9f727fa56fa2cc71",
       "mode": "100755"
     },
     "lab/asterisk/audio-peer/test_v32_trn_carrier.py": {
@@ -677,19 +693,19 @@
       "mode": "100755"
     },
     "lab/asterisk/audio-peer/test_v32_trn_clock.py": {
-      "sha256": "2ec590edf4106aab19eac4f4584f6f8cbc8ff5bc1af4c1de1703f23fdaa17ec3",
+      "sha256": "9b4d32953d54b28b53e9c48255dac5a8ff2ecaa93bd1c1972261157f24a55aba",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_answer_retrain.py": {
-      "sha256": "e3b13cdd24ad3076626b1dc18fe7b25acd6cf3cb374428e87b6b2f7314799698",
+      "sha256": "1ce3e6228d6f9dbe488069c79601c6961fe50e63b2444bedfea82b23e2024fa6",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_answerer_reranges.py": {
-      "sha256": "94166e9223ce049e736e314d937c6bfc9ac5dd94873e99ad0788dca15473807d",
+      "sha256": "9fdc6a218feaf73add90d96d0ff5572a8fc307b3a5e71b741b61bd5b24bc288a",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_auto_rate.py": {
-      "sha256": "5b037d2c94307e520d8929b935a264bb4be997b8d90d361b2d3441c19e8c032d",
+      "sha256": "ffac9e9f1e4043b61ae3219927637f5dbb603181363811ced3b74ed484018793",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_b1_clock_replay.py": {
@@ -725,7 +741,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_b1_retrain.py": {
-      "sha256": "74bab9b9c632b5b71a7652e28d4a3ea1c00a65e314b4d6018bcc3151b1c9852e",
+      "sha256": "6d5e27123315e94caa27946973441abacb9cff4786be4f1315c54314f7ee478b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_b1_timing_components.py": {
@@ -737,7 +753,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_bootstrap.py": {
-      "sha256": "1016bbe1889a7ef4acc26c1583cc624f10e4ed046a29cbd9cc54e31cfa43f80a",
+      "sha256": "78e2689dd23d886d0d1420f3b253193fc2d3fa428aa09859960bbb0fd6c1a249",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_boundaries.py": {
@@ -760,12 +776,16 @@
       "sha256": "63ad0a999e5b068a99bfbece09a015bf10318bf5cf90798921f2e33bbd007055",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v34_coded.py": {
+      "sha256": "d44964962a6f380803ec716b0817f89b352ecf9da7732a0c77ba34e92d4739ce",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v34_conformance.py": {
-      "sha256": "acb3618d1893b4201c8306190b99a1f0b33d1c06d386797b366ef93075c0527c",
+      "sha256": "3bcc54d01bf82f348e3423ccfa14cd7ae52b72dc10a05348f1ce9efbce8d5421",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_connected_rate.py": {
-      "sha256": "db14ab468c47e9c68ea7928e601044cc93d6b6e1c09e48d1a22dbe2033c33b35",
+      "sha256": "fb156fcf6ca656a4a9f49bc16292979f7286a4b4f13da7c2211c536332567036",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_constellation_decision.py": {
@@ -773,11 +793,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_cycles.py": {
-      "sha256": "2805a163ca58d9e9b1622e1a63427938f241ee021669620bcc9043bbb6362c4d",
+      "sha256": "26901d9330115f766b820f54e80315a752121258a9374a03f75428e3a788ac59",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_data.py": {
-      "sha256": "dfd359df23e41799243d27ff44055361c4afc72df8f98e9238da2b1d7669c612",
+      "sha256": "b12b305935e142ecddf4f680a378b5b0430a875308f44cf7f0fecb016d172833",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_data_fade.py": {
@@ -793,7 +813,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_decision_feedback_native.py": {
-      "sha256": "4df829a9a8c25219f1c12ef006d5ad43b11a6b105a1f55dba3b45de1a410c424",
+      "sha256": "6a4dec2e81108849b696d90d265486d9b7463474ad70ae2a63e4368f6e6764f3",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_diagnostic.py": {
@@ -809,11 +829,15 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_echo.py": {
-      "sha256": "657f2458f36701b1086ed13b13ca30f3a3016ed41ac4507748f602a92d110be7",
+      "sha256": "88a390972d3aaef64a35e44a0ee79afc2929984ec9b1af4e3ec83b59e40760e9",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_echo_latency.py": {
       "sha256": "c3d6312b332bf905cd5bcea17286d30693ff00e37ad8776cadae29a13bffb322",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v34_echo_native.py": {
+      "sha256": "872bed8d94291c40ab073e9e4132f944d2bb955095bb081bf2a8f37b2a94736a",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_equalizer_backend.py": {
@@ -821,11 +845,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_establishment_recovery.py": {
-      "sha256": "ca872c7527b99d70c116567312af06e612c4f9f9d3ce1930dde700491b32549c",
+      "sha256": "7ff370014f8f9eec86533332958d0f4d2434adb75f10a9461815067643f738db",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_evidence.py": {
-      "sha256": "dda2bb7554df800a61419232ce607b41e190adc124c43924d9b685934b31b8aa",
+      "sha256": "c7ec5352e90e290cfb5914d30ca99ea46b67cee6c28e034dbdb6d5d456ebbda4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_fallback_menu.py": {
@@ -853,7 +877,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_freeze_guard.py": {
-      "sha256": "77394d964a385c3e1eac86a789dca1826502535c9d004a8b8be19ea770b7294e",
+      "sha256": "eb66ba93e980efe48f2b5e8a307d5845541d7768cf647b7fe5be871809107786",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_freq_offset.py": {
@@ -877,15 +901,15 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_info.py": {
-      "sha256": "451b76931926c972d1454ceec069fce2aa44ffc630c0423676650c639b1725ec",
+      "sha256": "35c144898c226ec814deabe91ec960d90d84cfc1e76bb3749fda0646938d6be9",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_info0_recovery.py": {
-      "sha256": "c24e766927a54c8e4bb0730567453c4e10563b491ab8911db3b5ef6be07d726f",
+      "sha256": "eab65f2a8866709a3f40f0e3c8192e7e57883221db238811df84b997935d5897",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_info1_retry.py": {
-      "sha256": "575701202cb7e36460ef66014d2c997df3e6ac2e11e27d2349e8bf5305b7fbc0",
+      "sha256": "ce037a0a7e66597eb7c275b13e43c15b627903f7d4646f4c29a7a36ed015434a",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_info_hole.py": {
@@ -897,11 +921,19 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_interp_native.py": {
-      "sha256": "cca4cfa8910aca31dbfc5933cc3e54936804d6ef6d53791806754afebdff1d4f",
+      "sha256": "b84f9eec28d4fc356c966c8bd864f9514521eee3dfbe38fadc2a1af9ccfb8da2",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_l2_guard.py": {
       "sha256": "f3aac09f3ea752787582b053a6529de9ea7ed2bfcc564f24190357bd6b1d83d0",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v34_late_answer.py": {
+      "sha256": "7e98568a38e97de5623ce36c2db19190aace8c4c28406ffe31152847b1b4dbbc",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v34_level.py": {
+      "sha256": "77daf89ad073ac6489cfde47c6200ec6abbbf86a3612aba200535c185bd139b7",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_level_and_retry.py": {
@@ -914,6 +946,10 @@
     },
     "lab/asterisk/audio-peer/test_v34_modem.py": {
       "sha256": "8c4e124c8a6e759a9b0789bb9d11422dd2b030a8bbabbd4192531d4a2a9f37b2",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v34_native.py": {
+      "sha256": "67cce621f2ed279f83d8d5707516d5279ba2c5c86930a11e1fe3548eab90bf01",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_net_rate.py": {
@@ -953,11 +989,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_p3_stall.py": {
-      "sha256": "ad037846a791abd355d596bee72a9d09ad02ec0e568759b6df853abb1f4d2782",
+      "sha256": "112d10e3ce748cb3bbb1216cdd26a71d8110d5587182c5061fc787260f36be57",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_p4_stall.py": {
-      "sha256": "42f43de3c81af9dad21f3beabd26ce5b324528b7859c36e873676311cb2f89b6",
+      "sha256": "8d0a26fde8419fae3bd18f6e922ca775b884f3d380a7854b8294e606dba084c7",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_passive.py": {
@@ -969,11 +1005,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_penalty_protocol.py": {
-      "sha256": "6404a3985160ac262a248ca45cb37de5fecece92ca96802356c661c588b0f316",
+      "sha256": "bdb126ab995dd4cea963b44045adc24aa36b6214db6aae8237b529c531ccf38b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_phase2_distorted.py": {
-      "sha256": "90dc5df4b13f6276076b7456cf3cad453cd472f715fce2472dfabae9a4e0f719",
+      "sha256": "b9cede16e20a1b359732aa77ba57f3483e1e95c7a345fde9321cca9a7483134d",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_phase3.py": {
@@ -981,7 +1017,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_phase3_dispersive.py": {
-      "sha256": "d04a6852ba82c443dd2e5183c0e688c9fe8bf512b8ed38b248b7beec5a8b4e57",
+      "sha256": "89bda60cd57dda45ded97a9c580ccc7376a63f99e87f76cfa88bbab901082c09",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_phase4_dispersive.py": {
@@ -1001,11 +1037,15 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_power_table.py": {
-      "sha256": "b0f85b9ab2650ea93c7488ae7fcf1ab4c5fda9582ebabef5b34b3337ecef648b",
+      "sha256": "1b5f742c08028d261a86eea800be512c498a982952169166aacdc50c5ad34bf9",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v34_probes_ahead.py": {
+      "sha256": "f2d0af02293731cf32da863af94f52dd7c43b195045ac4b26502698079b28f18",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_projection_steps.py": {
-      "sha256": "dbe83ae680625460079811461e66c10687ca1511e3973622d574eeec9b505f9d",
+      "sha256": "1987b7934170185e0c95342d9b145638262d9aff56c27b1d9020526dbe5ac779",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_quality.py": {
@@ -1021,11 +1061,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rate_change_transfer.py": {
-      "sha256": "ee7c8fea0520bc38e4b2e3a4bfb6e106386d314f112baca5d6d4bd310d9e3e2d",
+      "sha256": "94ee3d141970a81e6cf983be01b7f1d180deabb7cb72a4315fae00e093f9fcc9",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rate_echo_step.py": {
-      "sha256": "1ca91fab418572c14a82c13eab84990caf609c274860f4ca31c26740e9798997",
+      "sha256": "7f5d48a1ee268bdf6fc3afcee2864a78094a694ddf9ac8348dd822e220e1c005",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rate_select.py": {
@@ -1037,11 +1077,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_realtime.py": {
-      "sha256": "2d3574d9e5a640f51343d313c4dbeb136efdefe287c7658501d537fe14b599ea",
+      "sha256": "ca5648fccd0a36acbd995137323ba134f0fb3f453752170e07b9ce237e708029",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_receive.py": {
-      "sha256": "388589b6f2215681c3e300ba03ebb84608dbb06606f830c036d99f5b79fb0c04",
+      "sha256": "e4042465db620048ac780bce4b4412366c415f044ba3c35e6ddef0d4bac07cfe",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_receive_dsp.py": {
@@ -1057,7 +1097,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rollback.py": {
-      "sha256": "66d1402d58bd5b9018a277a50c04730a21932b319a526b5bca8dccd5aeefba31",
+      "sha256": "19ae8f6a23470bdffa270bd7a551774a861ae2d873fc9ede93706b9b4b987660",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rx_16pt.py": {
@@ -1077,23 +1117,27 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_rx_jprime.py": {
-      "sha256": "d5345bbec193413ec5c3cd0531360b33201ce0b08f594de0c0e298c7188d50db",
+      "sha256": "8fd155bd19ad1ecdc16ca669ae70f9e719ddde117b4d88fca13ad38a3b42d55b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_s_detector.py": {
-      "sha256": "717cdd8b4cbc1e69e44f23cacfc47e3179dc59c758503c19f4623de34170e02a",
+      "sha256": "bcbee08ec98b6d3a3ff61e2fd8e5a9c68d8694869bb40ed9aedfc2a1da426961",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_staging.py": {
       "sha256": "4f949ae6fb94c0c70bc2ee3aa6457227a986e7c09c9ff769e912abd83e780d24",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v34_start_tables.py": {
+      "sha256": "1e40763860c23c08c29437898af9b4ad052add370053ffb4ddb59672ca55d015",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v34_startup.py": {
-      "sha256": "3e701d9a9963977d2fe48074dfab5deeef0fa9cc9d878c5e2875a25743c7b6d8",
+      "sha256": "7be4f8df93b0d289efdf3a4f9ac4661f94f939b9a9bd236b67fead64c198d677",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_startup_work.py": {
-      "sha256": "14f0df0d7f0e605ce3367bc2293d95df4df40180da4bb5fc42f37e357ce4bf11",
+      "sha256": "889dd6898086a80fd9ab79e1904e4f488dff1b1063bf53eb00ddefbf83695c16",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_step_matrix.py": {
@@ -1101,7 +1145,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_streaming.py": {
-      "sha256": "10b8a897a4ba7b8adc72a0522b51bdd05e12cb010575d8c9316d027880dff14f",
+      "sha256": "326719d39ca1ecbeb2f2f3ca494fcaa2144f88d7e242de0665cbcc87cc57eed4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_survivor_state_sync.py": {
@@ -1113,11 +1157,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_training_gap.py": {
-      "sha256": "4a9932353ca9d2f6137a1d9e24b7082e6bf600faeeb84c03c96dad7c8b3ee05d",
+      "sha256": "1efcd9708e4167703666037a33dfe294ddaba4adb34bfbdf679e525d2fae6b24",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_trajectory_grid.py": {
-      "sha256": "1e517c3e348032342b2bf86e22ae013c37dfa6814a7b5cba08ccfab966d4fbee",
+      "sha256": "ac36fe77924b28fc1aa30d04710ff7aa4a43e8da158f7323d0a5fc371926c075",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_transport_feedback.py": {
@@ -1125,11 +1169,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_trellis_native.py": {
-      "sha256": "190ad8793b2eaab9d504386f8d331fa99e7a6414e4462e439159eded46d3de6c",
+      "sha256": "d5e9b4d4874473bdb07e3159f05624152898cbeb0ebf6734ace2dc8c5e88b853",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_trn_clock.py": {
-      "sha256": "e6b790755af520a34d87d9c97d3c2779060051411fc7e3a86f6f07c0b0bb11f5",
+      "sha256": "7bd3b51363d787238ba0f7af1d1d628a1f409ba9ce6e81879aec6935e7cd67ba",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v34_trn_clock_gate.py": {
@@ -1164,6 +1208,14 @@
       "sha256": "20d5a4318f4abad04b0979d9ff731a5ae85675d4bba9abb32c142459b4e04825",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v34_trn_start.py": {
+      "sha256": "9bdb8a61d94fb81c308a706da95f62c4df9a1c7f837fd060bc060f141d085dcd",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v34_tx_clock.py": {
+      "sha256": "0b6dfa0468225723960803a38106ed20c4848fa13e7188b26a6360f251064b25",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v34_tx_underrun.py": {
       "sha256": "abbb0fb5c8a15b68755359a29a1d004ac5c7d782fcf8479f674013e6ecd6a819",
       "mode": "100644"
@@ -1176,6 +1228,14 @@
       "sha256": "541b8675928b98fb07a77c9078d6d7ae40a450ebd4722562b2b3fe8647df438e",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v34_watch_native.py": {
+      "sha256": "70b417bf4cf29cdc82ae416b1aa7b8854c5a8cca3b81b044f04b3bb0e37a67df",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v34_without_numba.py": {
+      "sha256": "bd009a518eb84b1de8f01ae116a2c191bb153e7cd3fc7d0b112d915e8f5e24c9",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v42_default_parameters.py": {
       "sha256": "bf914b77b37a81597c918f3b0b153faa80eec8cd3d011fb56eb73f1f0d086bff",
       "mode": "100644"
@@ -1185,15 +1245,19 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v42_establishment_health.py": {
-      "sha256": "84a75d7df6f9065fb0dabd001a1be01541b468935b028442d77e8024b14ba4c2",
+      "sha256": "81144b8572c44f5b8f4a317d778fb3fc5e366dc30f4d0ae6ac4fb1b88cb2e811",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v42_lapm.py": {
-      "sha256": "e605a011863448daeddc165a013c05cf43a2eed98150f4e30d9d63b12b16590b",
+      "sha256": "3bebf8e556705494981c83e771baef51a2fbc2b32de7ac8af73237bde343edef",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v42_layer.py": {
-      "sha256": "0123766d3b1f5d3106d41a1f70e05cdb28e24b624ea4ca2488a1e7e33417b05a",
+      "sha256": "11c385741d512ad333ed282d4ea932e6633d5c11ea47e615dca6527d80909e28",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/test_v42_native.py": {
+      "sha256": "84e7e95a263f75eb45794c8ce13e9c06c1654bf8c66a52a76468e0be20bd4515",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v42_no_compression_interop.py": {
@@ -1212,8 +1276,12 @@
       "sha256": "1fd53a23cc6ebeaa4dd894904790d20a502a1997599425a24afe12e8d86cac7c",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v42_raw_bits.py": {
+      "sha256": "2a6fabde9526d56f34c3213b9a304b40e69ffe7111da8fd4c3cefbe978787a6c",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v42_rx_batch.py": {
-      "sha256": "7d215a5a2791a1ccf0b394074f9886fe7dd849c0148803371fa498832f9d3b3a",
+      "sha256": "0f248dcaa0ee88153fa29af42fc57fd6ff0fc37c1d9cdc062f10241e280c4c4c",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v42_tx_batch.py": {
@@ -1221,23 +1289,23 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v42bis.py": {
-      "sha256": "d6a4db6550aed90a29b04c0f32a8f52a8d47dfea156d09e8c256e0a079e052c1",
+      "sha256": "43127b60e6c64df06bc2d48be10aee7d655b0999cb5b020fe63367d15df0b2ee",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v8.py": {
-      "sha256": "de4c11daf258886aaafd219ca16278f4e442ad9a37714b810759fbf8dfdd1f01",
+      "sha256": "39fe396c6e2716294c58b0a087117c62ef5160da83cd7f05aff1cbe2301e385e",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v8_bit_clock.py": {
-      "sha256": "c3f62b11657466f7bab6b40c928a74cf71ba87b979260c71a2d7c6577f8b4be0",
+      "sha256": "b914216968fb3fb860baf699d95605f94834b0ec2be529d3404e9d7e11a49e9f",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_analogue_caller_engine.py": {
-      "sha256": "1a044381a16a8aef2bca4f306bcd3dc3e80241fe87abef9ffe1d0cbeab4e08c9",
+      "sha256": "dfc1cb35507b92db17e14285d9d3be53f8499ab6ed1d80dfd2a8d0a0fae63a1f",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_analogue_caller_phase2.py": {
-      "sha256": "59e98a4a4d2a68ede4fba0638a6ed345148f7737877937a35b41d8fd74c6854d",
+      "sha256": "47e19c80ba87345649dacbf2090daa436257720644e816467d096120e5db47e3",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_analogue_caller_phase3.py": {
@@ -1249,7 +1317,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_analogue_phase4.py": {
-      "sha256": "f9d4e4fb5c83ff065401042733d1b1e98ad56003d016c11cf737be7c253dbd71",
+      "sha256": "8eae830c83c104811de2b747a6b244ca2bc2ac3c1416a9680624e705c519dc2e",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_analogue_upstream_tx.py": {
@@ -1269,7 +1337,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase2.py": {
-      "sha256": "653bcd0a0b68f3c614cec1ccc9901c5bdd02d9b2f317f839e8f6ef2723cb6abc",
+      "sha256": "b5431737a0d49cd47cedc0317d7a9c7c6bea018899544093a79b70d2e7ca4579",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase2_control.py": {
@@ -1277,11 +1345,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase2_engine.py": {
-      "sha256": "451184fd46e2d4725cb80259eaec43a224169eb5860ae241ed554ff1cc65f40c",
+      "sha256": "21aeec87e3dadb574b7b52f38c9a1c632428d2c341d9c88161ab54d0a9e08a5d",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase2_rx.py": {
-      "sha256": "77e900d58af3bf85de9ba265764a30b547a66bbe652f5247ee3e02d2dc1499a4",
+      "sha256": "04c2553c823896ab5917e327ea1f736ef164a5954b94abb640dd05832093eb45",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase3.py": {
@@ -1289,11 +1357,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase3_session.py": {
-      "sha256": "5b7200a7258003216a2083c365044ca1ca825e951a150f7a62ad469cf167d700",
+      "sha256": "e059b0f8d5d44e46f61dbe51861cb4eab63c61e4f44af8dbf756703d2dc6d951",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase4_rx.py": {
-      "sha256": "10baf3368c65996cb5e28e861dfaa4d81d22b1826586a48f19ff22044a8d3c94",
+      "sha256": "6a8203864085311a834a33a925596658bbbfeb1a3670ee79b737e0d4e91560e9",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_digital_phase4_session.py": {
@@ -1328,12 +1396,16 @@
       "sha256": "bba3b52b2a183707d31e3c4dd41486ec0c4bd5432b81f96921993f0b9923519e",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v90_native.py": {
+      "sha256": "0f7b6376c3c4f12956be38e682c1f856a6d6f15ca380fac0089ed1e0a0c84d97",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v90_phase2_probe_levels.py": {
       "sha256": "496881aa13422e45787478b66c4c053c4d1787eac24050c9ea49163f0b638202",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_retrain.py": {
-      "sha256": "336e04446fc60a9211516f36ad5a48934eb3da1894d9ca65c5e5513151973ef7",
+      "sha256": "c23262b6afddd2fc4eb6f02f7b861efa092a71e60fbef40476c247f0bce15f18",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_s_transition.py": {
@@ -1345,11 +1417,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_upstream_rx.py": {
-      "sha256": "fa26ac1f795ba77fefc3d0149537466f98ffc5a3b1db6510b97d76fa6f08bf5b",
+      "sha256": "93211d67dfa7f8aeadb534482d48f3a62a71d0114a660a7bb211a0a59d8801f7",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v90_upstream_session.py": {
-      "sha256": "6c8bbdb344750f6716ee5317b342d001499b67060b6546f41e64fa1bb360b654",
+      "sha256": "1202983546b1d6ca3532f8278174cba05651092bfeebc57eb25207f5e147619c",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v92_analogue_phase3_tx.py": {
@@ -1416,12 +1488,16 @@
       "sha256": "290ffb19c213c9f1c64d774f3da9933fef54ba4de1ae3a3f3829a5fd86bf52c2",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/test_v92_native.py": {
+      "sha256": "29bc43540888c40a10058f25cef1301e5d988fb2facb6d2b89feef3f5ba8078c",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/test_v92_pair_session.py": {
       "sha256": "5252bd101d332555c4e92445548c5bd9286be9decfcd653c4289728f38677f1a",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v92_pcm_upstream.py": {
-      "sha256": "1ced1dedbca6576482969d70c2470ae7c44d04515ee70d660402a2f116e7f6b8",
+      "sha256": "15bb98ed751bb81819a33e3162ddcecaf1ef1a63ed9c7a307f25ff488bc62572",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v92_pcm_upstream_line.py": {
@@ -1441,7 +1517,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v92_phase3_exchange.py": {
-      "sha256": "ee5bda171d354ea9da402860d2c8ad850fac47eb653a8fa9d9501641968e3eff",
+      "sha256": "2d1484afa6a19a109e968f536f03bf7a86f1d5ac85d92315f5553525de5a29e0",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/test_v92_phase3_rx.py": {
@@ -1525,7 +1601,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v22.py": {
-      "sha256": "9a14425235a21bd3730a70553168c5b34227e583509c33b1ef8a2154c26bca1a",
+      "sha256": "75781734b49778d96876c0fa22d8ebe4791bbce39922dd0b512e82c9c278a901",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v22_audio_loop.py": {
@@ -1541,31 +1617,35 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_answer.py": {
-      "sha256": "35afd0ccd3fab6fda4230a64a4f2007ef9b36f76159b414e835f7e6827b6dfe3",
+      "sha256": "0a6c0c38c2f1abb045f303d2a9656e7fc6cad775914f3541fed681dee2375dac",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_caller.py": {
-      "sha256": "65049e7b82d6b01b52ebf3356907fb3ce9b293d3f5a7c61c731365854b6363e3",
+      "sha256": "27c2ce5d6ae217e66038b9a66cd24cd4444a7327156d053f880cad7783ddd872",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_loop.py": {
-      "sha256": "8b0d6d21b6c46aed21caf9687303632fc65b0c05589e5f73543fefb8e64f6ed3",
+      "sha256": "f8a8f67fc423c4ccc5ebd585b67d5a2deb2b9dbe55c891a5fe5dcb5a53d21dd8",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/v32_native.py": {
+      "sha256": "e7d41b946aa72e327a251464897cb7c22a95b0529a8e5d998287d7b1f4755f33",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_rate_change.py": {
-      "sha256": "e89a51ad7d153c5b8427c8722e5b47bbb6c6f2efbc2ecf04138990b47a7b1a85",
+      "sha256": "3c4e501fa57fb033f0a231179e28d6527511a5dcdeaf443bc9418d69a1ec6088",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_rate_session.py": {
-      "sha256": "67c10720d3ed7ddc71beecca3b84bac2d5e61881b3783d3b55aeb070b13546da",
+      "sha256": "bfb8af2be7b1febc293d2a13fc91807f440eb85e24639863636d3922f3e9e05d",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_retrain.py": {
-      "sha256": "9527730373ffac23162c79c280984719e756234e627595780da7896dd14e9623",
+      "sha256": "1e91dcbbdb3f2ac152bf88c0a71dca85a957edccd967b1962eda9e39df056bf4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_rx.py": {
-      "sha256": "3f3b5de5100ff876bc0edf3023d2024c4d97e4272b6c818caf433936e5171812",
+      "sha256": "8a79a0217b835da88942d1aa709f167bf3a065e1825e0fcea27369e592e6cf63",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_sim_rx.py": {
@@ -1573,11 +1653,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_stream.py": {
-      "sha256": "e182f2323df72a05f03c7064bc411880c4dcdc4aadc61925c1533711837406ab",
+      "sha256": "64803987857971a0b5edf27cbfc554da428ad9afa25f2faacacea1c28e7a03f4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32_trn_clock.py": {
-      "sha256": "e4cefea19cc14d92ddb7b79d8aeb625350a2d014e920b271ae417b94cdd13a6b",
+      "sha256": "7a916f599b5756e01f78324eb77f637703d12893de4da63d1e91e36d93411ee6",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v32bis_tables.py": {
@@ -1585,11 +1665,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_ans.py": {
-      "sha256": "76595424009e6d18d1edb2fe6f1ce59f21bf5e601db706ff14c36ad2df6b6ce4",
+      "sha256": "ab09536631718065956cfbc9ed23611c916595a61d2ebf5250f3ebfe0d96342d",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_answer_modem.py": {
-      "sha256": "11dee4e6f5e6a883abdbf8374d7820688938e130ff53f039a18f54e19881b464",
+      "sha256": "4b7c81b77f5b416cb960ee5539315274faf773302f1674a61d90d1f632da181b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_audio_loss_probe.py": {
@@ -1597,7 +1677,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_auto_rate.py": {
-      "sha256": "c1ce683ae9d1d013a7ac90d6bb5b043a272963c1b1400c7e1ed241cae071e5b6",
+      "sha256": "667d1367fb8bc115fafb0c6bc8ced23ee9d0a97addf304b869bf0c64eaba600a",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_b1_reference.py": {
@@ -1605,11 +1685,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_call.py": {
-      "sha256": "f5bf0ea39fe31e90a4892006ccbf3c7a5e4f9bd0bbf598cdf9b9ef0c9ae88fd3",
+      "sha256": "733f59c6851333f242591c0e27ee8a3405aa439856951b21a51b7ffcea3a55b1",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_carrier.py": {
-      "sha256": "716f66004a629585790ff3bad5f444c47c1c19bf371659609b2f46652146013f",
+      "sha256": "fde78ef30b184ddd4ec70f7e6de2c4b61f8c0c692d8216f77dec1427b09f88b2",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_channel_controls.py": {
@@ -1617,11 +1697,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_cycles.py": {
-      "sha256": "74e81f84853b838f11737b085d30c9776b1e4ed79dad98dfbe4a0432f86d3205",
+      "sha256": "1351f09189b162005544697fa64abb661f4267c327d0b1e8d3bae04be604f02b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_data.py": {
-      "sha256": "4a55537fa14407318cf675908b1635de7b86b5584d08241fd24bfe808b73113c",
+      "sha256": "9e59bfffa4c812d0ca73dcd9253dc3c5db920688db0a6713607fc6c3f8368add",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_data_fade.py": {
@@ -1633,7 +1713,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_datarx.py": {
-      "sha256": "877da428b7c0536739bee6233b802868ee05845cff7bf1c4242e48c2643072c6",
+      "sha256": "29fb1577474cde0888040eb952a42addbd2bd10edf80dcd6d26b4eeacae28656",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_decision_feedback_native.py": {
@@ -1641,15 +1721,15 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_diagnostic.py": {
-      "sha256": "70ccf8fbf7a197916fa61729507912aa3ae99d68432f273800230f1bb90b20d4",
+      "sha256": "51c1c94bfcdcc4d04db065a59c97cb298c5330bcbc012b276e556272fc0c27c8",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_duplex_model.py": {
-      "sha256": "97e9037a05925a32aef332132914b7db56f18b3ddee6a87022708968ece941be",
+      "sha256": "6afbb1f7c0721cfad399c2cc0a7b844eff6f6fdfd430ac342b622058d1ea81cc",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_echo.py": {
-      "sha256": "396e8375f03af4d3c8a4cbd09f8356facc0e2bd23bcac4b460021c7131ad538b",
+      "sha256": "0280103e140ea8cdbbb3d3ec76948bc5709ecbe413d8a7f1731f855b9f23e1cb",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_equalizer_backend.py": {
@@ -1657,7 +1737,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_evidence.py": {
-      "sha256": "478d6ce2c7d444dc6be98c778beed422a82ce4d007086c71c215f304f62fcef0",
+      "sha256": "d22053977f79870d1c8660c26529508d66f4dc026cb40328740f8936d3de1f10",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_feedback_native.py": {
@@ -1681,11 +1761,15 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_info.py": {
-      "sha256": "dda129383774b20111b97f58497ab237680d40da0e27a6becc0403128a1b77d8",
+      "sha256": "bd93767798a9207d7d8ae67c2ccba84202635d54807fe52e3e9c47b30593be4a",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_interp_native.py": {
       "sha256": "e534e5ab17e21c99a7c8cf00ed36f95f37ee0cf6a137e88d271c88ed0d9c0a64",
+      "mode": "100644"
+    },
+    "lab/asterisk/audio-peer/v34_level.py": {
+      "sha256": "3020bc07d5e5c8309db163aa2aa1eed965033b1f50f8e98fb37ae48854cc97b3",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_loop.py": {
@@ -1693,7 +1777,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_modem.py": {
-      "sha256": "5db65d1130364233068b0c5a6865edb08714d3c6ba9b9402b935c2ab2d12c036",
+      "sha256": "b459154391bc8fc25c67dce1899866cb2114c05a149480bebadab8f27ffe607b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_mp.py": {
@@ -1704,12 +1788,16 @@
       "sha256": "f2e87a47290b5503497f53c1bd329399be369d0f0aba8e1e10b84feeff79b3bc",
       "mode": "100644"
     },
+    "lab/asterisk/audio-peer/v34_native.py": {
+      "sha256": "2a3687dfd5c3ebb95b5495933ebce65498be016b4f249359aed66ce885bebe1b",
+      "mode": "100644"
+    },
     "lab/asterisk/audio-peer/v34_negotiation.py": {
-      "sha256": "eb26858bc5de62a799858f727cbcb3e81ccbf283a5efe8bd32a9e4507e1616ec",
+      "sha256": "c4f5fae64be218d7348c9520163b913074bc4db217f1d07b2981f072fe8102bf",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_net_rate.py": {
-      "sha256": "481d73d7a32a83cd1791758e14540f48b045ec98c38435ade7922c551954539b",
+      "sha256": "8a0c3a7890e974399b94582506d9c2abf949d5af41c694662961e192402d58b7",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_no_v8_detector.py": {
@@ -1729,7 +1817,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_online_control.py": {
-      "sha256": "dda4f4258ede5a97384fcd528e0e37c918161e2851e606ef6f920cbfc6113513",
+      "sha256": "1fcaba0c546618d59ec5c04622250510e2c3ffa002e877831e2f0a8f7d3b8807",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_passive.py": {
@@ -1741,7 +1829,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_preemphasis.py": {
-      "sha256": "e00d56178bfbc9e59a9b9029ec210068a2b86aaac6e780f0c54abfef13bdccbe",
+      "sha256": "d3fbb53710c3867556d69a7a525ef9a72b044a25952b66f688ebee8084aa9c52",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_preemphasis_coefficients.py": {
@@ -1749,7 +1837,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_quality.py": {
-      "sha256": "d5abda1f211272ffdbb1a6d189831914e0956c4c8398d63f06e58a5657dcced0",
+      "sha256": "6afb3c0905ca4fb7cbe0318df89f6b517b42b269a996e2784a50c289ec91875d",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_rate_change.py": {
@@ -1757,39 +1845,39 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_rate_live.py": {
-      "sha256": "8f17425394dc49112aa888c88d47ea5effa9ffb9f600681b0c910a56aa9b6378",
+      "sha256": "0e51468c1784c26021ce074825cde23488d29a4a789739ccf5273bf865693c24",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_rate_select.py": {
-      "sha256": "3697a51856c9efe9239bf72328591c1905d266b960a7258de2d56db065f4bfe0",
+      "sha256": "777d8b88169a72cd972e94e4283373d7329325dbc92fe204fc417082b75e5018",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_realtime.py": {
-      "sha256": "348b0ad295ed0f930b31c0c78634b81b13588d40985482fabc9917dab10b4d37",
+      "sha256": "0c3cbf30483e4a8c8c49a6f6f1193bcb5d1356d0394a245dd176fb853f699846",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_receive.py": {
-      "sha256": "06fa49177fd63e60a8bf45312711d5b13ae568a91956f26174887ccda33d6e90",
+      "sha256": "8e9e6d9446cbe516f0876a4e01a1c120e397cb9ca00871f436ee34450ba21b55",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_receive_dsp.py": {
-      "sha256": "b71d1523980fa42592a610c65f145413295c041c7f952ec1841dbd040f17805d",
+      "sha256": "6f752a8c5bdb34e2c58f5ae9b7171ae2d915ebc57cc320a247dc2ca71991f7aa",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_retrain_budget.py": {
-      "sha256": "a57ab6f27368512f23deab2a08ee245bce9ba694b3735dabd4628579d7f72eb0",
+      "sha256": "9c9a2c96ddd95ed32806c20b437e377458349d3345694de8839b501b91178a2d",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_rollback.py": {
-      "sha256": "b69be85c30570038549cfee40df31601664f4f7c6c2d8dc354786ebe47e1c804",
+      "sha256": "451259186b66227b0c3b90c89f8ccbf2f92861e59f62b69c6d1c063055190fdc",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_rx.py": {
-      "sha256": "d0622ef6340436bb1fdaee83ee787f190fbc389464e10e12dac5e2d6c451f231",
+      "sha256": "d0b9bac5509a16ece6ca1c4e55a0f3a9001ffcf30224143dcdd5791cc53fcd87",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_startup_work.py": {
-      "sha256": "f409632a0bd8eceb8e9590a79438642c6ae69f17147664b95b84c19b7c2b3120",
+      "sha256": "7d00773e0249a8ced49142ef7a065c31e38768c217297341ccaa54979ae450d9",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_step_matrix.py": {
@@ -1801,7 +1889,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_streaming.py": {
-      "sha256": "f6b449fd3b0f37138d0117eb17ab46c9478f2fc41f484ba18932f3598d96c35d",
+      "sha256": "d14b2eb5528f3c176c18ac71ba11297467391fcf4ae11b86d483a7f2c21e5d0c",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_sync_audit.py": {
@@ -1809,23 +1897,23 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_transport.py": {
-      "sha256": "394fdcfe8d0db9515e3e40f0df556fe57bbbf945c26ae7037a39a9146b0c078d",
+      "sha256": "a65f9498feb827e03a47127bbd4734306226a6fe81de37fb1566bc55d8ae9d97",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_trellis_native.py": {
-      "sha256": "14af2a8bd6e1a825128b87672c8484e95ab31d8f5b472835f7909fbb0befc81e",
+      "sha256": "7e85e41904fefb757d9a3f429ed5d04dac54de08f37059833d9eb3dcbc4031c4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_trn_clock.py": {
-      "sha256": "fa5bb012af315efd9629a0a35c6129d8684c6596be160bd26e40cc0a08bdbe26",
+      "sha256": "67b1b14b9084a121d30723436a32307310ae2e88d7c4228bc5edd412866ffb2b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_tx.py": {
-      "sha256": "8c95a939e41382022b3763fd220058438b85363780ae2454232abe15ddc63cd8",
+      "sha256": "5981b49c56a4e8984d6b35316d255b405a567e9cd25ba95adb25ce602327ce71",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v34_viterbi.py": {
-      "sha256": "2a9092e622aee9ec0709a940dc1bcf368425ce4390c122bcc0585915068af0d7",
+      "sha256": "6bd6df58984532e62e55340166789927d58a39addf29a2749781e72dfca52041",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v42_detect.py": {
@@ -1833,23 +1921,23 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v42_lapm.py": {
-      "sha256": "a0063ea01b60d790c049a43c5ac7defd33d37d3c44226a9f9b1dc5a315efbc85",
+      "sha256": "1350117a23bf79c75d8631db3e3848975927b895527fa8af200282e29f3de2c4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v42_layer.py": {
-      "sha256": "6c838f4ddd301fbebbe863e41b43f85ad445f7580d5371be7e36f15d837106bc",
+      "sha256": "08ffb8db024f4deddacd7c51f9f6320b2c2985ca04fe296677a8fc75ad0889ec",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v42bis.py": {
-      "sha256": "f58fad7b896c353b9aa9219731d6a59ae8e6b40381bcfd35d02e05815f061cd5",
+      "sha256": "60cdce9e48ec4620aff69d0945405ab9efd1885a20a7915d7ed829d1c725b081",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v8.py": {
-      "sha256": "77cd72f82f4d478cd142e79343738630cd0249fc9e9431776287fdad60c5a2cc",
+      "sha256": "dd58eb23e104d2dc9e9ee18f9d43e35e8beacedee8fb85da70fa2dd16ca2722f",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_caller_engine.py": {
-      "sha256": "57fe572cbb1e171a5c94a193c1edf16476a5268ca6a54fdcd87bf07adde19fd5",
+      "sha256": "a2f47d6f042946635a1e50e515932af9b4a174d1229ed1fc771446411a94e631",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_caller_phase2.py": {
@@ -1861,31 +1949,31 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_downstream_rx.py": {
-      "sha256": "b1b8acf15403e5aab378d3737392ed5cc063eaf0db94169142c2ccd84e839ea3",
+      "sha256": "1a9fecb91be64851c9af9df4b3d6ffbceec7f34b1a1ece5ab4edaf9726667616",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_phase2_rx.py": {
-      "sha256": "5ae0e63341e4244b76b30c1d165575137abb6eaeb01b42dff0f30e98a25c7f3a",
+      "sha256": "7f3b750fbaf9f6ffd4bffd5613c4d34b9a8ae9cc920fa9f65fcd5a7851ff1f10",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_phase2_tx.py": {
-      "sha256": "57d056e4c43605bf4bb0a4087a81aa6927fc6230e5a35b8d988d77728e67ef26",
+      "sha256": "c83d5746dc19a9d54524c8a529b2a1bd96cbdcaa49b6f471ce8b17c5991dd02f",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_phase3_session.py": {
-      "sha256": "44de65f53ea84dc034038518af2413d455d6368b88806314ed7045524ff1f22f",
+      "sha256": "4c1d9fcb65d7572d026dfec4a2d15480382862056ad70a63192e95847f216966",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_phase3_tx.py": {
-      "sha256": "f74da066128397abd2b7c1f3b457329ed6f72e67918e049edb515148bc5a0de5",
+      "sha256": "5c1ef2fa95ac98c38ffb66e125cced1d6658aac581eb113e1a9b00e4b7feade5",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_phase4.py": {
-      "sha256": "d68b5de86b992386bd806f653819e218bb9fdfa8435ea4e0dc9bb22ef640dcf4",
+      "sha256": "c397393dc471457d9636d141e65229bc0c662c7a3597b544fe9965ee251eb863",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_analogue_upstream_tx.py": {
-      "sha256": "2ee426784b874fbba1f9a33899fc83f778f7eb3ba2f232f7455bebc1f421bd59",
+      "sha256": "b9561dee694cdaa3e226a199290298b2660515b0b12333a0b52c0b0a8649c4e5",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_constellation.py": {
@@ -1893,7 +1981,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_cp.py": {
-      "sha256": "4c16287500afb8ba2752cf99259c3135cdb49f3c252023b24823517c7a110449",
+      "sha256": "f00b6f5a828c28fddbb3afda559405b7b897a818bf368e71f8d2ba1ed161ddf7",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_dce_factory.py": {
@@ -1901,7 +1989,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase2.py": {
-      "sha256": "5eaecacddf34a299e868c16db9ed0f1d4282e34b9f7a347c2faa359f8d52dc88",
+      "sha256": "92a2254a0e8700cf32a0102a4f34b03a878ee0633adeed0211084895c00a862e",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase2_adapter.py": {
@@ -1913,11 +2001,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase2_engine.py": {
-      "sha256": "193ea2fed47a88e209a249e7c89159a4be6cdc6cce6356e9af2b9b44f27a3085",
+      "sha256": "df411728fdb821961e2dcc42e80ccb4c5f8246d074e6104bd0cd3eaa32406ad2",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase2_rx.py": {
-      "sha256": "c63d92d8f96e9f4c012c05fd3ca7e50ac88af7d13ca2ddba81e72b8ee12a0850",
+      "sha256": "09ac2858acf6024d7e973320536864e1029d621d9ef80c6a48e079c1e77dce95",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase2_tx.py": {
@@ -1929,19 +2017,19 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase3_session.py": {
-      "sha256": "a07adb0b63764e5cd052ac37d00900e60752f59060dc731979f9f9c689d4a2d3",
+      "sha256": "8407f565dc5b19f7d35d6f18d0068d52a6fbea53370f737dfe74ff385acb41f1",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase4.py": {
-      "sha256": "ad5e77b27df81cb0f0a8c312dd0dd5863f41309d9ad7f20eccb71773f51031c0",
+      "sha256": "0eb7d916aee4ac6bde3b2332ab1e177261bddecd4b772afb55a7bed1aa09e38f",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase4_rx.py": {
-      "sha256": "68242e4c1f3485f54a570f846f3c44a47d9ae8b50c8a058b6c4cc67535ba334b",
+      "sha256": "9e80075060299aa6e04aeb99c7b34de14e5023a610c76e877ddc45b1f23e7139",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase4_session.py": {
-      "sha256": "ee998f7adcad5abe2c404e65a0c18d27c0ec2ca30039a8dc6c49c43568b0a5e0",
+      "sha256": "a55ea6fcae577eaf4750418317b92a912eb25e1eb3bed0aa7cb13151847d427d",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_phase4_tx.py": {
@@ -1949,7 +2037,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_digital_tx.py": {
-      "sha256": "bba09db5abde75e63229bee43f68ca17369eb7e65461403b95bd3a475520b365",
+      "sha256": "742edff044d436bd5d9efee3d44c5e94af614715d666e3d620a9b74729701dbc",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_dil.py": {
@@ -1965,11 +2053,11 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_lapm.py": {
-      "sha256": "8ffb8cf205321dad672a607a120c29b65c3748ceecb7c9f5e89ce38cb4541254",
+      "sha256": "a4fd802d0776f0f0615bc152698231089c993b962279aedb53f3bf4195db6fd4",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_media_clock.py": {
-      "sha256": "7bef7ef0ed5fb5033abe0a2dbbe87fbe213456eef05b861977c8af4c8b22c2fe",
+      "sha256": "06bee612e47be087fbb387ebb81c8a1d8ba1880d0bb9761ae53e4f60fa8e696e",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_mp.py": {
@@ -1981,7 +2069,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_retrain.py": {
-      "sha256": "ba749fd2765afb13f8f99779e72f5a4fcf4c157d1acd8a151ac3567f7b05871f",
+      "sha256": "2ad790dd34b0702881406eb3b774dcac977fadc54728910cdc1f01839a2e6f2f",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_s_transition.py": {
@@ -1997,15 +2085,15 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_upstream_data.py": {
-      "sha256": "d458ac1343776abf9cc936e2e8a710cbebf652ed32b84b5de75f98cb29cbe6de",
+      "sha256": "e5484b13b22d8e2663ac3a871f2e51c99b8d95eb0e02f2ce61cd4c2aecc56f1e",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_upstream_rx.py": {
-      "sha256": "7309a05c3cd5b2e2b149ab8bf78466c58e9c2b6d88aea9fe577d3922de69c9d5",
+      "sha256": "47d89468dce20f67af720b045e4a3d282874dccf395eba7eb3701140888f8a29",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v90_upstream_session.py": {
-      "sha256": "bff01719a8914c76acad137024813882b3720ea184245a6ae0fce4e134dcde15",
+      "sha256": "b1a589c6c64786ff22b33c8d648ff76663761c0efa2f2f9f5579e4be7f8bf367",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_analogue_phase3_tx.py": {
@@ -2013,7 +2101,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_analogue_session.py": {
-      "sha256": "29724df827565abd84293ede0c719011d22186fc84ef05f22bba7b6af2d9b221",
+      "sha256": "49dce7c81f40510d3bebdf089e7e988a9b7b624d1aeb3574def18ae7706d2067",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_anspcm.py": {
@@ -2033,7 +2121,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_digital_session.py": {
-      "sha256": "3a2ddeda92a7cc59a99ca6ecc390f3a9fb5836a2c0455ae9eedae85b68c1b436",
+      "sha256": "f7277c02dca31425c6bbfa26625358c177afbeffb9eb7c5ece465bceec82f949",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_equaliser.py": {
@@ -2077,27 +2165,27 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_pcm_upstream.py": {
-      "sha256": "327320ced0e3965641d42f4c68049ce2e2cbb763996d608676393c02764cf056",
+      "sha256": "202949e2370a0ed85b96eb4499cc286097cf69af426aa1b8e12f7def70e07e75",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_pcm_upstream_rx.py": {
-      "sha256": "565f7df3d0ba64ffdc7248f9a04bc4878efcd5191c5a616495e58452b326f856",
+      "sha256": "3f5dd8e7852e53733257881378ee442c255944fca5e48fa09a6180370af73eac",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_phase3.py": {
-      "sha256": "ff3949029fd31727af9d12b01b7980830460a5e539eb7f6917b2503e41dd6589",
+      "sha256": "f303e912997dbd719325cc289394d002e9595a7a7f96a1f416d5745052b52d2b",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_phase3_exchange.py": {
-      "sha256": "bd1ab54127c50e321c4a706b754b4ef05e4bd2710f43e9c627bb65e15aad2376",
+      "sha256": "4f1f9bf71e9708f9fdd236dc98b56a6f6c8c6b3ba5bbc56eaa61acf41efe158e",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_phase3_rx.py": {
-      "sha256": "8f6aa2f4c5d9ca6c9677f7b7b070c33d6d13c0f51fce472cee42cefd1ee1b31d",
+      "sha256": "844aa92027068ef832e3542b1c344a881766263306a23e6ab83c3511061e5223",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_phase4_controller.py": {
-      "sha256": "6abc5201432c6ffc8a3db2183b0b2eb693824a191ba0de462064aceddd8f7f9a",
+      "sha256": "0f393c334acca38bc2f1db5ae93596d7a6648ea6d20919f58530110fb3e53f76",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_phase4_downstream.py": {
@@ -2109,7 +2197,7 @@
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_phase4_upstream.py": {
-      "sha256": "1ee41adbd782dea383c5e51c1ce8d67a5350e32bd535e5232de10d851d525c05",
+      "sha256": "4f709d6aaff231c0151068da54d3486389d5956c6f38d674bfb81b48bfa6f0c0",
       "mode": "100644"
     },
     "lab/asterisk/audio-peer/v92_precoder_design.py": {
@@ -2161,27 +2249,31 @@
       "mode": "100644"
     },
     "lab/asterisk/config_cli.py": {
-      "sha256": "6a628f031fcde240e14820dcadbdba36f86c42e5d69133c0f51db84e3c5e3874",
+      "sha256": "8c5c6c065f8e8efad7e1c979d962e3326a774cf94f50baea8fb7840e0a429e2b",
       "mode": "100644"
     },
     "lab/asterisk/config_file.py": {
-      "sha256": "0cc452185ef412a7ba32a1ee1a37f4325b4bd3bc6549e79da0ab8a9e913e0782",
+      "sha256": "3fc59b34a1d0045507068f6c99e101b97b5d825225f51fbfa4b8d93fd4587447",
       "mode": "100644"
     },
     "lab/asterisk/config_migrate.py": {
-      "sha256": "dd80879d9e4872aba19d48613af2f769c71e9bd6c3293d58b7c0913b36fc3388",
+      "sha256": "e25be7160588fe76ca63b03847416fbe525d8241cbaa1f262a9dfabca9f7c694",
       "mode": "100644"
     },
     "lab/asterisk/config_nvram.py": {
-      "sha256": "9546ff36723f4d6a5514b0813a7a84ac9085da6468edee731a155ec3fc380cdd",
+      "sha256": "19285d697f01d818a4db9f13f02a0cd3cb3699df9604e6d645abd771e49e216d",
       "mode": "100644"
     },
     "lab/asterisk/config_schema.py": {
-      "sha256": "8ab2dfbcd95180ef27974864f6f36daa761c4e61f826286c938d4652fbe4c5e4",
+      "sha256": "7459c030d33838da4ebd7587f190709d4feba84468a34c83b66d5dad15ad3868",
+      "mode": "100644"
+    },
+    "lab/asterisk/driver_e2e.py": {
+      "sha256": "25d52af16b5a90a054a1ece60ecd3748fc74b8671d38c3fc1458eb6aadd50fd8",
       "mode": "100644"
     },
     "lab/asterisk/el_modem.py": {
-      "sha256": "8a9919a816afbc4412130bb981263b4f71cb39edc147c0c842267711097ebf2d",
+      "sha256": "b20d8b5e379ac4d0321ca4e3ec18be05ed3f1c5c41f950d44b072b6c434dbfbd",
       "mode": "100644"
     },
     "lab/asterisk/handshake_words.py": {
@@ -2201,15 +2293,15 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_control.py": {
-      "sha256": "68082a47c2ca136073006d2a792eb6ecb369d83d94d3487eb0cf6138cfe26f8f",
+      "sha256": "df3e7630c944051255e386fc6bbd06d516ea5f673b70670f4827c7033f07c38a",
       "mode": "100644"
     },
     "lab/asterisk/modem_dashboard.py": {
-      "sha256": "7e0955abfc9b59bc208dfb772aabe3f07c1c8272fa892a4a3e149ef4728e9f4b",
+      "sha256": "9f8257c167d4292a874f971444f7d474fcd97cc9a887b8a648bcd76fb09b7e28",
       "mode": "100644"
     },
     "lab/asterisk/modem_dce.py": {
-      "sha256": "6b8e7c174a07525a0131779256f22759cfff461f9849aeb0dae6daa209ebe9e1",
+      "sha256": "11c8298bb022a278a091d2009ab2a5f5fa9490acf809b529240df9a6af7ebc64",
       "mode": "100644"
     },
     "lab/asterisk/modem_diagnostics.py": {
@@ -2249,7 +2341,7 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_serial.py": {
-      "sha256": "5fdac016f1cda45ff0a2b44c944fb85243787dfe8dde92bfd653c883aceebb30",
+      "sha256": "fce371172e8ba11727de81aeb3d1e0d4a4a539edcce1244fe765e05040f7f147",
       "mode": "100644"
     },
     "lab/asterisk/modem_serial_com.py": {
@@ -2257,19 +2349,23 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_serial_device.py": {
-      "sha256": "73d74f49a43c4a9033a4040b42fd9ed30c2b9719755dc1b5dcf6a23d2e191036",
+      "sha256": "d6161332d499570416d7dc96b14012ae8a4c04f8ee56e656915b03da39f0ed78",
       "mode": "100644"
     },
     "lab/asterisk/modem_serial_pipe.py": {
-      "sha256": "9eaca180179e5779192c095b344a1742c70b8d9f8e977be8374f351aaccbaaca",
+      "sha256": "beb4aaa0419a10b0306ff4b44bfe71265d96762c1614436205d3067ceac38219",
+      "mode": "100644"
+    },
+    "lab/asterisk/modem_serial_rfc2217.py": {
+      "sha256": "ed4bd2ac9d3f78ee4a95642f9adf6eb198b30ead5173295bbccd01f8efb01ea4",
       "mode": "100644"
     },
     "lab/asterisk/modem_settings.py": {
-      "sha256": "39e34f48546820f84497bbf6754b44fd39bf261bdd23aa1ee4275bf086f7bdb8",
+      "sha256": "963c90baf4e0a4008d0e92ac5ce22f50f2601811cf249ac9a8ea1ee682708108",
       "mode": "100644"
     },
     "lab/asterisk/modem_setup.py": {
-      "sha256": "983ac90a1d1c74145e65f78732e49a30cd280e090e7b0021ce3015726cc7208b",
+      "sha256": "0029932a5f00abc98139af0f4f1e382b7c4dc2be6f4f56c32f7e0ac05cf3a219",
       "mode": "100644"
     },
     "lab/asterisk/modem_storage.py": {
@@ -2277,11 +2373,11 @@
       "mode": "100644"
     },
     "lab/asterisk/modem_supervisor.py": {
-      "sha256": "ebc7e4528332cc7d5144e5f3b17a8440d6e996f7c2842841c4ba618ad5f63c6d",
+      "sha256": "229db9717df999e9e41bb29291f522fd5e1984852225f7c5bd336bca5193bc1b",
       "mode": "100644"
     },
     "lab/asterisk/modem_tui.py": {
-      "sha256": "f61cb831c3bf10728eb2547ef7f8d8d9c7c7d2097e0d66ac05908705286b07ef",
+      "sha256": "30e287b02021f38fb8b0c6952a2187227425604e2d21d52fed210065e9099214",
       "mode": "100644"
     },
     "lab/asterisk/pcm_capture.py": {
@@ -2293,11 +2389,15 @@
       "mode": "100644"
     },
     "lab/asterisk/replay_call.py": {
-      "sha256": "c46f36f4c323313e5322805c10360a0a33657cfa8dab3bf4110405c9a6a2184f",
+      "sha256": "ffda2dc64228bb7cdfa30fcab8b8fa530271350fc738deb5880417ff2c2a2283",
       "mode": "100644"
     },
+    "lab/asterisk/rfc2217_e2e.py": {
+      "sha256": "9214e50503328310496f75dfb08f0f6526f86955286a5a4f0fb505cea6d4d4cc",
+      "mode": "100755"
+    },
     "lab/asterisk/rtp_hold.py": {
-      "sha256": "6f578685c8410311955726e138ba03a41bfebe4b68b004e660e534a993e880d7",
+      "sha256": "51715a9fd534861b1b615b279e279ef28e7effda65b2a4507ccdf7881e1adeac",
       "mode": "100644"
     },
     "lab/asterisk/run_v23_dce_gates.py": {
@@ -2329,7 +2429,7 @@
       "mode": "100644"
     },
     "lab/asterisk/serial_port.py": {
-      "sha256": "ac96790d5f16e9e690bc3b3729d053f9e09a0d88eb99216a597028a5c1392f53",
+      "sha256": "41c2e9d73ff2ff0433204bee7e8302fb2fa9acda39d3df1def140d46c62bcb38",
       "mode": "100644"
     },
     "lab/asterisk/sip_auth.py": {
@@ -2337,11 +2437,11 @@
       "mode": "100644"
     },
     "lab/asterisk/sip_uac.py": {
-      "sha256": "514d03e7e244886c6209522f2d43bbd8eb98a85bd11652880627fccb7120b0bb",
+      "sha256": "f9b042702ec9f28729415c6e86c405951e1b0d7e034c1394742ffe15803749ad",
       "mode": "100644"
     },
     "lab/asterisk/sip_uas.py": {
-      "sha256": "dd2a373e6f0cf7bfc36db8e1fd6d19f9cda566ab1f2ef83da3b63378145233ae",
+      "sha256": "52cf4d4a48cc031c3f3f507a7ee05aa925f9145ca219bb37ee98e17d23057fa9",
       "mode": "100644"
     },
     "lab/asterisk/telnet_load_server.py": {
@@ -2353,7 +2453,7 @@
       "mode": "100644"
     },
     "lab/asterisk/test_answered_call.py": {
-      "sha256": "a794d35fa3f7dd08b497f00a3a005d74b83519032f4503cf300076bcf2654e2a",
+      "sha256": "31ba4e43df33d53516f37b33586fdd45a9a99266459311c3a29489e2b59644bf",
       "mode": "100644"
     },
     "lab/asterisk/test_call_isolation.py": {
@@ -2361,19 +2461,23 @@
       "mode": "100644"
     },
     "lab/asterisk/test_config_cli.py": {
-      "sha256": "4154dc9b961b8fdd149b4af7447f29a17f12c2772811ea7a1182c31e143e9042",
+      "sha256": "4fa0c22421d0d04e66c66047823a0f0f0c50559a090c1af05c7621448c4411f0",
       "mode": "100644"
     },
     "lab/asterisk/test_config_file.py": {
-      "sha256": "f3cae57651677b98a2851f86f0da4c7b0a357b57271d067f9981e1a134ea0a4b",
+      "sha256": "61fe33746dc7056fce08bc4deadfb9eae1d4762291649665e9ba3582e9127ab0",
       "mode": "100644"
     },
     "lab/asterisk/test_config_live.py": {
-      "sha256": "08b563bd212ff02f529933cfcb9b6585c5ad3aa354cd6a828d3d1720a19877f8",
+      "sha256": "42055fe93a349a4cbd02b25ab5378469ccab406ec0c7b729c6da3eedf78bf545",
       "mode": "100644"
     },
     "lab/asterisk/test_config_nvram.py": {
-      "sha256": "a2798ec1f4eceebb7d91b2d3eb49616586ab6453b954d07bddb493844ac3ba76",
+      "sha256": "85ee69d197fa3edf97def668a84b5a0659c9cf8fdc99cfe7ce97c71933b37ae7",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_config_nvram_random.py": {
+      "sha256": "205a949d58d693d9815090d7e4ae0ad29916a15fca9de516f577392a7287fbd7",
       "mode": "100644"
     },
     "lab/asterisk/test_config_schema.py": {
@@ -2381,11 +2485,11 @@
       "mode": "100644"
     },
     "lab/asterisk/test_config_supervisor.py": {
-      "sha256": "aad907fffd78732a05a9c0f535ae983bab1eac69ccb8011d5e7791958cd91640",
+      "sha256": "f2957a181bf52bee806e52ae3009ec9bbba31ede609ff211d55b2552b643a211",
       "mode": "100644"
     },
     "lab/asterisk/test_first_run_driver_error.py": {
-      "sha256": "e64f05f40c5f1826c372e62b79142195b2a59dbb841f832f0559e8c1b3a8b910",
+      "sha256": "8bb4d9bdb528fa812830c53267948fb573530ef6ad438a2867fde08d30d51bf0",
       "mode": "100644"
     },
     "lab/asterisk/test_iax_transport.py": {
@@ -2397,19 +2501,19 @@
       "mode": "100644"
     },
     "lab/asterisk/test_modem_dashboard.py": {
-      "sha256": "9eec4b35ced0cae4629a7daf0ddc47ac4b6d122cbab84dceee0aa07175b5d040",
+      "sha256": "eadb914748d8867e80c50f1fa03dc54ba3e99c8b56036ae3be728496b5cc7d2b",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_dce.py": {
-      "sha256": "15f9f3712626298e32347716b48fe2be35d07f6edf95ac62ae4db44bc1d6d80b",
+      "sha256": "ef512f3d9bba7084991cb09d801ef23e94576c6eee617fd4b34d6a7f537120dd",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_desktop.py": {
-      "sha256": "9739b09b9656fda337142b2104bcde3084c8501a94a6365981ae6298148cf96d",
+      "sha256": "3254faaeef7726c6fbbf59d668c189210a294d4ce48ad40eb26b4165efba52c9",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_information.py": {
-      "sha256": "a4ad58f06cd3dbe72b2a8d8b971a64c8c7359bf560e9a8e864388194b78cc4ab",
+      "sha256": "40e3e29ee28874f8a5c15407112ed3c9e7e87a032c563ffe8c7700c26f41dbc4",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_instances.py": {
@@ -2421,7 +2525,7 @@
       "mode": "100644"
     },
     "lab/asterisk/test_modem_lamps.py": {
-      "sha256": "fe87dce568bdda8398db070b7a3104463eba3a1e75eaf9142bd93f08bcd0a5bd",
+      "sha256": "0a8291230cac2e63cc926aa23e5211f29e1e818cef0ed5288a93681e1a989157",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_no_echo.py": {
@@ -2449,19 +2553,23 @@
       "mode": "100644"
     },
     "lab/asterisk/test_modem_serial_device.py": {
-      "sha256": "08fd3f0f41a7852fc90c0198e78ace05ad29970e08270797e0ee08825ee73804",
+      "sha256": "99a9a97a458e3f10a329b6997d746b4579d9b420b1f2beace0d15bda98330ffe",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_serial_driver.py": {
-      "sha256": "64a491e668a250c8bdfb7c639a677972a8e707243dea9a8d634c583bb9e775ab",
+      "sha256": "3b278cf682c7f43b9626835aa6203ef1c1ec66b8d8d57ce72b8ebe17d4123977",
+      "mode": "100644"
+    },
+    "lab/asterisk/test_modem_serial_rfc2217.py": {
+      "sha256": "b28478e3f517ea2d7fde6ba7a351492074d219d8911a992705d6c809e2faa4e5",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_startup.py": {
-      "sha256": "111f2aefd803d8945db4df8c85a92d85628bdfe512e51baa9dd965a945e72735",
+      "sha256": "420dda76d804d88853b8b382e9cb9939c90c018811a7f67ce29c440b8cbbde63",
       "mode": "100644"
     },
     "lab/asterisk/test_modem_symmetric_rtp.py": {
-      "sha256": "52699cc584d23b0368e83abfee26512930c1bb80a2926483a59df54cbe63daea",
+      "sha256": "1fcf09a7fba5a652b01a5a91e56330830edb8fbf0688a0e2c9cad48eb0049113",
       "mode": "100644"
     },
     "lab/asterisk/test_ms_pcm.py": {
@@ -2480,8 +2588,12 @@
       "sha256": "24bd9ef340480e5d07d4ff970da5a91c23fe2d10db26e3052c6ef2b5c4bad5fb",
       "mode": "100644"
     },
+    "lab/asterisk/test_plain_path.py": {
+      "sha256": "f4505105be370433862e3988848b800e1ecbca448f1f67e072c658ae2e6c74fb",
+      "mode": "100644"
+    },
     "lab/asterisk/test_receive_pacer.py": {
-      "sha256": "96f1539046cb65a3e8df26e854b3a9f54514646bc1a83aaa3eacb1f8a8ddc009",
+      "sha256": "386db34dfbfcfd52cdff7eaae6c562d90d5dd046157148aab1bcf77d34ce335c",
       "mode": "100644"
     },
     "lab/asterisk/test_recording_default.py": {
@@ -2489,7 +2601,7 @@
       "mode": "100644"
     },
     "lab/asterisk/test_replay_call.py": {
-      "sha256": "0ca194b6126e8efb34ba54d8094b86b190f01fddca4c3078064ed18ed3cc8b96",
+      "sha256": "13511c4e826f4dde817af72c51a95bcd1adc2b41887c86ad248cb2d1e557dd27",
       "mode": "100644"
     },
     "lab/asterisk/test_rtp_hold.py": {
@@ -2517,11 +2629,11 @@
       "mode": "100644"
     },
     "lab/asterisk/test_sip_uac.py": {
-      "sha256": "7f736b703f5293e72349222948a180023219dbd4b7fb9a7dcf52ddb601af5c4c",
+      "sha256": "43e6a36e40a2cfa2318b8d29649f39cc7557fb30e6e75192c4fe0a917ea2d1c7",
       "mode": "100644"
     },
     "lab/asterisk/test_sip_uas.py": {
-      "sha256": "95f15b783d78564b78bf71c490a66385263836bcfee7eca40be5a6854f72f871",
+      "sha256": "9ecd52a30e8f9bce0516f8162feb00e54e288be208e0ff0c14737e491dd9f414",
       "mode": "100644"
     },
     "lab/asterisk/test_stale_serial_link.py": {
@@ -2537,7 +2649,7 @@
       "mode": "100644"
     },
     "lab/asterisk/test_v42_frame_size.py": {
-      "sha256": "f212116d5e7833837065966c19634f54d315f2c0ad8f7d380d672b14ad67cdf6",
+      "sha256": "4ee1243acb64ebd8bab075ada5f9ca7bdfa5ced9cf6e5e805226fa8eb2724e93",
       "mode": "100644"
     },
     "lab/asterisk/test_windows_timer.py": {
@@ -2554,6 +2666,94 @@
     },
     "lab/asterisk/windows_timer.py": {
       "sha256": "1db4fcf03e9d456de987351b486109fb5f9c4afa97d79bf13719c2ee23771e46",
+      "mode": "100644"
+    },
+    "native/equalizer/.gitignore": {
+      "sha256": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+      "mode": "100644"
+    },
+    "native/equalizer/Cargo.lock": {
+      "sha256": "001944a51e0cfaa87a8a440378a78e26a263c07ffba7bffc465411a5b99464f1",
+      "mode": "100644"
+    },
+    "native/equalizer/Cargo.toml": {
+      "sha256": "7ea5d77896252fcb04742e1d32a79549180d7c1d6de365156a6765678d48789b",
+      "mode": "100644"
+    },
+    "native/equalizer/README.md": {
+      "sha256": "5de8a6d5043831b5b00a18af43a336fbc57e71db0832f6b705fd83e9b0f39497",
+      "mode": "100644"
+    },
+    "native/equalizer/pyproject.toml": {
+      "sha256": "6784bfe9772f6e06fc48c004f29ace797df0669ca4bf21c2e80a31de5699be90",
+      "mode": "100644"
+    },
+    "native/equalizer/src/fft.rs": {
+      "sha256": "d8f53c66c9e0f04e597e96177114cec8d32d90de525faea5828afede551aef3c",
+      "mode": "100644"
+    },
+    "native/equalizer/src/fsk.rs": {
+      "sha256": "59da2c22988de3c2c9cb6c9bb975c7dbfa85796bcb1ba4625d2688baea4ee0f2",
+      "mode": "100644"
+    },
+    "native/equalizer/src/g711.rs": {
+      "sha256": "0a8f23ebcf11b3465ff635c984e5a93743c56e3ae4c40b1fbd03bf1e6173d3f8",
+      "mode": "100644"
+    },
+    "native/equalizer/src/hdlc.rs": {
+      "sha256": "c46795bcb64d78657223d1ba93a44e2c627355fa12d7648f766f37f67b34cfd9",
+      "mode": "100644"
+    },
+    "native/equalizer/src/info.rs": {
+      "sha256": "6f8b7a07e8650bcd060e40c46de8efec6f27c12d211860bffba6e9e8fec25a0a",
+      "mode": "100644"
+    },
+    "native/equalizer/src/lib.rs": {
+      "sha256": "132841e975b17ed1b375972942488b0c067a75243b8e221f36f2527d99b15b76",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v22.rs": {
+      "sha256": "793d51afa803521d130bcb88d38b5f720e7b519f76ab42645d54d3fb42963797",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v32.rs": {
+      "sha256": "2414ec41461b82d850616ab8c932f7aeaf2c85246536139b46062c2db357dd92",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v34.rs": {
+      "sha256": "1eb43fddb93c04d6edef3911b9924e818062bffd58d6cab6b9bf70e314d97b5a",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v34echo.rs": {
+      "sha256": "4726c52af6722d45d871a79502175984979698a7712ed16e298d6bf38240cd52",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v34rx.rs": {
+      "sha256": "c1ebe8d89f13f7825c20187a4bfa7e5acf47d9a722199f8da2130419cf4f9e2b",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v34start.rs": {
+      "sha256": "979cb1fd33e6447597a3e3a382e49d6be401926a0fcfea259bb90c6ab4d4a932",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v34training.rs": {
+      "sha256": "cbfd5b41c7899868ff19c9cccdfbb0e3f738e4e0bcf48b871f7d6b60e190a482",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v34watch.rs": {
+      "sha256": "9b1ea9dcae28c4b14090e8a2613ef923fef5e619f1f8fd41fb9cf826d54b18e8",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v42bis.rs": {
+      "sha256": "7cdb6e271c9b4a2a6ede7e77e782dd9a85267e3c9a95e606adbb8d5795923786",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v90.rs": {
+      "sha256": "0dad5247badcf05e49e9d11b4402971fbe73394f77b41fdb1b8468074148f277",
+      "mode": "100644"
+    },
+    "native/equalizer/src/v92.rs": {
+      "sha256": "d6816b32f8af5aae0cfa6ed01cc38ba4c448e0140088574e3bf2ab3564dcfaa7",
       "mode": "100644"
     },
     "native/iax/.dockerignore": {
@@ -2609,7 +2809,7 @@
       "mode": "100644"
     },
     "packaging/assemble_candidate.py": {
-      "sha256": "57c4de527594b822f0650415bd80d24e597d59d6630eab49a9208f3f3709c7e8",
+      "sha256": "333a6e3e4727deb7ac82db9ee84a620cb7e670f40afd6a39f4263fd7cc1b1788",
       "mode": "100644"
     },
     "packaging/audit_native_links.py": {
@@ -2629,11 +2829,11 @@
       "mode": "100644"
     },
     "packaging/build.sh": {
-      "sha256": "5eb650307298db09032c09bcaf263b35342e7ba526015183a7452ffd3f83ae4e",
+      "sha256": "1b765776a28f6ee4feb73ccfc79e620d0d727fa2fd8a13c8186528b1943c55fe",
       "mode": "100755"
     },
     "packaging/build_source_pack.py": {
-      "sha256": "83c22f2a862810ae8334a727da7fcaadc541115583c432685d711509dbc28622",
+      "sha256": "20737e044c3af13d2e5ecf4c781b5e1351e802a4e561a1bdc915aa43976fd281",
       "mode": "100644"
     },
     "packaging/build_with_lineage.py": {
@@ -2641,7 +2841,7 @@
       "mode": "100644"
     },
     "packaging/candidate_transport.py": {
-      "sha256": "796b882d5886b951f8df60245dcdd98287cb7ed4ea6285a499933e00b42a4e20",
+      "sha256": "e8486e3eefab312941b3223a688676e3977eb34629af4973bba6b65612019c4e",
       "mode": "100644"
     },
     "packaging/collect_binary_sources.py": {
@@ -2661,7 +2861,7 @@
       "mode": "100644"
     },
     "packaging/el_modem.spec": {
-      "sha256": "dffdeb06221bae76a4de585ff345c52b957b0210340add89fb5f97cd1bf6f4d8",
+      "sha256": "06111d3aba3810c4217bf4b0394bc5c09dabe517749a684cf597c66d9aa684fe",
       "mode": "100644"
     },
     "packaging/fetch_rpm_sources.py": {
@@ -2673,19 +2873,19 @@
       "mode": "100644"
     },
     "packaging/inventory_portable.py": {
-      "sha256": "2b648f65d83b08ba30c295df6f27540309167810cbe70c46a7f40355f419840a",
+      "sha256": "ba391645556fe469269662329afa4233488656b611a5faefdce351466079d966",
       "mode": "100644"
     },
     "packaging/inventory_rust.py": {
-      "sha256": "b23b5213bcdfbd4b311c346eeec3ae10be1194fa89051868e100da7ffe30c910",
+      "sha256": "1302199ef5975cb7304fb110749348ffa335496c99de3bdc3f11424cef75ade1",
       "mode": "100644"
     },
     "packaging/native_runtime.py": {
-      "sha256": "9e242ae11701c65b395fc27283f4fbf5fefcc59609e81a6252dc64db0176c578",
+      "sha256": "24ca437af8f08403516bb93d2d0898733ba2446f4f771cbc75601b0d2b8bb433",
       "mode": "100644"
     },
     "packaging/package_native_candidate.py": {
-      "sha256": "d16a39045608337af25f1335a9967943f2f4989daeecc0edb512db21351a7a6b",
+      "sha256": "d05f9239d73c76149d7134e438c95424bd816d58b277d804f6a37128ba092ec3",
       "mode": "100644"
     },
     "packaging/public_manifest.py": {
@@ -2717,11 +2917,11 @@
       "mode": "100644"
     },
     "packaging/release_gate.py": {
-      "sha256": "54bd9f19293f6eb16512b711f51da88505f971eb7ce0ad0eb8a8ffc72de23900",
+      "sha256": "c3e1a3f8a84e4a811cfbe8f5440c5a509bc50b461fc4ca09f66a4b1bcd7646e2",
       "mode": "100644"
     },
     "packaging/runtime_requirements.py": {
-      "sha256": "624476d8a165b4024ede5639d482b608bdb2119a21da9fee7043e051b3055020",
+      "sha256": "271af41112df6dde6f2b69c75d7b613be45fffe03f8c364356936b5c09a57a80",
       "mode": "100644"
     },
     "packaging/serial/COPYING": {
@@ -2729,15 +2929,91 @@
       "mode": "100644"
     },
     "packaging/serial/README.md": {
-      "sha256": "13bc9d7a07b0cd9739425cbfcb3c1411d5b1a300db6c530f5eb006bb56514644",
+      "sha256": "ce437bcbcc73d26632a7c36cf8f1d1f1cea31bc02f630343289dc060505b7a83",
       "mode": "100644"
     },
-    "packaging/serial/build-driver.sh": {
-      "sha256": "6ca23afca9a1009c75685a3c8deda6ed037b36c7a6d9b1aa6d32978868ab7a9e",
+    "packaging/serial/build-deb.sh": {
+      "sha256": "ad6b4905c86b58bf283cda6b92be415f8a7503d15fc591f52b3349a0356d1d70",
       "mode": "100755"
+    },
+    "packaging/serial/build-driver.sh": {
+      "sha256": "137ed681ce7e6cdce6d0a1b7f7dd403b8dc0e50645bb612db0c35c4035c69e88",
+      "mode": "100755"
+    },
+    "packaging/serial/build-rpm.sh": {
+      "sha256": "d0d3ec7074aea70aac45f136f92e8b8a072bee1e99ae939bf129d004bffa7686",
+      "mode": "100755"
+    },
+    "packaging/serial/check_driver.py": {
+      "sha256": "51d95fc81e6f1d500b15bdb724f6187edc478676bcc5a523eff56eaa6821847b",
+      "mode": "100755"
+    },
+    "packaging/serial/deb/Kbuild": {
+      "sha256": "256ceb3c243e60c0ad1c12c8384fb9b0afc5cd0618ad5301a0977768cb3e0524",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/control": {
+      "sha256": "3858405f84727e32ee4ae42c6a4846be45a6088e5f3adcac6b207f6e4162f07d",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/copyright": {
+      "sha256": "dc65b6991ba808b398b30dc002b1a6d475aebb797478517f71479002c4e5401c",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/dkms.conf": {
+      "sha256": "e2235fc050be8cb0c1d9e9c5f0fb76a209178116945c550a3a3639c0a699483e",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/modprobe.conf": {
+      "sha256": "82bc7a0e6bc08ca25cd59e1b1356c53d4a2031ed66a0848f22c8e7ce5886299b",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/modules-load.conf": {
+      "sha256": "9b1c7bba0f32d88254d5eac3facb41042e1326bec553cf768806849b635c60c3",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/postinst": {
+      "sha256": "992973bf39c3717ac12defaae5f2a801d4102d8927641cb97addf80ef262a046",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/postrm": {
+      "sha256": "2166dab6ccb01494215dfaff6548946b69a1821c1f558d037a49d0e6da08e801",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/prerm": {
+      "sha256": "259d9cb86014d3db10c11379e8233ea3fc64bd73ab99eab1ac1ec210ec463b3a",
+      "mode": "100644"
+    },
+    "packaging/serial/deb/udev.rules": {
+      "sha256": "30905813d7dd1e85fb8186126db73f3a6fd3a0b50c4c551f6bc4d257a0102b97",
+      "mode": "100644"
+    },
+    "packaging/serial/fetch-source.sh": {
+      "sha256": "67cef9e3c616565ee68f207e9b562bb9e7f0e82c294b4038be6f49b1b44aea8b",
+      "mode": "100755"
+    },
+    "packaging/serial/ready.sh": {
+      "sha256": "0d938cdc348d86b4087495eed6a2ac43df16ad7f6de3e362f0e94b9d97110f06",
+      "mode": "100644"
+    },
+    "packaging/serial/rpm/el-modem-serial-dkms.spec": {
+      "sha256": "39265ccf26a5d363624c19b0116abe9d8ffc40b40a34b0d8171d9ae22578b486",
+      "mode": "100644"
+    },
+    "packaging/serial/serialsim-close.patch": {
+      "sha256": "2bc2797d596cdb25682625cc2e5647c4546692e5a9198f13acac24444653f565",
+      "mode": "100644"
     },
     "packaging/serial/serialsim-flow.patch": {
       "sha256": "4c86654236f75cd82179b219226774fd1051b9e3e87a11b6dace99e19f22f114",
+      "mode": "100644"
+    },
+    "packaging/serial/serialsim-order.patch": {
+      "sha256": "e213e7844b7715433f452d5880f9f51a2749833550ff5d81eeae7ac5447fbc66",
+      "mode": "100644"
+    },
+    "packaging/serial/stage.sh": {
+      "sha256": "b3482d3444bc26831f1fe31fee3f22c88c599b75e474b52d7e092d185b78ac8a",
       "mode": "100644"
     },
     "packaging/smoke.py": {
@@ -2753,7 +3029,7 @@
       "mode": "100644"
     },
     "packaging/test_build_source_pack.py": {
-      "sha256": "cf3baba7e2412b78da61b2aa51594a88a60a01e01020821ff3fb8d646f512a7b",
+      "sha256": "b4a9f7bf51814bcc58f27932a31083bb131bf82bb36e00319ec3c772de26e8ea",
       "mode": "100644"
     },
     "packaging/test_build_with_lineage.py": {
@@ -2777,7 +3053,11 @@
       "mode": "100644"
     },
     "packaging/test_package_native_candidate.py": {
-      "sha256": "6ddc9ac3f43c0e6e2bec8d583a990d84147cd3d4a4e6ab5589196656193b6bcc",
+      "sha256": "cf2d81c2144d291bca46586e08462df7621db8ea13138cd06bc9c3bd05c9d044",
+      "mode": "100644"
+    },
+    "packaging/test_preload_packaged.py": {
+      "sha256": "c76e778379c74397e87faee892630223cd7f938278dd417e627ffc602a561446",
       "mode": "100644"
     },
     "packaging/test_public_manifest.py": {
@@ -2793,7 +3073,7 @@
       "mode": "100644"
     },
     "packaging/test_release_gate.py": {
-      "sha256": "d3b1543581a54d442c70998bc0e4676d210b401827c5f223dda456f26e9a2f29",
+      "sha256": "7daa1e0bc78d4150ff8e5269ed603cb38862c347b9711696ce9791b52af08288",
       "mode": "100644"
     },
     "packaging/test_rpm_sources.py": {
@@ -2801,7 +3081,7 @@
       "mode": "100644"
     },
     "packaging/test_runtime_requirements.py": {
-      "sha256": "ea00d2fc53e094867da37ce8dfcf1d4271b8b1530310ac1b703788be56a266e2",
+      "sha256": "3d30249e256518f215e0c736e60b512b93a9de4ef27cd33dc9bf9663c4859be5",
       "mode": "100644"
     },
     "packaging/test_smoke_realtime_gate.py": {

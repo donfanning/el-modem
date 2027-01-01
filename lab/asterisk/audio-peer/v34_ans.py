@@ -15,12 +15,14 @@ import copy
 import math
 import os
 import threading
+import time
 
 import numpy as np
 import v34_rate_select
 from v34_transport import mark_lost, register_concealed_ranges
 from v34_echo import FarEchoCanceller
 
+import dsp_native
 import v34_data
 import v34_receive
 import v34_datarx
@@ -29,11 +31,14 @@ import v34_evidence
 import v34_info as vi
 import v34_negotiation
 import v34_mp
+import v34_native
 import v34_rx
 import v34_tx
+from v34_startup_work import SpareTime
+from v34_streaming import KeptAudio
 import v34_viterbi
-from v34_call import (FS, WIN, P4_MP_BURNIN_SYMBOLS, V34_DATA_RX_SYMBOL_BUDGET, RxPace, follow_echo_in_phase4, _trn_rate_ready, mp_acknowledged, p4_stall_reason, V34Caller, ArraySrc, Silence, ToneSrc, _QamSrc,
-                     analyze_probe, freq_offset_units, probe_echo_tones, probe_echo_window, probing_signal,
+from v34_call import (FS, WIN, l1_onset_by_spectrum, P4_MP_BURNIN_SYMBOLS, V34_DATA_RX_SYMBOL_BUDGET, RxPace, follow_echo_in_phase4, _trn_rate_ready, mp_acknowledged, p4_stall_reason, e_overdue, V34Caller, ArraySrc, Silence, ToneSrc, _QamSrc,
+                     analyze_probe, freq_offset_units, offset_units, probe_echo_tones, probe_echo_window, probing_signal,
                      received_offset_hz)
 
 # How long to hunt for the caller's L1 before giving up and proceeding anyway. The call modem sends
@@ -50,20 +55,12 @@ _B_REV_MIN_AFTER_A3_S = 0.039
 P4_ANSWER_TRN_INITIAL_SYMBOLS = 1500
 P4_ANSWER_TRN_FILL_SYMBOLS = 128
 
-# Bands occupied by the L1/L2 comb (10.1.2.4 Table 17) and by the caller's tone B carrier. The comb
-# is detected as energy in its own bands relative to the tone B band, which is what separates the
-# two signals: tone B is one tone, L1/L2 is twenty-one.
-_PROBE_COMB_HZ = (150, 300, 450, 600, 750, 1050, 1350, 1500, 1650, 1950, 2100, 2250,
-                  2550, 2700, 2850, 3000, 3150, 3300, 3450, 3600, 3750)
-_PROBE_B_HZ = 1200.0
 
+def _comb_onset(seg: np.ndarray, block: int = 40) -> int | None:
+    """Offset of the caller's L1 inside ``seg``, by a rise in power or by its spectrum.
 
-def _comb_onset(seg: np.ndarray, block: int = 40, thresh_db: float = 10.0) -> int | None:
-    """Offset of the caller's L1 inside ``seg``, by comb-versus-tone-B energy ratio.
-
-    Returns None when nothing comb-like is present. Scanning block by block and requiring the ratio
-    to hold for two consecutive blocks keeps one noisy window from triggering it. A modest power
-    step is tried first, at a threshold real peers actually meet.
+    Returns None when nothing comb-like is present. A modest power step is tried first, at a threshold real
+    peers actually meet.
     """
     n = len(seg)
     if n < block * 4:
@@ -76,23 +73,8 @@ def _comb_onset(seg: np.ndarray, block: int = 40, thresh_db: float = 10.0) -> in
         for k in range(block, len(pw) - block, block):
             if pw[k:k + block].mean() > base * 1.30:
                 return int(k)
-    # 2) the comb by spectrum: energy outside tone B, relative to energy inside it
-    w = np.hanning(block)
-    f = np.fft.rfftfreq(block, 1 / FS)
-    in_b = np.abs(f - _PROBE_B_HZ) <= 60
-    comb = np.zeros(block // 2 + 1, dtype=bool)
-    for fc in _PROBE_COMB_HZ:
-        comb |= np.abs(f - fc) <= 30
-    comb &= ~in_b
-    prev = False
-    for k in range(0, n - block, block):
-        S = np.abs(np.fft.rfft(x[k:k + block] * w)) ** 2
-        at_b, in_comb = float(S[in_b].sum()), float(S[comb].sum())
-        now = in_comb > 0 and 10 * math.log10(in_comb / max(at_b, 1e-30)) > thresh_db
-        if now and prev:
-            return k - block
-        prev = now
-    return None
+    # 2) the comb by spectrum: a line that cuts the band's edges can make L1 weaker than tone B, not stronger
+    return l1_onset_by_spectrum(x)
 
 
 class ToneASrc:
@@ -211,7 +193,7 @@ class V34Answerer:
         self._p4_c = v34_tx.constellation_for_rate(data_rate)
         self._rx_p4_c = self._p4_c
         self._rx_p4_c_offer = self._rx_p4_c                  # what J asks for when the line allows it
-        self.symbol_rates = symbol_rates
+        self.symbol_rates = v34_negotiation.symbol_rates_for(self._local_mp['mask'], symbol_rates)
         self.t = 0
         self.rx_t = 0
         self._rx_media_anchor: tuple[int, float] | None = None
@@ -220,13 +202,13 @@ class V34Answerer:
         self._retrain_first_b_retries = 0                   # 11.2.2.2.2: a missed first B reversal reconditions twice before the call fails
         self.events: list[tuple[int, str]] = []
         self._log = log
-        self._info0 = info0 or dict(rate2743=1, rate2800=1, rate3429=1, lo3000=1, hi3000=1, lo3200=1, hi3200=1,
-                                    allow3429=1, power_reduction=1, pts1664=1)
+        self._info0 = info0 or dict(v34_negotiation.INFO0)
         self.stage = "silence75"
         self._queue: list = []
         self._src = Silence(int(0.075 * FS))
         self._actions: list = []
         self._rx = np.zeros(0)
+        self._kept_audio = KeptAudio()
         # the far-end hybrid's echo of our own signal, cancelled once our probe has shown the path (v34_echo)
         self._ec = FarEchoCanceller() if os.environ.get('V34_ECHO_CANCEL', '1') != '0' else None
         if self._ec is not None:
@@ -242,6 +224,7 @@ class V34Answerer:
         self.info0c: dict | None = None
         self.info1c: dict | None = None
         self._info_checked = 0
+        self._probe_work = None                       # what INFO1a needs of both probes, done while waiting for INFO1c
         self._info0c_at = None                        # rx position of the INFO0c frame already answered
         self._info0c_rep_checked = 0
         # Pre-Phase-2 receive history from the chain (prime_info0c_history).
@@ -252,6 +235,7 @@ class V34Answerer:
         self._info0a_end_rx: int | None = None        # rx sample when our latest INFO0a finished (repeat window)
         self._info0a_sent = 0                           # INFO0a frames sent; only the first goes without bit 28
         self._phase2_retrains = 0
+        self._no_symbol_rate_at: int | None = None          # the ranging whose INFO1c ruled out every symbol rate
         self.a_rev1_t: int | None = None
         self._wait_b_rev_rx_after: int | None = None
         self.rtd_samples: int | None = None
@@ -297,6 +281,7 @@ class V34Answerer:
         by the ordinary 11.2.1.2.3 reversal/ranging path.
         """
         self.info0c = dict(info0c)
+        self._info0c_acked = False
         self._info0a_sent = max(1, self._info0a_sent)  # INFO0a here only answers INFO0c (11.8.2): acknowledged
         # Retained capabilities came from an earlier core, not an INFO0 frame
         # in this core's PCM coordinates. Enable detection of new repetitions.
@@ -388,7 +373,7 @@ class V34Answerer:
             out.append(chunk)
             self.t += limit
             need -= limit
-        return np.concatenate(out) if out else np.zeros(0)
+        return out[0] if len(out) == 1 else np.concatenate(out) if out else np.zeros(0)
 
     def note_concealed(self, start: int, n: int) -> None:
         from v34_transport import note_concealed
@@ -411,6 +396,7 @@ class V34Answerer:
             eq.adapt, self._freeze_held = self._freeze_saved_adapt, False
 
     def rx(self, x) -> None:
+        started = time.perf_counter()
         x = np.asarray(x, dtype=float)
         self._rx_pace.arrived(len(x))
         if self._ec is not None:
@@ -422,7 +408,7 @@ class V34Answerer:
                 self._ev('carrier stream lost: repeated or all-zero audio replaced by silence, adaptation held' if event[0] == 'start'
                          else f'carrier stream resumed after {event[1]} lost blocks')
             self._freeze_hold()
-            if (not self.lost_too_long and self._freeze.run_samples
+            if (not self.lost_too_long and self._freeze.run_samples and self._freeze.run_samples
                     >= float(os.environ.get('V34_FREEZE_LIMIT_S', '1.0')) * FS):
                 self.lost_too_long = True
                 self._ev(f'carrier stream lost for more than {os.environ.get("V34_FREEZE_LIMIT_S", "1.0")} s: this data link is gone')
@@ -430,11 +416,13 @@ class V34Answerer:
             v34_carrier.watch(self, x)          # receiver-owned carrier presence (v34_carrier)
         elif self.stage == 'data':
             v34_carrier.reference(self, x)      # the peer's E/B1, received before data: the qualified baseline
-        self._rx = np.concatenate([self._rx, x])
+        self._rx = self._kept_audio.followed_by(self._rx, x)
         self.rx_t += len(x)
         if getattr(self,'_rx_state',None) is None and getattr(self, '_connected_rate', None) is None:
             self.tone_b.feed(self._rx)
         self._step()
+        if self.stage == "wait_info1c":
+            self._read_probes_ahead(len(x) / FS, time.perf_counter() - started)
 
     # -- phase 2 ----------------------------------------------------------------------------------------------
     def _info0a_ack(self) -> int:
@@ -509,9 +497,17 @@ class V34Answerer:
             if at > self._info0c_at + 0.2 * FS and at > self._info0c_repeat_after():
                 self._info0c_at = at
                 self.info0c = frame
+                if frame["ack"]:
+                    # It has our INFO0a and waits for tone A. One more INFO0a, which some callers need, and then
+                    # tone A stays on: others repeat this one until they hear it, and got INFO0a every time.
+                    if self._info0c_acked:
+                        continue
+                    self._info0c_acked = True
                 self._ev("repeated INFO0c received (11.2.2.2.1)")
                 return True
         return False
+
+    _info0c_acked = False                                     # a repeated INFO0c that has our INFO0a was answered
 
     INFO0_FRAME_SAMPLES = int(49 * FS / vi.BAUD)              # one INFO0 frame at 600 bit/s, about 82 ms
 
@@ -625,7 +621,7 @@ class V34Answerer:
         elif st in ("wait_b_rev", "probe_rx", "wait_info1c") and self._info1c_overdue():
             if st == "wait_info1c":
                 self._try_info1c(now=True)                 # one that arrived since the last look counts
-            if self.info1c is None:
+            if self.info1c is None and self.stage != "failed":
                 self._phase2_retrain()
         elif st == "wait_b_rev":
             self._wait_b_rev()
@@ -733,6 +729,14 @@ class V34Answerer:
             self._at(self.t + int(0.050 * FS), self._a_rev3)
             self.stage = "wait_b_rev"
             self.tone_b.reversals.clear()
+        elif self.t >= l2_start + int(0.900 * FS) + (self.rtd_samples or 0):
+            # 11.2.2.2.3 says 600 ms; the rest is for tone B's packets to come late. Without this, both ends wait for ever.
+            self._ev("no tone B after our L2 (11.2.2.2.3): tone A, and the ranging again")
+            self._play(ToneASrc(self.amp))
+            self._t_a = self.t
+            self.a_rev1_t = self._a_rev1_rx = None
+            self.tone_b.reversals.clear()
+            self.stage = "toneA"
 
     def _a_rev3(self) -> None:
         self._src.reverse()
@@ -809,6 +813,7 @@ class V34Answerer:
         self._play(ToneASrc(self.amp))
         self.stage = "wait_info1c"
         self._info_checked = self.rx_t
+        self._probe_work = None
 
     def _try_info1c(self, now: bool = False) -> None:
         if not now and self.rx_t - self._info_checked < FS // 5:
@@ -817,6 +822,8 @@ class V34Answerer:
         lo = max(0, self.rx_t - int(1.2 * FS))
         got = __import__("v34_evidence").info_decoder(self, "call", lo).decode(self._rx[lo:], "info1c")
         if not got:
+            return
+        if self._no_symbol_rate(got[-1]["blocks"]):
             return
         self.info1c = got[-1]
         self._ev(f"INFO1c received: {[b for b in self.info1c['blocks']]}")
@@ -836,14 +843,24 @@ class V34Answerer:
 
     @property
     def freq_offset_units(self) -> int:
+        probe = getattr(self, "probe_result", None) or {}
+        if "freq_offset_hz" in probe:                      # analyze_probe has measured it, on the same L2
+            return offset_units(probe["freq_offset_hz"])
         return freq_offset_units(getattr(self, "l2", None))
 
-    def _train_echo_canceller(self, end):
-        """Fit the far echo path on our probe's echo (the caller is quiet then) and return the received audio
-        with the echo our canceller will remove taken out, so the rate projection sees what will be left."""
+    def _echo_end(self):
+        """The receive sample up to which the echo of our probe is alone on the line; None when we don't know."""
+        rtd, l2_end = getattr(self, "rtd_samples", None), getattr(self, "_l2_end_t", None)
+        ends = [x for x in (getattr(self, "l1_start", None) and self.l1_start - int(0.02 * FS),
+                            l2_end is not None and rtd is not None and l2_end + rtd) if x]
+        return min(ends) if ends else None
+
+    def _echo_search(self, end):
+        """Where the far echo path shows in the echo of our probe (the caller is quiet then), for the canceller's
+        ``fit_steps``: the receive samples, the delays, and what it says in the log. None without a canceller."""
         rtd, rx0 = getattr(self, "rtd_samples", None), getattr(self, "_l_rx0", None)
         if self._ec is None or rtd is None or rx0 is None:
-            return self._rx
+            return None
         off = self._l_t0 - rx0                             # transmit counter minus receive counter
         hint = rtd - off                                   # receive index of an echo = transmit index + delay
         # (rtd has 40 ms taken off for the far modem turning round; the echo does not wait for it, so the search
@@ -853,42 +870,90 @@ class V34Answerer:
         hi = min(int(end), self.rx_t) if end else self.rx_t
         if getattr(self, "_l2_end_t", None) is not None:
             hi = min(hi, self._l2_end_t - off + rtd)       # the echo of our L2 stops there
-        l2_end = getattr(self, "_l2_end_t", None) or self.t
-        info = self._ec.train(lo, hi, hint - int(0.10 * FS), hint + int(0.10 * FS), tx_span=(self._l_t0, l2_end),
-                              event_tx=self._l_t0 + int(0.160 * FS))
-        self._ev(f"far-echo canceller: {info} window rx {lo}..{hi} (L at rx {rx0}, rtd {rtd}, tx-rx {off})")
-        if not self._ec.enabled:
-            return self._rx
-        view = self._rx.copy()
-        view[lo:self.rx_t] = self._ec.residual(lo, self.rx_t)
-        return view
+        return (lo, hi, hint - int(0.10 * FS), hint + int(0.10 * FS),
+                f"window rx {lo}..{hi} (L at rx {rx0}, rtd {rtd}, tx-rx {off})")
+
+    def _probe_steps(self, end):
+        """What the two probes say of the way to us, in steps: the far echo path from the echo of ours, and what the line
+        carries at each symbol rate from the caller's, with what our canceller will leave of that echo. Returns the
+        path found (``FarEchoCanceller.fit_steps``) with its line for the log, the probe and the rates."""
+        fit = echo = place = None
+        if getattr(self, "_l_t0", None) is not None:
+            rtd, step = getattr(self, "rtd_samples", None), self._l_t0 + int(0.160 * FS)
+            place = self._echo_search(end)
+            seg = probe_echo_window(self._rx, step, rtd, end)
+            if place is not None:
+                fit = yield from self._ec.fit_steps(*place[:4], (self._l_t0, getattr(self, "_l2_end_t", None) or self.t), step)
+                if seg is not None and fit.get("worth"):
+                    first = int(step + rtd + 0.05 * FS)    # of seg
+                    start = max(first, place[0])
+                    seg = np.concatenate([seg[:start - first], self._ec.residual(start, first + len(seg), fit)])
+            echo = probe_echo_tones(seg) if seg is not None else None
+            yield
+        probe = v34_rate_select.with_echo(self.probe_result, echo)
+        own = yield from v34_rate_select.project_steps(probe, self.symbol_rates)
+        return fit, place and place[4], probe, own
+
+    def _read_probes_ahead(self, packet_seconds, service_seconds) -> None:
+        """INFO1a has to follow INFO1c at once, and in one packet its preparation took two to four packets' time. All it
+        needs but INFO1c is known before: do that in the time the packets leave."""
+        if self._probe_work is None:
+            end = self._echo_end()
+            if end is None or getattr(self, "_l2_end_t", None) is None or self.rx_t < end:
+                return
+            place = self._echo_search(end) if getattr(self, "_l_t0", None) is not None else None
+            if place is not None and self._ec.sent_until < self._ec.samples_needed(*place[:4]):
+                return
+            self._probe_work = SpareTime(self._probe_steps(end))
+        self._probe_work.after(packet_seconds, service_seconds)
+
+    def _no_symbol_rate(self, blocks) -> bool:
+        """Whether this INFO1c says that the caller can use no symbol rate at all: INFO1a can only choose one it offers.
+
+        Our probe may have been hit on its way. Without an INFO1a, and with our tone A going on, the caller starts the
+        ranging again (11.2.2.1.6), or we do (11.2.2.2.4), and measures anew. If it reads the same then, there is no V.34 on
+        this line and the start-up ends."""
+        if any(b["max_rate"] > 0 for b in blocks):
+            return False
+        before, self._no_symbol_rate_at = self._no_symbol_rate_at, self._tone_b_626_rx
+        if before is None:
+            self._ev("INFO1c: the caller can use no symbol rate; it has to measure again")
+        elif before != self._tone_b_626_rx:
+            self.failure_kind = "unsupported-symbol-rate"
+            self.failed_reason = "the caller can use no symbol rate (INFO1c), measured twice"
+            self.stage = "failed"
+            self._ev("FAILED: " + self.failed_reason)
+        return True
 
     def _send_info1a(self) -> None:
         blocks = self.info1c["blocks"]
+        v34_negotiation.limit_to_peer(self, self.info0c)
         nominal = (2400, 2743, 2800, 3000, 3200, 3429)
         # INFO1c says what the caller can receive at each symbol rate; our own analysis of its probe says what we
         # can. One symbol rate both ways: the highest rate both directions can carry.
-        echo = None
-        if getattr(self, "_l_t0", None) is not None:
-            rtd = getattr(self, "rtd_samples", None)
-            ends = [x for x in (getattr(self, "l1_start", None) and self.l1_start - int(0.02 * FS),
-                                getattr(self, "_l2_end_t", None) is not None and rtd is not None
-                                and self._l2_end_t + rtd) if x]
-            seg = probe_echo_window(self._train_echo_canceller(min(ends) if ends else None),
-                                    self._l_t0 + int(0.160 * FS), rtd, min(ends) if ends else None)
-            echo = probe_echo_tones(seg) if seg is not None else None
-        probe = v34_rate_select.with_echo(self.probe_result, echo)
+        work, self._probe_work = self._probe_work, None
+        fit, place, probe, own = (work or SpareTime(self._probe_steps(self._echo_end()))).finish()
+        if fit is not None:
+            self._ev(f"far-echo canceller: {self._ec.take(fit)} {place}")
         if probe is not self.probe_result:
             self._ev(f"echo of our probe: {probe.get('echo_note')}")
-        own = v34_rate_select.project(probe, self.symbol_rates)
         best = v34_rate_select.choose(blocks, own, self.symbol_rates)
+        offered = [i for i, b in enumerate(blocks) if b["max_rate"] > 0]
+        ours = [i for i in offered if self.symbol_rates is None or nominal[i] in self.symbol_rates]
         if best is None:                                  # nothing works both ways: the widest the caller offered
-            best = 0
-            for i, b in enumerate(blocks):
-                if b["max_rate"] > 0 and (self.symbol_rates is None or nominal[i] in self.symbol_rates):
-                    best = i
+            best = ours[-1] if ours else 0
         self._ev(f"symbol rate choice: caller can receive {[b['max_rate'] for b in blocks]}, "
                  f"we can receive {[b['max_rate'] for b in own]} -> {nominal[best]} baud")
+        exist = v34_negotiation.rates_at(v34_tx.SYMBOL_RATES[best], v34_negotiation.current_offer(self)['mask'])
+        if not exist or not ours:
+            # INFO1a may only name a symbol rate the caller's INFO1c offers (its bits 34:36), and one that has our rates
+            self.failure_kind = "unsupported-symbol-rate"
+            self.failed_reason = (f"the caller can use {[nominal[i] for i in offered]} baud and up to "
+                                  f"{v34_negotiation.peer_top(self.info0c) * 2400} bit/s; we are limited to "
+                                  f"{self._min_data_rate}-{self._data_rate_initial} bit/s at {self.symbol_rates or 'any'} baud")
+            self.stage = "failed"
+            self._ev("FAILED: " + self.failed_reason)
+            return
         blk = blocks[best]
         self.sym_ans = self.sym_call = best
         self.call_baud = self.ans_baud = v34_tx.SYMBOL_RATES[best]
@@ -896,11 +961,13 @@ class V34Answerer:
         hi_call = own[best]["hi_carrier"] if nominal[best] != 3429 else 1         # our receive carrier choice
         self.call_fc = v34_tx.CARRIERS[nominal[best]][hi_call] + received_offset_hz(getattr(self, "probe_result", None))
         max_rate = max(1, min(14, own[best]["max_rate"] or 1, self.data_rate // 2400))
-        if own[best]["max_rate"] and (probe or {}).get("tone_snr_db"):
+        max_rate = max(exist[0], min(max_rate, exist[-1]))      # INFO1a names a rate of this symbol rate (Table 8)
+        cap = v34_rate_select.receive_cap(probe, best, self.symbol_rates)
+        if cap:
             # our MP says the fastest we can receive, from our analysis of the caller's probe
-            self._local_mp = v34_rate_select.cap_mp(self._local_mp, "answer", own[best]["max_rate"])
+            self._local_mp = v34_rate_select.cap_mp(self._local_mp, "answer", cap)
             if getattr(self, "_retrain_local_mp", None) is not None:
-                self._retrain_local_mp = v34_rate_select.cap_mp(self._retrain_local_mp, "answer", own[best]["max_rate"])
+                self._retrain_local_mp = v34_rate_select.cap_mp(self._retrain_local_mp, "answer", cap)
         self.ans_rate = 2400 * max_rate                 # bit/s we will send at; picks the phase-3 J pattern
         info = vi.build_info1a(preemph=0, max_rate=max_rate, sym_ans=best, sym_call=best, hi_carrier=hi_call,
                                freq_offset=self.freq_offset_units)
@@ -929,6 +996,8 @@ class V34Answerer:
         block = dict(info1d["blocks"][symbol_rate_index])
         if int(block.get("max_rate", 0)) <= 0:
             raise ValueError("V.34 fallback selected an unoffered INFO1d block")
+        if not v34_negotiation.rates_at(v34_tx.SYMBOL_RATES[symbol_rate_index], v34_negotiation.current_offer(self)["mask"]):
+            raise ValueError(f"V.34 fallback selected {nominal[symbol_rate_index]} baud, which has none of our rates")
         self.info1c = dict(info1d)
         self.sym_ans = self.sym_call = int(symbol_rate_index)
         self.call_baud = self.ans_baud = v34_tx.SYMBOL_RATES[symbol_rate_index]
@@ -948,7 +1017,7 @@ class V34Answerer:
 
     # -- phase 3 ----------------------------------------------------------------------------------------------
     def _start_phase3(self) -> None:
-        self._qam = v34_tx.StreamQam(self.ans_baud, self.ans_fc, self.rms)
+        self._qam = v34_tx.StreamQam(self.ans_baud, self.ans_fc, self.rms).follow(lambda: self.t)
         from v34_preemphasis import PreEmphasis
         index = self.info1c["blocks"][self.sym_ans].get("preemph", 0) if self.info1c else 0
         self._qam.preemphasis = PreEmphasis(self.ans_baud, self.ans_fc, index)
@@ -965,6 +1034,7 @@ class V34Answerer:
         self.p3_start = self.rx_t
         self._p3 = None
         self._flip_checked = 0
+        self._p3_md_end = None
         self._ev("phase 3: sending S, S-bar, PP, TRN, J")
 
     def _choose_rx_p4_constellation(self) -> None:
@@ -1006,6 +1076,9 @@ class V34Answerer:
         """Samples from the start of our phase 3 to our J: S, S-bar, PP and TRN (_start_phase3)."""
         return (128 + 16 + 288 + 3000) / self.ans_baud * FS
 
+    _qam = None               # what sends our phase 3, then phase 4
+    _p3_md_end = None         # where the MD of a caller that sends one ends
+
     P3_STALL_S = 3.0          # beyond our own phase-3 signals and two round trips: as the phase-4 MP stall
 
     def _p3_stall_due(self) -> bool:
@@ -1018,6 +1091,8 @@ class V34Answerer:
         if self._p3 is not None:
             return self._p3_j_stall_due()
         bound = self._p3_j_starts() + self.P3_STALL_S * FS + 2 * (self.rtd_samples or 0)
+        if self._p3_md_end is not None:
+            bound = max(bound, self._p3_md_end - self.p3_start + self.P3_STALL_S * FS)
         if self.rx_t - self.p3_start <= bound:
             return False
         self.p3_stalled = (f"no S from the caller {(self.rx_t - self.p3_start) / FS:.1f} s after our phase 3 started "
@@ -1055,6 +1130,7 @@ class V34Answerer:
             # What is, is ours: after a fixed 0.5 s, on a round trip above 0.45 s with an echo, we trained on our own
             # S, PP and TRN and never connected (2026-12-25).
             if (self.rx_t - self.p3_start < self._p3_j_starts() + (self.rtd_samples or 0)
+                    or (self._p3_md_end is not None and self.rx_t < self._p3_md_end + 64 * FS / self.call_baud)    # half its S
                     or self.rx_t - self._flip_checked < FS // 100):
                 return
             self._flip_checked = self.rx_t
@@ -1063,10 +1139,21 @@ class V34Answerer:
             if "_probed_channel_v" not in vars(self) or self._probed_channel_for is not probe:
                 from v34_call import channel_from_probe
                 self._probed_channel_for, self._probed_channel_v = probe, channel_from_probe(probe)
+            if self._p3_md_end is not None:
+                # Only what follows the MD, whose content is the maker's own; its S lasts 128T (11.3.1.1.4).
+                win = self._rx[max(len(self._rx) - len(win), self._p3_md_end):]
             res = v34_rx.detect_s_flip(win, self.call_fc, self.call_baud, channel=self._probed_channel_v)
             if res is None or res[0] != "flip":
                 return
             flip_abs = len(self._rx) - len(win) + res[1]
+            md_len = (self.info1c or {}).get("md_len", 0)
+            if md_len and self._p3_md_end is None:
+                # 11.3.1.2.4: this S -> S-bar only ends our J. The caller's MD follows, as long as its INFO1c said, in
+                # units of 35 ms (Table 15), then S and S-bar again, and PP after those.
+                self._play(Silence())
+                self._p3_md_end = flip_abs + int(16 * FS / self.call_baud + md_len * 0.035 * FS)
+                self._ev(f"caller's S -> S-bar transition: silence, waiting out its {md_len * 35} ms MD")
+                return
             self._ev("caller's S -> S-bar transition: silence, reading its PP/TRN/J")
             self._play(Silence())
             self._p3 = {"flip": flip_abs, "R": None}
@@ -1112,7 +1199,7 @@ class V34Answerer:
             # assumption costs us the whole phase-4 chain when it is wrong.
             mse, trn_role, span = R.train_trn_widening(wide)
             if span > 12:
-                self._ev(f"phase-3 trainer widened to {span} symbols (probed delay distortion {spread * 1000:.2f} ms)")
+                self._ev(f"phase-3 equalizer {span} symbols long (probed delay distortion {spread * 1000:.2f} ms)")
             if trn_role != R.role:
                 self._ev(f"caller TRN does not match the expected {R.role} scrambler; "
                          f"using {trn_role} instead")
@@ -1131,13 +1218,28 @@ class V34Answerer:
         # needs; rcv.j[0] is where J starts, and on a real modem that is well past it.
         self.call_trn_len = rcv.j[3]
         self.call_j_pattern = rcv.j[2]
+        wait = self._wait_after_j()
         self._ev(f"caller's TRN length {self.call_trn_len}, {rcv.j[2]} from symbol {rcv.j[0]}; "
-                 f"sending S, S-bar, TRN, MP")
-        self._start_phase4()
+                 f"sending S, S-bar, TRN, MP" + (f" in {wait * 1000 // FS} ms" if wait else ""))
+        self._start_phase4(wait)
 
     # -- phase 4 ----------------------------------------------------------------------------------------------
-    def _start_phase4(self) -> None:
-        self._qam = v34_tx.StreamQam(self.ans_baud, self.ans_fc, self.rms)
+    P4_LONGEST_WAIT_S = 0.3
+
+    def _wait_after_j(self) -> int:
+        """Samples of silence between the caller's J and our S: until a round trip after J began.
+
+        The caller's echo canceller learns from its TRN, and what comes back of that from our end of the line is a round
+        trip behind. 11.3.1.2.6 lets us wait up to 500 ms, and a caller that is still learning when our S arrives learns
+        that as well: slmodemd then kept an error a hundred times what it had in phase 3, on a perfect line, and asked
+        for 9600 or 12000 where it takes 33600 (2026-12-31). It waits for our S-bar for 600 ms and a round trip from the
+        start of its J (11.4.2.1.1); on a longer line we wait half of those 600 ms."""
+        R = self._p3["R"]
+        began = self._p3["x0"] + R.lag + (R.LEAD + 144 + 288 + self.call_trn_len) * R.spl
+        return max(0, int(began + min(self.rtd_samples or 0, self.P4_LONGEST_WAIT_S * FS)) - len(self._rx))
+
+    def _start_phase4(self, wait: int = 0) -> None:
+        self._qam = v34_tx.StreamQam(self.ans_baud, self.ans_fc, self.rms).follow(lambda: self.t, self._qam)
         from v34_preemphasis import PreEmphasis
         index = self.info1c["blocks"][self.sym_ans].get("preemph", 0) if self.info1c else 0
         self._qam.preemphasis = PreEmphasis(self.ans_baud, self.ans_fc, index)
@@ -1179,8 +1281,12 @@ class V34Answerer:
         self._qam.set_constellation(self._p4_c)
         self._qam.push(self._p4_trn)
         self._qam.fill = self._fill_phase4_trn
-        self._play(_QamSrc(self._qam))
+        if wait:
+            self._play(Silence(wait), [_QamSrc(self._qam)])
+        else:
+            self._play(_QamSrc(self._qam))          # at once: a send between an empty source and its queue pads a packet
         self.stage = "p4"
+        self._p4_since = self.rx_t + wait
         self._p4_state = "jprime"
         self._p4_last = self.rx_t
         # Seed the incremental J' search on the J run the caller is already transmitting.
@@ -1195,7 +1301,8 @@ class V34Answerer:
             self._start_data_mode(qam)
             return
         # Capability fields remain stable through MP/MP'; only ACK changes.
-        bits = v34_mp.build_mp(1, ack=self._mp_ack, **getattr(self,'_retrain_local_mp',self._local_mp))
+        bits = v34_mp.build_mp(1, ack=self._mp_ack, **v34_negotiation.at_symbol_rates(
+            v34_negotiation.current_offer(self), self.call_baud, self.ans_baud))
         from v34_evidence import mp
         mp(self, bits, "tx", timing="queued")
         sy, self._mp_z = v34_tx.bit_symbols(bits, "answer", self._mp_sc, self._mp_z, constellation=self._p4_c)
@@ -1246,6 +1353,13 @@ class V34Answerer:
                 and self.rx_t - self._p4_last < FS // 20):
             return
         self._p4_last = self.rx_t
+        if self._rx_b1 is None and getattr(self, "p4_stalled", None) is None:
+            why = e_overdue(self, self._p4_since, 3, self.info0c)
+            if why:
+                self.p4_stalled = self.failed_reason = why
+                self._ev(why)
+                self.b1_failed = True                     # the wrapper's B1 path is the retrain path: same budget
+                return
         p3 = self._p3
         R, rcv3 = p3["R"], p3["rcv"]
         R._z = R.update_baseband(self._rx[p3["x0"]:])
@@ -1310,6 +1424,11 @@ class V34Answerer:
             return
         frames = rcv.frames
         selected_mp = v34_negotiation.final_mp(frames)
+        if v34_negotiation.is_cleardown(selected_mp):      # also after an offer, and after our E
+            self.failure_kind = "startup-cleardown"
+            self.failed_reason = v34_negotiation.PEER_CLEARDOWN
+            self.stage = "failed"
+            return
         if selected_mp is not None and (self.mp_call is None or
                 any(self.mp_call.get(k) != v for k, v in selected_mp.items() if k != "ack")):
             if self.e_sent:
@@ -1329,6 +1448,12 @@ class V34Answerer:
             self._mp_ack = 1
             try:
                 self._prepare_data_mode()
+            except v34_negotiation.NoCommonRate as exc:
+                self.p4_stalled = self.failed_reason = str(exc)
+                self.rates_apart = exc.offers
+                self.b1_failed = True                 # as above: a retrain, on the shared budget
+                self._ev(self.p4_stalled)
+                return
             except ValueError as exc:
                 self.failed_reason = str(exc)
                 self.stage = "failed"
@@ -1367,7 +1492,7 @@ class V34Answerer:
         # Minimal dictionaries used by startup tests default to enabled local features.
         peer = {**self._local_mp, **(peer or {})}
         self.negotiated = v34_negotiation.resolve(
-            getattr(self,'_retrain_local_mp',self._local_mp), peer, "answer", self.ans_baud, self.call_baud,
+            v34_negotiation.at_symbol_rates(v34_negotiation.current_offer(self), self.call_baud, self.ans_baud), peer, "answer", self.ans_baud, self.call_baud,
             getattr(self, "ans_fc", 0.0), getattr(self, "call_fc", 0.0))
         self.data_rate = self.negotiated.tx.rate
         self.rx_rate = self.negotiated.rx.rate
@@ -1381,7 +1506,7 @@ class V34Answerer:
         self._dsc = v34_tx.Scrambler("answer")
         self._dscale = math.sqrt(v34_tx.constellation_power(self._p4_c) / self._dtx.avg_power)
         N = self._dtx.bits_per_data_frame
-        b1 = [self._dsc.step(1) for _ in range(N)]
+        b1 = self._dsc.run([1] * N)
         self._b1_sy = np.array(self._dtx.data_frame(b1)) * self._dscale
 
     def _start_data_mode(self, qam) -> None:
@@ -1408,7 +1533,7 @@ class V34Answerer:
                     self._app_bits += [1] * 10
             raw = self._app_bits[:N]
             del self._app_bits[:N]
-        qam.push(np.array(self._dtx.data_frame([self._dsc.step(b) for b in raw])) * self._dscale)
+        qam.queue += self._dtx.data_frame(self._dsc.line(raw), self._dscale)
 
     def _data_rx(self) -> None:
         rate_controller = None
@@ -1429,16 +1554,23 @@ class V34Answerer:
                 return
         st = self._rx_state
         drx, vit = st["drx"], st["vit"]
-        from v34_transport import trellis_erasure_enabled
-        trellis_erasure=trellis_erasure_enabled(st['receiver'].profile.precoder)
-        requested_block=os.environ.get('V34_NATIVE_TRELLIS_BLOCK','0')
-        block_size=(max(2,min(16,int(requested_block)))
-                    if requested_block.isdigit() and int(requested_block)>=2 else 0)
-        if os.environ.get('V34_DATA_TRACE'):block_size=0
+        asked = st.get('asked_for')                        # by the environment: it is the same for the whole of a call
+        if asked is None:
+            from v34_transport import trellis_erasure_enabled
+            requested = dsp_native.setting('V34_NATIVE_TRELLIS_BLOCK', '0')
+            block_size = max(2, min(16, int(requested))) if requested.isdigit() and int(requested) >= 2 else 0
+            asked = st['asked_for'] = (trellis_erasure_enabled(st['receiver'].profile.precoder),
+                                       0 if dsp_native.setting('V34_DATA_TRACE') else block_size)
+        trellis_erasure, block_size = asked
         if trellis_erasure or vit is None or vit.backend!='numba':block_size=0
         pending_intervals=[]
         def publish_decided():
             while vit.decided:
+                together = (None if len(st["pend"]) + 2 * len(vit.decided) < 8 else
+                            v34_datarx.take_frames(self, st, vit, drx, "call", len(vit.decided)))
+                if together is not None:
+                    v34_datarx.deliver(self, st, *together)
+                    continue
                 u0, u1 = vit.decided.pop(0)
                 if vit.emit_states:
                     st.setdefault('pend_states', []).append(vit.decided_states.pop(0))
@@ -1464,7 +1596,16 @@ class V34Answerer:
         # As the caller does: what arrived while B1 was being checked is caught up with over several media ticks.
         if V34_DATA_RX_SYMBOL_BUDGET:
             limit = min(limit, eq.k + self._rx_pace.symbols(V34_DATA_RX_SYMBOL_BUDGET))
+        runs = not trellis_erasure and not block_size
         while eq.k < limit:
+            run = v34_native.symbols(eq, self._decide, limit) if runs else None
+            if run:
+                run = st["ys"] + run
+                whole = len(run) & ~1
+                vit.feed_symbols(run[:whole])
+                st["ys"] = run[whole:]
+                publish_decided()
+                continue
             y = eq.step(decide=self._decide)
             st["ys"].append(y)
             if trellis_erasure:

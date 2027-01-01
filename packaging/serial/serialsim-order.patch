@@ -1,0 +1,721 @@
+diff --git a/serialsim.c b/serialsim.c
+index a3ef318..8d5dbf9 100644
+--- a/serialsim.c
++++ b/serialsim.c
+@@ -81,6 +81,26 @@ static inline int kernel_termios_to_user_termios(struct termios2 __user *u,
+ 
+ #define SERIALSIM_XBUFSIZE	32
+ 
++/*
++ * Signals waiting for their place among the data.  All places lie in the
++ * buffer above, before a byte or behind the last one, and breaks or DTR drops
++ * at the same place can share an entry.  So there is always room for one more.
++ */
++#define SERIALSIM_MARKS		(2 * (SERIALSIM_XBUFSIZE + 1) + 1)
++
++/* What a side which asked for it is told: ff 00 and one of these. */
++#define TELL_BREAK		0
++#define TELL_DTR_DROP		1
++#define TELL_DTR_DROP_END	2	/* all written before it has come */
++#define TELL_NOW		3	/* all written before 0x54ee has come */
++
++struct serialsim_mark {
++	unsigned int at;	/* when take_count gets there */
++	unsigned int given_to;	/* DTR: the place of its TELL_DTR_DROP_END */
++	unsigned int times;
++	bool dtr;
++};
++
+ /* For things to send on the line, in flags field. */
+ #define DO_FRAME_ERR		(1 << TTY_FRAME)
+ #define DO_PARITY_ERR		(1 << TTY_PARITY)
+@@ -112,9 +132,39 @@ struct serialsim_intf {
+ #endif
+ 
+ 	/* Error flags to send. */
+-	bool break_reported;
+ 	unsigned int flags;
+ 
++	/*
++	 * Bytes which entered the buffer (changed holding the other side's
++	 * port.lock) and which left it (holding ours), ever.  They give
++	 * breaks and modem control changes their place among the data.
++	 */
++	unsigned int put_count;
++	unsigned int take_count;
++
++	/*
++	 * What the other side did, to report to this one in its place among
++	 * the data.  mark_lock is taken last, with interrupts off.
++	 */
++	spinlock_t mark_lock;
++	struct serialsim_mark marks[SERIALSIM_MARKS];
++	unsigned int nr_marks;
++	struct serialsim_mark ends[SERIALSIM_MARKS];
++	unsigned int nr_ends;
++	unsigned int now_at;
++	unsigned int nr_nows;
++
++	/* This side wants to be told about DTR too, and loses nothing. */
++	bool tell_signals;
++	bool telling;		/* the same, as our thread saw it last */
++
++	/* How often we dropped DTR since the other side asked.  port.lock. */
++	bool dtr_wanted;
++	unsigned int dtr_drops;
++
++	/* Both sides are registered.  Nothing uses the other side before. */
++	bool paired;
++
+ 	/* Modem state. */
+ 	unsigned int mctrl;
+ 	bool do_null_modem;
+@@ -174,10 +224,13 @@ struct serialsim_intf {
+ #define circ_sbuf_space(buf) CIRC_SPACE((buf)->head, (buf)->tail, \
+ 					SERIALSIM_XBUFSIZE)
+ #define circ_sbuf_empty(buf) ((buf)->head == (buf)->tail)
++#define circ_sbuf_used(buf) CIRC_CNT((buf)->head, (buf)->tail, \
++				     SERIALSIM_XBUFSIZE)
+ #define circ_sbuf_next(idx) (((idx) + 1) % SERIALSIM_XBUFSIZE)
+ #else
+ #define circ_sbuf_space(buf) kfifo_avail(buf)
+ #define circ_sbuf_empty(buf) kfifo_is_empty(buf)
++#define circ_sbuf_used(buf) kfifo_len(buf)
+ #endif
+ 
+ static struct serialsim_intf *serialsim_port_to_intf(struct uart_port *port)
+@@ -256,6 +309,8 @@ static void _serialsim_set_modem_lines(struct serialsim_intf *intf,
+ 		intf->port.icount.rng++;
+ 	if (changes & TIOCM_DSR)
+ 		intf->port.icount.dsr++;
++	if (changes & (TIOCM_RNG | TIOCM_DSR))
++		wake_up_interruptible(&intf->port.state->port.delta_msr_wait);
+ }
+ 
+ #define NULL_MODEM_MCTRL (TIOCM_CAR | TIOCM_CTS | TIOCM_DSR)
+@@ -327,6 +382,96 @@ static void mctrl_tasklet(unsigned long data)
+ 	serialsim_null_modem_unlock_irq(intf);
+ }
+ 
++/* Must be called holding port->lock. */
++static unsigned int serialsim_unsent(struct uart_port *port)
++{
++#ifndef USE_KFIFO_BUF
++	if (!port->state->xmit.buf)
++		return 0;
++	return uart_circ_chars_pending(&port->state->xmit);
++#else
++	return kfifo_len(&port->state->port.xmit_fifo);
++#endif
++}
++
++/*
++ * What was given to us and not sent will never be sent.  Must be called
++ * holding port->lock.
++ */
++static void serialsim_forget_unsent(struct uart_port *port)
++{
++	struct serialsim_intf *ointf = serialsim_port_to_intf(port)->ointf;
++	unsigned int i, sent = ointf->put_count;
++
++	spin_lock(&ointf->mark_lock);
++	for (i = 0; i < ointf->nr_marks; i++) {
++		if ((int)(ointf->marks[i].given_to - sent) > 0)
++			ointf->marks[i].given_to = sent;
++	}
++	for (i = 0; i < ointf->nr_ends; i++) {
++		if ((int)(ointf->ends[i].at - sent) > 0)
++			ointf->ends[i].at = sent;
++	}
++	if ((int)(ointf->now_at - sent) > 0)
++		ointf->now_at = sent;
++	spin_unlock(&ointf->mark_lock);
++}
++
++/* Make room: two of the same kind at the same place become one entry. */
++static void serialsim_merge_marks(struct serialsim_intf *intf)
++{
++	struct serialsim_mark *m = intf->marks;
++	unsigned int i, j;
++
++	for (i = 0; i < intf->nr_marks; i++) {
++		for (j = i + 1; j < intf->nr_marks && m[j].at == m[i].at; j++) {
++			if (m[j].dtr != m[i].dtr)
++				continue;
++			m[i].times += m[j].times;
++			m[i].given_to = m[j].given_to;
++			intf->nr_marks--;
++			memmove(&m[j], &m[j + 1],
++				(intf->nr_marks - j) * sizeof(*m));
++			return;
++		}
++	}
++}
++
++/*
++ * The other side of intf sends a break or drops DTR, behind what it has sent.
++ * Must be called holding the other side's port.lock, which keeps put_count.
++ */
++static void serialsim_add_mark(struct serialsim_intf *intf, bool dtr,
++			       unsigned int unsent)
++{
++	struct serialsim_mark new = {
++		.at = intf->put_count, .given_to = intf->put_count + unsent,
++		.times = 1, .dtr = dtr,
++	};
++	struct serialsim_mark *last;
++
++	spin_lock(&intf->mark_lock);
++	last = intf->nr_marks ? &intf->marks[intf->nr_marks - 1] : NULL;
++	if (last && last->at == new.at && last->given_to == new.given_to &&
++	    last->dtr == dtr) {
++		last->times++;
++	} else {
++		if (intf->nr_marks == SERIALSIM_MARKS)
++			serialsim_merge_marks(intf);
++		if (!WARN_ON_ONCE(intf->nr_marks == SERIALSIM_MARKS))
++			intf->marks[intf->nr_marks++] = new;
++	}
++	spin_unlock(&intf->mark_lock);
++}
++
++/* Must be called holding intf->mark_lock. */
++static void serialsim_forget_marks(struct serialsim_intf *intf)
++{
++	intf->nr_marks = 0;
++	intf->nr_ends = 0;
++	intf->nr_nows = 0;
++}
++
+ #define SETTABLE_MCTRL (TIOCM_RTS | TIOCM_DTR)
+ 
+ static void serialsim_set_mctrl(struct uart_port *port, unsigned int mctrl)
+@@ -334,6 +479,13 @@ static void serialsim_set_mctrl(struct uart_port *port, unsigned int mctrl)
+ 	struct serialsim_intf *intf = serialsim_port_to_intf(port);
+ 	bool do_tasklet = false;
+ 
++	if (intf->dtr_wanted && !(mctrl & TIOCM_DTR) &&
++	    intf->ointf->tell_signals) {
++		intf->dtr_drops++;
++		serialsim_add_mark(intf->ointf, true, serialsim_unsent(port));
++	}
++	intf->dtr_wanted = mctrl & TIOCM_DTR;
++
+ 	spin_lock(&intf->mctrl_lock);
+ 	if (circ_sbuf_empty(&intf->buf) && !intf->mctrl_pending &&
+ 	    !intf->hold_mctrl) {
+@@ -352,7 +504,7 @@ static void serialsim_set_mctrl(struct uart_port *port, unsigned int mctrl)
+ 	 * we have to run this elsewhere.  Note that we run the other
+ 	 * end's tasklet.
+ 	 */
+-	if (do_tasklet)
++	if (do_tasklet && smp_load_acquire(&intf->paired))
+ 		tasklet_schedule(&intf->ointf->mctrl_tasklet);
+ }
+ 
+@@ -404,9 +556,10 @@ static void serialsim_set_baud_rate(struct serialsim_intf *intf,
+ 
+ #ifndef USE_KFIFO_BUF
+ static void serialsim_transfer_data(struct uart_port *port,
+-				    struct circ_buf *tbuf)
++				    struct serialsim_intf *ointf)
+ {
+ 	struct circ_buf *cbuf = &port->state->xmit;
++	struct circ_buf *tbuf = &ointf->buf;
+ 
+ 	while (!uart_circ_empty(cbuf) && circ_sbuf_space(tbuf)) {
+ 		unsigned char c = cbuf->buf[cbuf->tail];
+@@ -414,6 +567,7 @@ static void serialsim_transfer_data(struct uart_port *port,
+ 		cbuf->tail = (cbuf->tail + 1) % UART_XMIT_SIZE;
+ 		tbuf->buf[tbuf->head] = c;
+ 		tbuf->head = circ_sbuf_next(tbuf->head);
++		WRITE_ONCE(ointf->put_count, ointf->put_count + 1);
+ 		port->icount.tx++;
+ 	}
+ 	if (uart_circ_chars_pending(cbuf) < WAKEUP_CHARS)
+@@ -449,12 +603,141 @@ static unsigned int serialsim_get_flag(struct serialsim_intf *intf,
+ 	return TTY_NORMAL;
+ }
+ 
++/*
++ * A side which is told about signals gets them as ff and two more bytes, and
++ * a data byte ff as two.  We do that ourselves: with PARMRK, some kernels
++ * leave a data byte ff single, and then ff 00 00 can be anything.  Returns
++ * false if there is no room now.  Must be called holding intf->port.lock.
++ */
++static bool serialsim_insert(struct serialsim_intf *intf,
++			     const unsigned char *bytes, unsigned int count)
++{
++	struct tty_port *tport = &intf->port.state->port;
++
++	/* All of it or nothing. */
++	if (tty_buffer_request_room(tport, count) < count)
++		return false;
++	return tty_insert_flip_string(tport, bytes, count) == count;
++}
++
++/* The same.  Always true for a side which gets breaks as a UART gives them. */
++static bool serialsim_tell(struct serialsim_intf *intf, unsigned char what)
++{
++	struct uart_port *port = &intf->port;
++	const unsigned char mark[3] = { 0xff, 0, what };
++
++	if (!intf->telling) {
++		port->icount.brk++;
++		uart_insert_char(port, DO_BREAK, DO_OVERRUN_ERR, 0, TTY_BREAK);
++		return true;
++	}
++	if (!serialsim_insert(intf, mark, sizeof(mark)))
++		return false;
++	if (what == TELL_BREAK)
++		port->icount.brk++;
++	return true;
++}
++
++/* A byte has come.  There is room, see serialsim_tell_signals(). */
++static void serialsim_receive(struct serialsim_intf *intf, unsigned char c)
++{
++	const unsigned char twice[2] = { c, c };
++	unsigned int status = 0;
++	unsigned int flag = serialsim_get_flag(intf, &status);
++
++	intf->port.icount.rx++;
++	if (intf->telling)
++		serialsim_insert(intf, twice, c == 0xff ? 2 : 1);
++	else
++		uart_insert_char(&intf->port, status, DO_OVERRUN_ERR, c, flag);
++}
++
++/* Must be called holding intf->port.lock and intf->mark_lock. */
++static bool serialsim_tell_ends(struct serialsim_intf *intf, bool *push)
++{
++	while (intf->nr_ends &&
++	       (int)(intf->take_count - intf->ends[0].at) >= 0) {
++		if (!serialsim_tell(intf, TELL_DTR_DROP_END))
++			return false;
++		*push = true;
++		if (!--intf->ends[0].times)
++			memmove(&intf->ends[0], &intf->ends[1],
++				--intf->nr_ends * sizeof(intf->ends[0]));
++	}
++	while (intf->nr_nows && (int)(intf->take_count - intf->now_at) >= 0) {
++		if (!serialsim_tell(intf, TELL_NOW))
++			return false;
++		*push = true;
++		intf->nr_nows--;
++	}
++	return true;
++}
++
++/*
++ * A DTR drop has been told: its end comes when all is sent that was given to
++ * the port before it.  The port can be held for any number of drops; those
++ * which are too many end with the last one.  What was written between them is
++ * then taken for a part of the file before it, never the other way round.
++ */
++static void serialsim_add_end(struct serialsim_intf *intf, unsigned int at)
++{
++	struct serialsim_mark *last =
++		intf->nr_ends ? &intf->ends[intf->nr_ends - 1] : NULL;
++
++	if (last && (last->at == at || intf->nr_ends == SERIALSIM_MARKS)) {
++		last->at = at;
++		last->times++;
++	} else {
++		intf->ends[intf->nr_ends].at = at;
++		intf->ends[intf->nr_ends++].times = 1;
++	}
++}
++
++/*
++ * Report the signals which are due now, before the next byte.  Returns false
++ * if one of them has to wait, and so has that byte.  Must be called holding
++ * intf->port.lock.
++ */
++static bool serialsim_tell_signals(struct serialsim_intf *intf, bool *push)
++{
++	struct serialsim_mark *m = &intf->marks[0];
++	bool done;
++
++	spin_lock(&intf->mark_lock);
++	intf->telling = intf->tell_signals;
++	while ((done = serialsim_tell_ends(intf, push)) && intf->nr_marks &&
++	       (int)(intf->take_count - m->at) >= 0) {
++		if (!serialsim_tell(intf, m->dtr ? TELL_DTR_DROP : TELL_BREAK)) {
++			done = false;
++			break;
++		}
++		*push = true;
++		if (m->dtr)
++			serialsim_add_end(intf, m->given_to);
++		if (!--m->times)
++			memmove(m, m + 1, --intf->nr_marks * sizeof(*m));
++	}
++	spin_unlock(&intf->mark_lock);
++	if (done && intf->telling)
++		done = tty_buffer_request_room(&intf->port.state->port, 2) >= 2;
++	return done;
++}
++
++/* The other side of intf starts or ends a break, or sets error flags. */
+ static void serialsim_set_flags(struct serialsim_intf *intf,
+-				 unsigned int status)
++				unsigned int set, unsigned int clear)
+ {
++	bool starts;
++
+ 	spin_lock_irq(&intf->port.lock);
+-	intf->flags |= status;
++	starts = set & ~intf->flags & DO_BREAK;
++	intf->flags = (intf->flags & ~clear) | set;
+ 	spin_unlock_irq(&intf->port.lock);
++	if (starts) {
++		spin_lock_irq(&intf->ointf->port.lock);
++		serialsim_add_mark(intf, false, 0);
++		spin_unlock_irq(&intf->ointf->port.lock);
++	}
+ }
+ 
+ static void serialsim_thread_delay(void)
+@@ -481,8 +764,7 @@ static int serialsim_thread(void *data)
+ 	while (!kthread_should_stop()) {
+ 		unsigned int to_send, i;
+ 		unsigned int div;
+-		unsigned int flag;
+-		unsigned int status = 0;
++		bool push = false;
+ 		bool mctrl_pending;
+ 		unsigned int new_mctrl;
+ 
+@@ -501,12 +783,14 @@ static int serialsim_thread(void *data)
+ 			 * the interface buffer.
+ 			 */
+ #ifndef USE_KFIFO_BUF
+-			serialsim_transfer_data(oport, &intf->buf);
++			serialsim_transfer_data(oport, intf);
+ #else
+ 			unsigned char c;
+ 
+ 			while (circ_sbuf_space(&intf->buf) && uart_fifo_get(oport, &c)) {
+ 				kfifo_put(&intf->buf, c);
++				WRITE_ONCE(intf->put_count,
++					   intf->put_count + 1);
+ 			}
+ 			if (!uart_tx_stopped(oport))
+ 				uart_write_wakeup(oport);
+@@ -532,47 +816,31 @@ static int serialsim_thread(void *data)
+ 		 */
+ 		spin_lock_irq(&port->lock);
+ 		if (intf->rx_enabled) {
+-			if (intf->flags & DO_BREAK && !intf->break_reported) {
+-				intf->port.icount.brk++;
+-				intf->break_reported = true;
+-				uart_insert_char(port, intf->flags,
+-						 DO_OVERRUN_ERR, 0, TTY_BREAK);
+-				if (to_send == 0) {
+-					to_send = 1; /* Force a push. */
+-					goto skip_send;
+-				}
+-			}
+ #ifndef USE_KFIFO_BUF
+-			for (i = 0; i < to_send && !circ_sbuf_empty(&intf->buf);
+-			     i++) {
++			for (i = 0; i < to_send && !circ_sbuf_empty(&intf->buf) &&
++			     serialsim_tell_signals(intf, &push); i++) {
+ 				unsigned char c = intf->buf.buf[intf->buf.tail];
+ 
+ 				intf->buf.tail = circ_sbuf_next(intf->buf.tail);
+-				flag = serialsim_get_flag(intf, &status);
+-				port->icount.rx++;
+-				uart_insert_char(port, status,
+-						 DO_OVERRUN_ERR,
+-						 c, flag);
++				intf->take_count++;
++				serialsim_receive(intf, c);
+ 			}
+ #else
+-			for (i = 0; i < to_send && !circ_sbuf_empty(&intf->buf);
+-			     i++) {
++			for (i = 0; i < to_send && !circ_sbuf_empty(&intf->buf) &&
++			     serialsim_tell_signals(intf, &push); i++) {
+ 				unsigned char c;
+ 
+ 				if (!kfifo_get(&intf->buf, &c))
+ 					break;
+-				flag = serialsim_get_flag(intf, &status);
+-				port->icount.rx++;
+-				uart_insert_char(port, status,
+-						 DO_OVERRUN_ERR,
+-						 c, flag);
++				intf->take_count++;
++				serialsim_receive(intf, c);
+ 			}
+ #endif
++			serialsim_tell_signals(intf, &push);
+ 		}
+-	skip_send:
+ 		spin_unlock_irq(&port->lock);
+ 
+-		if (to_send)
++		if (to_send || push)
+ 			tty_flip_buffer_push(&port->state->port);
+ 
+ 		spin_lock_irq(&intf->mctrl_lock);
+@@ -610,18 +878,12 @@ static void serialsim_stop_rx(struct uart_port *port)
+ 
+ static void serialsim_break_ctl(struct uart_port *port, int break_state)
+ {
+-	struct serialsim_intf *intf = serialsim_port_to_intf(port);
+-	struct serialsim_intf *ointf = intf->ointf;
++	struct serialsim_intf *ointf = serialsim_port_to_intf(port)->ointf;
+ 
+-	spin_lock_irq(&ointf->port.lock);
+-	if (!break_state && ointf->flags & DO_BREAK) {
+-		/* Turning break off. */
+-		ointf->break_reported = false;
+-		ointf->flags &= ~DO_BREAK;
+-	} else if (break_state) {
+-		ointf->flags |= DO_BREAK;
+-	}
+-	spin_unlock_irq(&ointf->port.lock);
++	if (break_state)
++		serialsim_set_flags(ointf, DO_BREAK, 0);
++	else
++		serialsim_set_flags(ointf, 0, DO_BREAK);
+ }
+ 
+ static int serialsim_startup(struct uart_port *port)
+@@ -630,6 +892,9 @@ static int serialsim_startup(struct uart_port *port)
+ 	int rv = 0;
+ 	unsigned long flags;
+ 
++	if (!smp_load_acquire(&intf->paired))
++		return -EAGAIN;
++
+ 	/*
+ 	 * This is technically wrong, but otherwise tests using it
+ 	 * can get stale data.
+@@ -645,6 +910,11 @@ static int serialsim_startup(struct uart_port *port)
+ 	/* In 6.11+, the xmit buffer is a kfifo managed by the core */
+ 	kfifo_reset(&intf->buf);
+ #endif
++	intf->take_count = intf->put_count;
++	spin_lock(&intf->mark_lock);
++	intf->tell_signals = false;
++	serialsim_forget_marks(intf);
++	spin_unlock(&intf->mark_lock);
+ 	spin_unlock_irqrestore(&port->lock, flags);
+ 
+ 	intf->thread = kthread_run(serialsim_thread, intf,
+@@ -685,9 +955,13 @@ static void serialsim_shutdown(struct uart_port *port)
+ 	spin_lock_irqsave(&port->lock, flags);
+ 	intf->tx_enabled = false;
+ 	intf->rx_enabled = false;
++	serialsim_forget_unsent(port);
+ 	spin_unlock_irqrestore(&port->lock, flags);
+ 	kthread_stop(intf->thread);
+ 
++	/* A break ends with the program that sent it. */
++	serialsim_set_flags(intf->ointf, 0, DO_BREAK);
++
+ 	/*
+ 	 * With received data still in our buffer, the DTR and RTS drop of this
+ 	 * close waits for the thread, which has just ended.  Deliver it.
+@@ -762,6 +1036,24 @@ static void serialpipeb_config_port(struct uart_port *port, int type)
+ 	port->type = PORT_SERIALPIPEB;
+ }
+ 
++/*
++ * Returns how many bytes: exactly those which the port will never send.  Must
++ * be called holding port->lock.
++ */
++static unsigned int serialsim_discard_unsent(struct uart_port *port)
++{
++	unsigned int count = serialsim_unsent(port);
++
++#ifndef USE_KFIFO_BUF
++	uart_circ_clear(&port->state->xmit);
++#else
++	kfifo_reset(&port->state->port.xmit_fifo);
++#endif
++	serialsim_forget_unsent(port);
++	uart_write_wakeup(port);
++	return count;
++}
++
+ static int serialpipe_ioctl(struct uart_port *port, unsigned int cmd,
+ 			    unsigned long arg)
+ {
+@@ -796,6 +1088,55 @@ static int serialpipe_ioctl(struct uart_port *port, unsigned int cmd,
+ 			rv = -EFAULT;
+ 		break;
+ 
++	/*
++	 * EL-MODEM: tell this side about each DTR drop of the remote, among
++	 * the data, see TELL_*, and give it a data byte ff twice.
++	 */
++	case 0x54f1:	/* 0x54ed once did this without the ff twice */
++		spin_lock_irq(&intf->ointf->port.lock);
++		spin_lock(&intf->mark_lock);
++		intf->tell_signals = !!arg;
++		intf->ointf->dtr_drops = 0;
++		serialsim_forget_marks(intf);
++		spin_unlock(&intf->mark_lock);
++		spin_unlock_irq(&intf->ointf->port.lock);
++		break;
++
++	/*
++	 * EL-MODEM: discard what the remote has not sent yet and tell when all
++	 * it did send has come, unless it has dropped DTR more often than the
++	 * caller knows.
++	 */
++	case 0x54ee:
++		spin_lock_irq(&intf->ointf->port.lock);
++		if (!intf->tell_signals) {
++			rv = -EINVAL;
++		} else if (intf->ointf->dtr_drops != (unsigned int)arg) {
++			rv = -EAGAIN;
++		} else {
++			rv = serialsim_discard_unsent(&intf->ointf->port);
++			spin_lock(&intf->mark_lock);
++			intf->now_at = intf->put_count;
++			intf->nr_nows++;
++			spin_unlock(&intf->mark_lock);
++		}
++		spin_unlock_irq(&intf->ointf->port.lock);
++		break;
++
++	case 0x54ef: /* EL-MODEM: take back what we have not sent yet. */
++		spin_lock_irq(&port->lock);
++		rv = serialsim_discard_unsent(port);
++		spin_unlock_irq(&port->lock);
++		break;
++
++	/*
++	 * EL-MODEM: start or end a break at once.  TIOCSBRK first waits until
++	 * the remote has let us send everything, which can take forever.
++	 */
++	case 0x54f0:
++		serialsim_break_ctl(port, arg ? -1 : 0);
++		break;
++
+ 	case TIOCSERGREMMCTRL:
+ 		if (copy_to_user((unsigned int __user *) arg,
+ 				 &intf->ointf->mctrl,
+@@ -807,7 +1148,7 @@ static int serialpipe_ioctl(struct uart_port *port, unsigned int cmd,
+ 		if (arg & ~FLAGS_MASK)
+ 			rv = -EINVAL;
+ 		else
+-			serialsim_set_flags(intf, arg);
++			serialsim_set_flags(intf, arg, 0);
+ 		break;
+ 
+ 	case TIOCSERGREMERR:
+@@ -948,13 +1289,17 @@ static ssize_t serialsim_ctrl_write(struct device *dev,
+ 	struct uart_state *state = container_of(tport, struct uart_state, port);
+ 	struct uart_port *port = state->uart_port;
+ 	struct serialsim_intf *intf = serialsim_port_to_intf(port);
+-	char *str = kstrndup(val, count, GFP_KERNEL);
+-	char *p, *s = str;
++	char *str;
++	char *p, *s;
+ 	int rv = count;
+ 	unsigned int flags = 0;
+ 	unsigned int nullmodem = 0;
+ 	unsigned int mctrl_mask = 0, mctrl = 0;
+ 
++	if (!smp_load_acquire(&intf->paired))
++		return -EAGAIN;
++
++	s = str = kstrndup(val, count, GFP_KERNEL);
+ 	if (!str)
+ 		return -ENOMEM;
+ 
+@@ -999,7 +1344,7 @@ static ssize_t serialsim_ctrl_write(struct device *dev,
+ 	}
+ 
+ 	if (flags)
+-		serialsim_set_flags(intf, flags);
++		serialsim_set_flags(intf, flags, 0);
+ 	if (nullmodem)
+ 		serialsim_set_null_modem(intf, nullmodem == '+');
+ 	if (mctrl_mask)
+@@ -1037,6 +1382,7 @@ static const struct uart_ops serialecho_ops = {
+ 	.startup =		serialsim_startup,
+ 	.shutdown =		serialsim_shutdown,
+ 	.release_port =		serialsim_release_port,
++	.flush_buffer =		serialsim_forget_unsent,
+ 	.set_termios =		serialsim_set_termios,
+ 	.type =			serialecho_type,
+ 	.config_port =		serialecho_config_port
+@@ -1053,6 +1399,7 @@ static const struct uart_ops serialpipea_ops = {
+ 	.startup =		serialsim_startup,
+ 	.shutdown =		serialsim_shutdown,
+ 	.release_port =		serialsim_release_port,
++	.flush_buffer =		serialsim_forget_unsent,
+ 	.set_termios =		serialsim_set_termios,
+ 	.type =			serialpipea_type,
+ 	.config_port =		serialpipea_config_port,
+@@ -1070,6 +1417,7 @@ static const struct uart_ops serialpipeb_ops = {
+ 	.startup =		serialsim_startup,
+ 	.shutdown =		serialsim_shutdown,
+ 	.release_port =		serialsim_release_port,
++	.flush_buffer =		serialsim_forget_unsent,
+ 	.set_termios =		serialsim_set_termios,
+ 	.type =			serialpipeb_type,
+ 	.config_port =		serialpipeb_config_port,
+@@ -1146,6 +1494,7 @@ static int serialsim_alloc_intf(struct idr *idr,
+ #endif
+ 	intf->threadname = "serialecho";
+ 	spin_lock_init(&intf->mctrl_lock);
++	spin_lock_init(&intf->mark_lock);
+ 	tasklet_init(&intf->mctrl_tasklet, mctrl_tasklet, (long) intf);
+ 
+ 	intf->pdev = platform_device_alloc(name, port->line);
+@@ -1219,6 +1568,14 @@ static void serialsim_free_pipe(struct serialsim_intf *intfa,
+ 	serialsim_free_intf(intfa);
+ }
+ 
++/* Both sides are registered: programs may open them now. */
++static void serialsim_pair(struct serialsim_intf *intfa,
++			   struct serialsim_intf *intfb)
++{
++	smp_store_release(&intfa->paired, true);
++	smp_store_release(&intfb->paired, true);
++}
++
+ static int serialsim_add_port(int i, const char *name,
+ 			      struct uart_driver *driver,
+ 			      struct serialsim_intf *intf)
+@@ -1264,6 +1621,7 @@ static long serialsim_echo_ioctl(struct file *file,
+ 		}
+ 		intf->ointf = intf;
+ 		intf->do_null_modem = true;
++		intf->paired = true;
+ 
+ 		rv = serialsim_add_port(-1, "echo", &serialecho_driver, intf);
+ 		if (rv) {
+@@ -1403,6 +1761,7 @@ static long serialsim_pipe_ioctl(struct file *file,
+ 
+ 		serialsim_set_null_modem(intfa, true);
+ 		serialsim_set_null_modem(intfb, true);
++		serialsim_pair(intfa, intfb);
+ 		break;
+ 
+ 	case SERIALSIM_FREE_ID:
+@@ -1508,6 +1867,7 @@ static int __init serialsim_init(void)
+ 			break;
+ 		intf->ointf = intf;
+ 		intf->do_null_modem = true;
++		intf->paired = true;
+ 
+ 		rv = serialsim_add_port(i, "echo", &serialecho_driver, intf);
+ 		if (rv) {
+@@ -1563,6 +1923,7 @@ static int __init serialsim_init(void)
+ 
+ 		serialsim_set_null_modem(intfa, true);
+ 		serialsim_set_null_modem(intfb, true);
++		serialsim_pair(intfa, intfb);
+ 	}
+ 
+ 	rv = misc_register(&serialsim_echo_misc);

@@ -733,5 +733,22 @@ class Quality(unittest.TestCase):
         self.assertAlmostEqual(row['decision_nmse'], 3e-4)
 
 
+class BroadbandTests(unittest.TestCase):
+    def test_the_quick_way_for_prime_lengths_is_exact(self):
+        import v34_echo
+        rng, quick = np.random.default_rng(42), 0
+        for n in (1, 2, 5, 255, 257, 563, 1201, 1202, 2404, 3000, 3407, 3408, 5003):
+            for u in (rng.normal(size=n), rng.normal(size=n) + .402 * np.sin(1.4 * np.arange(n)), 1 + np.arange(n) % 2.,
+                      np.sin(1.4 * np.arange(n)), np.zeros(n)):
+                quick += v34_echo._padded(n) is not None
+                power = np.abs(np.fft.rfft(u)) ** 2
+                got = v34_echo._power_sums(u)
+                np.testing.assert_allclose(got, (power.sum(), (power ** 2).sum()), rtol=1e-9)
+                spec = np.abs(np.fft.rfft(u * np.hanning(n))) ** 2
+                want = spec.sum() > 0 and spec.sum() ** 2 > v34_echo.MIN_SPREAD * len(spec) * (spec ** 2).sum()
+                self.assertEqual(v34_echo.broadband(u), want)
+        self.assertGreater(quick, 20)
+
+
 if __name__ == '__main__':
     unittest.main()

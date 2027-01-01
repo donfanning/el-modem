@@ -30,6 +30,17 @@ def release(native='a', pins='pyinstaller==6.16.0\npyinstaller-hooks-contrib==20
     return {t: (inventory(native), rust, pins, {}) for t in tool.ALL}
 
 
+def release_with(libraries, native='a'):
+    """``release`` whose archives also hold these numerical libraries, {name: sha256}."""
+    out = release(native)
+    for inv, *_ in out.values():
+        inv['native_libraries'] += [dict(name=name, sha256=sha) for name, sha in libraries.items()]
+    return out
+
+
+JIT = {'numba/_dispatcher.so': 'n1', 'numba/mviewbuf.so': 'n2', 'llvmlite/binding/libllvmlite.so': 'l1'}
+
+
 @unittest.skipIf(tool is None, 'needs Python 3.11+')
 class SourcePackTests(unittest.TestCase):
     def test_every_inventoried_component_is_needed_except_our_own_extension(self):
@@ -38,7 +49,7 @@ class SourcePackTests(unittest.TestCase):
             ('cpython', 'cpython', '3.11.18'), ('crate', 'iax2', '0.2.2'), ('pypi', 'maturin', '1.9.4'),
             ('pypi', 'pygments', '2.21.0'), ('pypi', 'pyinstaller', '6.16.0'),
             ('pypi', 'pyinstaller-hooks-contrib', '2026.10'), ('ubuntu', 'zlib', '1:1.3-2')])
-        self.assertTrue(all(len(t) == 4 for t in need.values()))
+        self.assertTrue(all(len(t) == len(tool.ALL) for t in need.values()))
 
     def test_rpm_system_packages_need_their_source_rpm(self):
         rel = release()
@@ -81,6 +92,8 @@ class SourcePackTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error, msg=str(change)):
                     tool.read_rpm_sources(bound(**change), linux, sums)
             verified = tool.read_rpm_sources(bound(), linux, sums)
+            with self.assertRaisesRegex(ValueError, 'Linux archive'):          # the other Linux build's
+                tool.read_rpm_sources(bound(), linux, sums, 'linux-arm64')
             pack = tool.Pack(temp / 'out', temp / 'prev')
             with self.assertRaisesRegex(ValueError, 'signature-checked'):
                 tool.add_rpm(pack, 'zlib', '1.2.11-25.el8', {'linux-x86_64'}, verified)
@@ -90,6 +103,62 @@ class SourcePackTests(unittest.TestCase):
             (temp / 'rpms' / 'bzip2-1.0.6-26.el8.src.rpm').write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'changed after'):
                 tool.add_rpm(tool.Pack(temp / 'out2', temp / 'prev'), 'bzip2', '1.0.6-26.el8', {'linux-x86_64'}, verified)
+
+    def test_a_source_rpm_checked_for_this_release_goes_before_the_previous_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp, file = Path(temp), 'bzip2-1.0.6-26.el8.src.rpm'
+            (temp / 'prev/rpm').mkdir(parents=True)
+            (temp / 'now').mkdir()
+            for folder, data in (('prev/rpm', b'old'), ('now', b'new')):
+                (temp / folder / file).write_bytes(data)
+            hashes = {d: hashlib.sha256(d).hexdigest() for d in (b'old', b'new')}
+            (temp / 'prev/source-status.json').write_text(json.dumps(dict(sources=[dict(
+                file='rpm/' + file, package='bzip2', version='1.0.6-26.el8', sha256=hashes[b'old'], targets=[])])))
+            for verified, expected in (({}, b'old'), ({'sha256': hashes[b'old']}, b'old'), ({'sha256': hashes[b'new']}, b'new')):
+                pack = tool.Pack(temp / f'out{len(verified)}{expected}', temp / 'prev')
+                record = {file: dict(verified, directory=temp / 'now', verification='rpm -K OK')} if verified else {}
+                tool.add_rpm(pack, 'bzip2', '1.0.6-26.el8', {'linux-x86_64'}, record)
+                self.assertEqual((pack.out / 'rpm' / file).read_bytes(), expected)
+                self.assertEqual(pack.records[0]['sha256'], hashes[expected])
+
+    def test_an_upstream_source_that_is_not_handed_on_is_an_error(self):
+        shipped = {t: {'numpy'} for t in tool.ALL}
+        records = [dict(file='upstream/' + f, package=p, targets=list(t)) for p, (t, files) in tool.UPSTREAM.items()
+                   if p not in tool.ONLY_FOR for f in files]
+        tool.check_upstream(records, shipped)
+        for lost in records:                                # each file, also one of a package's two
+            with self.assertRaises(ValueError) as caught:
+                tool.check_upstream([r for r in records if r is not lost], shipped)
+            self.assertEqual(str(caught.exception), 'the previous pack lacks upstream sources: ' + ', '.join(
+                f'{lost["file"].removeprefix("upstream/")} ({t})' for t in sorted(lost['targets'])))
+        records[0]['targets'].remove('macos-arm64')
+        with self.assertRaisesRegex(ValueError, r'sources: \S+ \(macos-arm64\)$'):
+            tool.check_upstream(records, shipped)
+        with self.assertRaisesRegex(ValueError, 'llvm-project'):    # a build that has llvmlite again needs them too
+            tool.check_upstream(records, dict(shipped, **{'linux-x86_64': {'numpy', 'llvmlite'}}))
+
+    def test_both_linux_builds_bring_their_source_rpms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = dict(artifact_sha256='e' * 64, source_revision='a' * 40,
+                            files={'third-party/inventory.json': dict(sha256='c' * 64)})
+            rel, sums, folders = {t: ({}, None, '', manifest) for t in tool.LINUX}, {}, {}
+
+            def build(target, **sources):
+                folders[target] = folder = Path(temp) / target
+                folder.mkdir(exist_ok=True)
+                sums[f'el-modem-1.0.0-{target}.zip'] = 'f' * 64
+                binding = dict(executable_sha256='e' * 64, revision='a' * 40, inventory_sha256='c' * 64,
+                               archive=f'el-modem-1.0.0-{target}.zip', archive_sha256='f' * 64)
+                (folder / 'VERIFIED.json').write_text(json.dumps(dict(
+                    binding=binding, sources={k + '.src.rpm': dict(sha256=v) for k, v in sources.items()})))
+            build('linux-x86_64', bzip2='1', zlib='2')
+            build('linux-arm64', bzip2='1', xz='3')
+            found = tool.read_all_rpm_sources(folders, rel, sums)
+            self.assertEqual({k: r['sha256'] for k, r in found.items()}, {'bzip2.src.rpm': '1', 'zlib.src.rpm': '2', 'xz.src.rpm': '3'})
+            self.assertEqual(found['xz.src.rpm']['directory'], folders['linux-arm64'])
+            build('linux-arm64', bzip2='other')
+            with self.assertRaisesRegex(ValueError, 'of one name: bzip2'):
+                tool.read_all_rpm_sources(folders, rel, sums)
 
     def test_a_pack_file_is_written_once(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -109,6 +178,67 @@ class SourcePackTests(unittest.TestCase):
         tool.check_numeric_unchanged(release('a'), release('a'))
         with self.assertRaisesRegex(ValueError, 'numerical libraries changed'):
             tool.check_numeric_unchanged(release('a'), release('b'))
+
+    def test_a_target_s_first_release_needs_the_files_matched_by_hand(self):
+        before = release()
+        del before['linux-arm64']
+        with self.assertRaisesRegex(ValueError, 'linux-arm64: numerical libraries changed'):
+            tool.check_numeric_unchanged(release(), before)
+        matched = hashlib.sha256(json.dumps({'numpy.libs/openblas.dll': 'a'}).encode()).hexdigest()
+        with patch.dict(tool.FIRST_RELEASE['linux-arm64'], files={'numpy': matched}):
+            shipped = tool.check_numeric_unchanged(release(), before)
+            del before['macos-arm64']
+            with self.assertRaises(KeyError):               # no other target may be missing
+                tool.check_numeric_unchanged(release(), before)
+        old = [t for t in tool.ALL if t != 'linux-arm64']
+        self.assertEqual(sorted(tool.carried_targets(dict(package='OpenBLAS', targets=old), shipped)), sorted(tool.ALL))
+        self.assertEqual(tool.carried_targets(dict(package='gcc-centos7', targets=['linux-x86_64']), shipped), ['linux-x86_64'])
+        self.assertEqual(tool.carried_targets(dict(package='gcc-windows', targets=['windows-x86_64']), shipped), ['windows-x86_64'])
+        self.assertEqual(tool.carried_targets(dict(package='LLVM', targets=old), shipped), [])
+
+    def test_a_numerical_package_that_is_gone_takes_its_own_sources_along(self):
+        shipped = tool.check_numeric_unchanged(release(), release_with(JIT))
+        self.assertEqual(shipped, {t: {'numpy'} for t in tool.ALL})
+        everywhere = list(tool.ALL)
+        for package in ('LLVM', 'llvmlite-build-recipes'):
+            self.assertEqual(tool.carried_targets(dict(package=package, targets=everywhere), shipped), [])
+        self.assertEqual(tool.carried_targets(dict(package='OpenBLAS', targets=everywhere), shipped), everywhere)
+        self.assertEqual(tool.carried_targets(dict(package='windows-driver-samples', targets=['windows-driver']), shipped),
+                         ['windows-driver'])
+        both = tool.check_numeric_unchanged(release_with(JIT), release_with(JIT))
+        self.assertEqual(both['linux-x86_64'], {'numpy', 'numba', 'llvmlite'})
+        self.assertEqual(tool.carried_targets(dict(package='LLVM', targets=everywhere), both), everywhere)
+
+    def test_sources_stay_for_the_archives_that_still_have_the_package(self):
+        new = release_with(JIT)
+        inv = new['linux-x86_64'][0]
+        inv['native_libraries'] = [n for n in inv['native_libraries'] if not n['name'].startswith(('numba', 'llvmlite'))]
+        shipped = tool.check_numeric_unchanged(new, release_with(JIT))
+        self.assertEqual(tool.carried_targets(dict(package='LLVM', targets=list(tool.ALL)), shipped),
+                         [t for t in tool.ALL if t != 'linux-x86_64'])
+
+    def test_a_numerical_package_is_whole_and_known_or_it_needs_a_review(self):
+        cases = dict(part_of_it_gone=({k: v for k, v in JIT.items() if k != 'numba/mviewbuf.so'}, JIT),
+                     another_file=(dict(JIT, **{'numba/mviewbuf.so': 'other'}), JIT),
+                     new_here=(JIT, {}),
+                     one_more_file=(dict(JIT, **{'llvmlite/binding/more.so': 'l2'}), JIT))
+        for name, (now, before) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, 'numerical libraries changed'):
+                tool.check_numeric_unchanged(release_with(now), release_with(before))
+        none = release()
+        for inv, *_ in none.values():
+            inv['native_libraries'] = [n for n in inv['native_libraries'] if not n['name'].startswith('numpy')]
+        with self.assertRaisesRegex(ValueError, 'numerical libraries changed'):
+            tool.check_numeric_unchanged(none, release())
+
+    def test_notices_of_what_is_no_longer_shipped_are_not_carried_over(self):
+        kept = {'openblas/c2f4'}
+        for name, want in {'component-notices/OpenBLAS/c2f4/LICENSE': True, 'component-notices/numba/0.61.2/LICENSE': False,
+                           'component-notices/OpenBLAS/older/LICENSE': False, 'quadmath-provider-comparison.json': True,
+                           'system-notices/linux-x86_64/libgomp/COPYING': False, 'MANIFEST.json': False,
+                           'component-notices/inventory.json': False}.items():
+            with self.subTest(name):
+                self.assertEqual(tool.carried_notice(name, kept), want)
 
     def test_a_damaged_previous_archive_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

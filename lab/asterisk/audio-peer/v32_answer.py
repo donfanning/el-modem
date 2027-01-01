@@ -39,12 +39,12 @@ LOST_CALLER_MARGIN_S = 0.5
 
 
 class V32Answerer(V32Modem):
-    def __init__(self, fs: int = 8000, my_rates=(14400, 12000, 9600, 7200, 4800), amplitude: float = 900.0,
+    def __init__(self, fs: int = 8000, my_rates=(14400, 12000, 9600, 7200, 4800), amplitude: float | None = None,
                  trn_length: int = 2976, use_v8=None, **kw):
         super().__init__(fs=fs, my_rates=my_rates, amplitude=amplitude, use_v8=False, **kw)
-        self.tx = V32CallerTx(my_rates=self.my_rates, sample_rate=fs, amplitude=float(os.environ.get("V32_AMP", amplitude)),
+        self.tx = V32CallerTx(my_rates=self.my_rates, sample_rate=fs, amplitude=float(os.environ["V32_AMP"]) if os.environ.get("V32_AMP") else amplitude,
                               rolloff=0.3, span=12, role="answerer", s_length=256, trn_length=trn_length)
-        self.tx.bit_source = self.v42_tx_bit
+        self._connect_tx()
         self._tx_train_symbols = 256 + 16 + trn_length
         self._rx_tap = GPC
         from v32_retrain import RequestTone
@@ -130,8 +130,7 @@ class V32Answerer(V32Modem):
             self._ans_progress(x)
         elif self.state in ("ac", "ca", "ac2"):
             self._answer_tones(x)
-        for pos, v in self.bb.feed(x):
-            self._on_baseband(pos, v)
+        self._feed_baseband(x)
         if self._wait_ends is not None:
             self._watch_caller()
         self._step()
@@ -412,12 +411,15 @@ class V32Answerer(V32Modem):
             if w is None:
                 return
             self._r2 = w
+            self._far_rates |= w
             agreed = w & self.my_rate_word
             rate = next((r for r in IMPLEMENTED_RATES if agreed & RATE_BITS[r]), 0)
             self._ev(f"R2 = 0x{w:04X}")
             if not rate:
                 return self._fail("no common rate")
             allowed = self._rates_training_allows(r for r in IMPLEMENTED_RATES if agreed & RATE_BITS[r])
+            self._we_limit = rate not in allowed or not any(
+                self.my_rate_word & RATE_BITS[r] for r in IMPLEMENTED_RATES if r > rate)
             if rate not in allowed:
                 # our training on the caller's TRN rules this rate out (see V32Modem._rates_training_allows)
                 self._ev(f"training error {self._trained_floor:.3f} cannot hold sync at {rate} bps: R3 offers {max(allowed)}")
@@ -439,7 +441,7 @@ class V32Answerer(V32Modem):
         # data, R3 stopped, and the caller cleared down with "R3 did not decode" (live circuit, linesim 1a,
         # 2026-12-02: 9 of 20 calls, every one with E at 0.88-1.12 s against 1.66-2.0 s for a real one).
         if (self._phase == "e" and is_e_word(self._word_at_end(), self._rate) and self._nbits % 2 == 0
-                and self._word_at_end(16) == self._r2):
+                and self._word_at_end(16) == self._r2 and self._reads_rate_words()):
             self.tx.request_e(self._rate)
             self.bit_rate = self._rate
             self.connected = True

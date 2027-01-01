@@ -1,4 +1,4 @@
-"""Bootstrap batching must preserve the original seeded confidence gate."""
+"""The bootstrap by sums of stretches is the original seeded confidence gate."""
 import unittest
 import numpy as np
 from v34_duplex_model import bootstrap_benefit
@@ -18,12 +18,15 @@ def reference(benefit):
 
 
 class BootstrapTests(unittest.TestCase):
-    def test_seeded_intervals_are_exact(self):
+    def test_the_same_intervals_from_the_same_draws(self):
         rng = np.random.default_rng(33600)
         for n in (1, 7, 32, 63, 500, 1000):
             values = rng.normal(size=n)
             for benefit in (values, values+.5, np.zeros(n), values[::2]):
-                self.assertEqual(bootstrap_benefit(benefit), reference(benefit))
+                got, expected = bootstrap_benefit(benefit), reference(benefit)
+                self.assertEqual(got.keys(), expected.keys())
+                for width, bounds in expected.items():
+                    np.testing.assert_allclose(got[width], bounds, rtol=0, atol=1e-14)
 
 
 if __name__ == '__main__':

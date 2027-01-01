@@ -40,7 +40,10 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from functools import lru_cache
+from itertools import islice
 
+import dsp_native
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
@@ -77,6 +80,38 @@ TONES_HZ = (1200.0, 2400.0)        # tones B and A: all the far end may send dur
 NOTCH_WARM = 400                   # samples run through the notches before the part that is used
 
 
+def spread(values) -> tuple[float, float]:
+    """The median, and the standard deviation of noise whose median distance from it is that of ``values``."""
+    native = dsp_native.module("V34_NATIVE", "v34_spread")
+    if native is not None:
+        middle, distance = native.v34_spread(np.ascontiguousarray(values, dtype=float))
+    else:
+        middle = float(np.median(values))
+        distance = float(np.median(np.abs(values - middle)))
+    return middle, 1.4826 * distance
+
+
+@lru_cache(maxsize=16)
+def _hann(length: int) -> np.ndarray:
+    window = np.hanning(length)
+    window.setflags(write=False)
+    return window
+
+
+def extent(w) -> int:
+    """The length of a path between its first and last tap in use."""
+    used = np.flatnonzero(w)
+    return int(used[-1] - used[0]) + 1 if len(used) else len(w)
+
+
+def core(w, share=.9) -> int:
+    """The length of the shortest stretch of a path that holds ``share`` of its energy."""
+    total = np.r_[0., np.cumsum(np.square(w))]
+    ends = np.searchsorted(total, total[:-1] + share * total[-1])
+    reached = ends < len(total)
+    return int(np.min((ends - np.arange(len(w)))[reached])) if reached.any() else len(w)
+
+
 def broadband(u) -> bool:
     """Whether our transmit ``u`` can place an echo: data or TRN, not silence, a tone, S or the probe.
 
@@ -84,9 +119,49 @@ def broadband(u) -> bool:
     signal that is merely narrower than the band: 2400-baud data reads 0.03 there, below any limit that rejects the
     probe, and an echo was never followed at that rate. The share of bins in use is 0.29-0.34 for 2400-baud data,
     0.39-0.48 at 3429, and at most 0.14 for silence, tones, S, the probe and windows that hold part of them."""
-    spec = np.abs(np.fft.rfft(u * np.hanning(len(u)))) ** 2
-    total = float(spec.sum())
-    return total > 0 and total ** 2 > MIN_SPREAD * len(spec) * float(np.dot(spec, spec))
+    native = dsp_native.module("V34_NATIVE", "v34_broadband")
+    if native is not None and len(u):
+        return native.v34_broadband(np.ascontiguousarray(u, dtype=float), _hann(len(u)), MIN_SPREAD)
+    total, squares = _power_sums(u * _hann(len(u)))
+    return total > 0 and total ** 2 > MIN_SPREAD * (len(u) // 2 + 1) * squares
+
+
+def _power_sums(x):
+    """The sums of the power spectrum of ``x`` and of its square, over the frequencies of ``rfft``.
+
+    Lengths here are often prime, which makes that transform slow. Then the same sums come from the circular
+    autocorrelation, found with a padded transform of a fast length."""
+    size = _padded(len(x))
+    if size is None:
+        spec = np.abs(np.fft.rfft(x)) ** 2
+        return float(spec.sum()), float(np.dot(spec, spec))
+    n, spec = len(x), np.fft.rfft(x, size)
+    around = np.fft.irfft(spec.real ** 2 + spec.imag ** 2, size)[:n]
+    power = n * float(around[0])
+    around[1:] += around[:0:-1].copy()
+    ends = [float(x.sum()) ** 2]                           # the frequencies without a mirror image: 0 and 4 kHz
+    if n % 2 == 0:
+        ends.append(float(x[::2].sum() - x[1::2].sum()) ** 2)
+    return (power + sum(ends)) / 2, (n * float(np.dot(around, around)) + sum(e * e for e in ends)) / 2
+
+
+@lru_cache(maxsize=64)
+def _padded(n: int):
+    """None if ``n`` has only small prime factors, else a fast length of at least twice ``n``."""
+    def largest(m):
+        factor = 1
+        for p in range(2, m + 1):
+            if p * p > m:
+                break
+            while m % p == 0:
+                factor, m = p, m // p
+        return max(factor, m)
+    if n < 256 or largest(n) < 100:
+        return None
+    size = 2 * n
+    while size % 2 or largest(size) > 5:
+        size += 1
+    return size
 
 
 def _notch(x) -> np.ndarray:
@@ -99,15 +174,14 @@ def _notch(x) -> np.ndarray:
     y = np.asarray(x, dtype=np.float64)
     if not len(y):
         return y
-    kernels = _notch_kernels()
-    size = 1 << (len(y) + 2 * (len(kernels[0]) - 1) - 1).bit_length()
-    spectrum = np.fft.rfft(y, size)
-    for h in kernels:
-        spectrum *= np.fft.rfft(h, size)
-    return np.fft.irfft(spectrum, size)[:len(y)][NOTCH_WARM:]
+    size = 1 << (len(y) + 2 * (len(_notch_kernels()[0]) - 1) - 1).bit_length()
+    return np.fft.irfft(np.fft.rfft(y, size) * _notch_spectrum(size), size)[:len(y)][NOTCH_WARM:]
 
 
-from functools import lru_cache
+@lru_cache(maxsize=2)
+def _notch_spectrum(size):
+    first, second = (np.fft.rfft(h, size) for h in _notch_kernels())
+    return first * second
 
 
 @lru_cache(maxsize=1)
@@ -155,6 +229,10 @@ class _History:
     def restart(self, at: int) -> None:
         self.n, self.base = 0, at
 
+    def view(self, lo: int, hi: int) -> np.ndarray:
+        """Samples lo..hi-1, all of them held; not a copy, so for use before the next ``append``."""
+        return self.buf[lo - self.base:hi - self.base]
+
     def segment(self, lo: int, hi: int) -> np.ndarray:
         out = np.zeros(max(0, hi - lo))
         a, b = max(lo, self.base), min(hi, self.end)
@@ -163,9 +241,139 @@ class _History:
         return out
 
 
+class PathLearner:
+    """Learns the echo that is left from the error of symbols the receiver can decide.
+
+    The probe cannot show every echo. A line with an echo canceller of its own takes the probe's few tones out within a
+    tenth of a second, and is left with an estimate of the path that is right at those tones only: data then comes back
+    through the difference. KEEP BBS 2026-12-30: an echo 19 dB below the far end, 500 samples long with a peak at 2100 Hz,
+    where the probe had shown next to nothing; receive 14400 on a line that carries 33600.
+
+    ``add`` takes the decision error projected back to the line (v34_rate_live.KnownSignalEcho). Its correlation with our
+    transmit at a delay is the right side of the least squares problem; the matrix follows from our transmit's spectrum
+    and the equalizer's response. The path covers the delays at which it holds more than noise would. It is used only
+    after batches it was not made from say that it takes echo away."""
+    SIZE = 4096                          # of the transforms: the delays searched and a batch
+    TEST = 8                             # batches before a path can be confirmed
+    KEPT = 256                           # batches (10 s) after which the older half of the evidence counts half
+    MOST = SIZE - 640                    # delays; the longest batch is 128 symbols at 2400 baud and the equalizer
+    ROUNDS = 40                          # of conjugate gradients
+
+    def __init__(self, first: int, count: int):
+        self.first, self.count = first, count                        # the delays searched
+        self.clear()
+
+    def clear(self, doubted: bool = False) -> None:
+        self.doubted = doubted                                       # the last path found looked like a moved echo
+        self.searched = False                                        # KEPT batches, and no path confirmed
+        self.b = np.zeros(self.SIZE // 2 + 1, complex)               # the correlation, as a spectrum
+        self.sent = np.zeros(self.SIZE // 2 + 1)                     # our transmit's power spectrum
+        self.batches, self.symbols, self.power, self.next = 0, 0, 0., self.TEST
+        self.path, self.gains = None, (0, 0., 0.)                    # of what: batches, mean, squares about it
+
+    def add(self, wave, sent, power: float, symbols: int, response):
+        """One batch: the projected error, our transmit for it (from ``first + count - 1`` samples before it on), the
+        error's power summed over its ``symbols``, and what gives the equalizer's power response. Returns a
+        confirmed path as (first delay, taps), else None."""
+        gain = self._gather(wave, sent)
+        if gain is not None:
+            at, taps, _ = self.path
+            n, mean, squares = self.gains
+            n, off = n + 1, gain[0] - .5 * symbols * gain[1] - mean
+            mean += off / n
+            squares += off * off * (n - 1) / n
+            self.gains = n, mean, squares
+            if n >= self.TEST and mean > 0 and mean * math.sqrt(n) > Z_MOVE * math.sqrt(squares / (n - 1)):
+                self.clear(self.doubted)
+                return at, taps
+        self.batches += 1
+        self.symbols += symbols
+        self.power += power
+        if self.batches >= self.next:
+            self.next *= 2
+            self._solve(response())
+            if self.batches >= self.KEPT:
+                self.searched = True
+                self.b *= .5
+                self.sent *= .5
+                self.batches, self.symbols, self.power = self.batches // 2, self.symbols / 2, self.power / 2
+                self.next = self.KEPT
+        return None
+
+    def _gather(self, wave, sent):
+        """Adds the batch to the evidence. Where there is a path to confirm: twice what its echo has in common with the
+        error, and the mean power it brings to a symbol, both for this batch."""
+        native = dsp_native.module("V34_NATIVE", "v34_echo_batch")
+        path = None
+        if self.path is not None:
+            at, taps, heard = self.path
+            path = self.first + self.count - at - len(taps), taps, heard
+        if native is not None:
+            return native.v34_echo_batch(wave, sent, self.b, self.sent, path)
+        spectrum, gain = np.fft.rfft(sent, self.SIZE), None
+        own = abs(spectrum) ** 2 / len(sent)
+        if path is not None:
+            skip, taps, heard = path
+            echo = np.convolve(sent[skip:skip + len(wave) + len(taps) - 1], taps, 'valid')
+            gain = 2 * float(wave @ echo), float(np.mean(_two_sided(own * heard)))
+        # at delay d, wave[n] goes with sent[n + first + count - 1 - d]
+        self.b += np.fft.rfft(wave, self.SIZE) * np.conj(spectrum)
+        self.sent += own
+        return gain
+
+    def _solve(self, response) -> None:
+        size, symbols, self.path, self.gains = self.SIZE, self.symbols, None, (0, 0., 0.)
+        curve = .5 * symbols * self.sent / self.batches * response               # the matrix's spectrum
+        noise = self.power / symbols / 2                                         # of the real part of one error
+        if not (noise > 0 and curve.max() > 0):
+            return
+        native = dsp_native.module("V34_NATIVE", "v34_echo_path")
+        if native is not None:
+            found = native.v34_echo_path(self.b, curve, self.count, noise, self.ROUNDS)
+            if found is not None:
+                start, x, power = found
+                self.path = self.first + start, x, power * response
+            return
+        # the correlation by delay: first, first + 1, ...
+        c = np.roll(np.fft.irfft(self.b, size), self.count - 1)[:self.count]
+        # 15 dB down is where the equalizer hears nothing of the echo any more: only noise would grow there
+        rough = np.fft.irfft(np.fft.rfft(c, size) / (curve + 3e-2 * curve.max()), size)[:self.count] ** 2
+        worth = rough - 2 * float(np.median(rough)) / .455                       # what a tap has to hold: twice its noise
+        total = np.cumsum(worth)
+        low = np.minimum.accumulate(np.r_[0., total[:-1]])
+        end = int(np.argmax(total - low))
+        if total[end] <= low[end]:
+            return
+        start = int(np.argmin(np.r_[0., total[:-1]][:end + 1]))
+        rhs = c[start:end + 1]
+        n = len(rhs)
+        held = max(float(np.sum(worth[start:end + 1])) / n, 1e-300)
+        curve = curve + noise / held
+        # conjugate gradients on the Toeplitz matrix
+        x, r = np.zeros(n), rhs.copy()
+        d, rr = r.copy(), float(r @ r)
+        goal = 1e-6 * rr
+        for _ in range(self.ROUNDS):
+            q = np.fft.irfft(np.fft.rfft(d, size) * curve, size)[:n]
+            a = rr / float(d @ q)
+            x += a * d
+            r -= a * q
+            rr, before = float(r @ r), rr
+            if rr <= goal:
+                break
+            d = r + rr / before * d
+        self.path = self.first + start, x, abs(np.fft.rfft(x, size)) ** 2 * response
+
+
+def _two_sided(half):
+    """A power spectrum over all frequencies from its non-negative half."""
+    return np.r_[half, half[1:-1]]
+
+
 class FarEchoCanceller:
     def __init__(self, taps: int = 128, pre: int = 24, keep_s: float = 12.0, mu: float = 0.0):
         _notch_kernels()  # prepare once when the core starts, outside INFO1c
+        self.taps = taps                    # of a path the probe shows
         self.L = int(taps)
         self.pre = int(pre)                 # taps before the correlation peak (the path's leading edge)
         self.keep = int(keep_s * FS)
@@ -175,6 +383,8 @@ class FarEchoCanceller:
         self.enabled = False
         self._tx = _History(self.keep)
         self._rx = _History(self.keep)
+        self._echo = _History(FS)           # our transmit as it comes through the path, by transmit sample (_modelled)
+        self._echo_of = b""                 # the taps that was worked out with
         self.erle_db = 0.0
         self.trainings = 0
         self.log = None                     # callable(str) for the modem's event log
@@ -185,6 +395,9 @@ class FarEchoCanceller:
         self._known = deque(maxlen=KNOWN_BLOCKS)     # (d0, correlation, first and end valid index)
         self.moves = 0
         self.held_blocks = 0
+        self.reach = None                   # how far a learned path's likeness of itself goes; None: its whole length
+        self.learner = None                 # set where ``train`` has looked for the echo
+        self._learned = 0                   # received samples before this still hold what the path now takes out
 
     # -- history ---------------------------------------------------------------------------------------------
     def push_tx(self, samples) -> None:
@@ -194,9 +407,44 @@ class FarEchoCanceller:
         """Transmit samples lo..hi-1 (zeros where we have none)."""
         return self._tx.segment(lo, hi)
 
+    @property
+    def sent_until(self) -> int:
+        """The transmit counter's value after the last sample we know of."""
+        return self._tx.end
+
     def rx_segment(self, lo: int, hi: int) -> np.ndarray:
         """Raw received samples lo..hi-1 (zeros where we have none)."""
         return self._rx.segment(lo, hi)
+
+    def _modelled(self, lo: int, hi: int) -> np.ndarray:
+        """Our transmit samples lo..hi-1 as they come through the path: what is taken out of receive samples d0 later.
+
+        Every search looks at a second or so of it, and moves on by a packet at a time: what was worked out is kept."""
+        taps, L, sent = self.w.tobytes(), self.L, self._tx
+        known = self._echo
+        gone = 0 < sent.base > lo - L + 1                    # what we sent then is forgotten: nothing comes of it
+        if gone or taps != self._echo_of or lo < known.base or lo > known.end + known.keep:
+            self._echo_of = taps
+            known.restart(lo)
+        until = min(hi, sent.end)                            # after that it depends on what is sent next
+        if until > known.end and known.end - lo <= known.keep:      # what goes on from further back would not be held
+            known.append(self._through_path(known.end, until))
+        now = min(hi, max(lo, known.end))
+        echo = np.zeros(hi - lo)
+        echo[:now - lo] = known.view(lo, now)
+        last = min(hi, sent.end + L - 1)
+        if last > now:
+            echo[now - lo:last - lo] = self._through_path(now, last)
+        return echo
+
+    def _through_path(self, lo: int, hi: int) -> np.ndarray:
+        native = dsp_native.module("V34_NATIVE", "v34_echo")
+        sent = self.tx_segment(lo - self.L + 1, hi)
+        return native.v34_echo(sent, self.w) if native is not None else np.convolve(sent, self.w, 'valid')
+
+    def estimate(self, n0: int, n: int, d0: int) -> np.ndarray:
+        """The echo in receive samples n0..n0+n-1 with our transmit ``d0`` samples back."""
+        return self._modelled(n0 - d0, n0 - d0 + n)
 
     def _regressors(self, n0: int, n: int, d0: int) -> np.ndarray:
         """Rows for receive samples n0..n0+n-1: transmit n-d0, n-d0-1, ... (newest first)."""
@@ -216,9 +464,41 @@ class FarEchoCanceller:
 
     def train_steps(self, rx_lo: int, rx_hi: int, d_lo: int, d_hi: int, tx_span: tuple | None = None,
               event_tx: int | None = None, should_stop=None) -> dict:
+        """Look for the echo path (``fit_steps``) and switch the canceller on when what is found is worth having.
+        Returns what was found, for the log."""
+        self._forget(d_lo, d_hi)
+        fit = yield from self.fit_steps(rx_lo, rx_hi, d_lo, d_hi, tx_span, event_tx, should_stop)
+        return self.take(fit)
+
+    def _forget(self, d_lo: int, d_hi: int) -> None:
+        self.enabled = False                                         # an earlier fit does not outlive a new attempt
+        self.reach = None
+        if self.L != self.taps:                                      # a learned path may be longer
+            self.w, self.L = np.zeros(self.taps), self.taps
+        self._search_from(int(d_lo), int(d_hi))
+
+    def samples_needed(self, rx_lo: int, rx_hi: int, d_lo: int, d_hi: int) -> int:
+        """The transmit samples ``fit_steps`` may look at end here: with less it would take silence for the rest."""
+        return rx_hi - (2 * d_lo - d_hi - self.pre)
+
+    def take(self, fit: dict) -> dict:
+        """Go on with what ``fit_steps`` found in place of any path from before. Returns it, for the log."""
+        info = dict(fit["info"])
+        self._forget(*fit["asked"])
+        if "searched" in fit:
+            self.trainings += 1
+            self._search_from(*fit["searched"])
+            if fit["worth"]:
+                self.w, self.d0, self.enabled, self.erle_db = fit["taps"], fit["first"], True, fit["erle_db"]
+                self.bypass, self._blocks, self._next_check = False, [], None
+        info["enabled"] = self.enabled
+        return info
+
+    def fit_steps(self, rx_lo: int, rx_hi: int, d_lo: int, d_hi: int, tx_span: tuple | None = None,
+              event_tx: int | None = None, should_stop=None) -> dict:
         """Fit the echo path on raw receive samples within rx_lo..rx_hi-1 (only our own echo there), for an echo
         delay between d_lo and d_hi, from our transmitted probe ``tx_span`` = (first, end) on the transmit counter.
-        Switches the canceller on when the fit is worth having. Returns what was found, for the log.
+        Changes nothing: ``take`` uses what this returns.
 
         A periodic probe cannot place the path: any ``rank`` contiguous taps reproduce its tones, wherever they
         sit, and every delay fits the steady part equally well. Only the echo of a non-periodic event --
@@ -237,34 +517,35 @@ class FarEchoCanceller:
         t0, t1 = int(t0), int(t1)
         ev = int(event_tx) if event_tx is not None else None
         P = PERIOD
-        self.enabled = False                                         # an earlier fit does not outlive a new attempt
-        if rx_hi - rx_lo < 4 * self.L or d_hi < d_lo or t1 - t0 < 4 * self.L:
-            return {"enabled": self.enabled, "why": f"window too short (rx {rx_lo}..{rx_hi}, tx {t0}..{t1})"}
-        w_lo, w_hi = d_lo, d_hi                                      # the widest range the search may reach
+        L = self.taps
+        fit = {"asked": (d_lo, d_hi)}
+        if rx_hi - rx_lo < 4 * L or d_hi < d_lo or t1 - t0 < 4 * L:
+            return dict(fit, info={"enabled": False, "why": f"window too short (rx {rx_lo}..{rx_hi}, tx {t0}..{t1})"})
+        asked = w_lo, w_hi = d_lo, d_hi                              # the widest range the search may reach
         if ev is not None:
             first_d, last_d = rx_lo + EVENT_SIDE - ev, rx_hi - EVENT_SIDE - ev
             w_lo, w_hi = max(first_d, d_lo - (d_hi - d_lo)), min(last_d, d_hi + (d_hi - d_lo))
             d_lo, d_hi = max(d_lo, w_lo), min(d_hi, w_hi)
             if d_hi < d_lo:
-                return {"enabled": self.enabled, "why": f"probe step not inside the window (rx {rx_lo}..{rx_hi})"}
+                return dict(fit, info={"enabled": False, "why": f"probe step not inside the window (rx {rx_lo}..{rx_hi})"})
         rxn = _notch(self.rx_segment(rx_lo - NOTCH_WARM, rx_hi))     # rxn[i] <-> receive rx_lo + i
         yield {"step": "receive-notch"}
         # every row any candidate can use, built once: row j's newest tap is transmit base + L - 1 + j
-        base = rx_lo - (w_hi - self.pre) - self.L + 1
+        base = rx_lo - (w_hi - self.pre) - L + 1
         end = rx_hi - (w_lo - self.pre)
         raw_tx = self.tx_segment(base, end)
-        x_all = sliding_window_view(_notch(self.tx_segment(base - NOTCH_WARM, end)), self.L)[:, ::-1]
+        notched = np.ascontiguousarray(_notch(self.tx_segment(base - NOTCH_WARM, end)), dtype=float)
+        x_all = sliding_window_view(notched, L)[:, ::-1]
 
         yield {"step": "transmit-notch"}
 
-        def design(d, lo, hi, cols=None):
-            j0 = lo - (d - self.pre) - base - self.L + 1
-            X = x_all[j0:j0 + hi - lo]
-            return (X if cols is None else cols[j0:j0 + hi - lo]), rxn[lo - rx_lo:hi - rx_lo]
+        def design(d, lo, hi):
+            j0 = lo - (d - self.pre) - base - L + 1
+            return np.ascontiguousarray(xs_all[j0:j0 + hi - lo]), rxn[lo - rx_lo:hi - rx_lo]
 
         def rows(d, around_event):
             d0 = d - self.pre
-            lo, hi = max(rx_lo, t0 + d0 + self.L - 1), min(rx_hi, t1 + d0)
+            lo, hi = max(rx_lo, t0 + d0 + L - 1), min(rx_hi, t1 + d0)
             if around_event and ev is not None:
                 e = ev + d
                 lo, hi = max(lo, e - 6 * P), min(hi, e + 6 * P)
@@ -273,89 +554,117 @@ class FarEchoCanceller:
         sub = None
         lo, hi = rows(d_lo, False)
         if ev is not None:
-            lo = max(lo, ev + d_lo - self.pre + self.L)              # L2 alone: the step would raise the rank
-        if hi - lo < 4 * self.L or not np.any(rxn):
-            return {"enabled": self.enabled, "why": f"window too short (rx {rx_lo}..{rx_hi})"}
-        j0 = lo - (d_lo - self.pre) - base - self.L + 1
-        X = sliding_window_view(raw_tx, self.L)[:, ::-1][j0:j0 + hi - lo]
+            lo = max(lo, ev + d_lo - self.pre + L)                   # L2 alone: the step would raise the rank
+        if hi - lo < 4 * L or not np.any(rxn):
+            return dict(fit, info={"enabled": False, "why": f"window too short (rx {rx_lo}..{rx_hi})"})
+        j0 = lo - (d_lo - self.pre) - base - L + 1
+        X = sliding_window_view(raw_tx, L)[:, ::-1][j0:j0 + hi - lo]
         # A probe is a few dozen tones: it determines only as many taps as it has degrees of freedom (two per
         # tone) -- where the eigenvalues fall off a cliff, 42 for the 21-tone L2. Fit that many contiguous taps
         # (a compact path, smooth between the tones) and leave the rest at zero for the tracker.
-        gram = np.zeros((self.L,self.L))
-        for start in range(0,len(X),256):
-            block = np.ascontiguousarray(X[start:start+256])
-            gram += block.T @ block
-            yield {"step": "rank-gram"}
+        # A row holds the samples of the one before it, one tap on. So does a column, and each product follows from the
+        # one up and left of it: a sample more at one end, one less at the other.
+        at = j0 + np.arange(L - 1, -1, -1)                           # the first sample of each column
+        gram = np.empty((L, L))
+        gram[0] = gram[:, 0] = raw_tx[at[0]:at[0] + len(X)] @ X
+        more, less = raw_tx[at[1:]], raw_tx[at[1:] + len(X)]
+        for i in range(1, L):
+            gram[i, 1:] = gram[i - 1, :-1] + more[i - 1] * more - less[i - 1] * less
+        yield {"step": "rank-gram"}
         evs = np.sort(np.linalg.eigvalsh(gram))[::-1]
         yield {"step": "rank-spectrum"}
         evs = evs[evs > 1e-10 * evs[0]]
         gaps = np.log10(evs[:-1]) - np.log10(evs[1:])
         rank = int(np.argmax(gaps)) + 1 if len(gaps) and gaps.max() >= 1.0 else len(evs)
-        n = max(8, min(self.L, rank))
-        first = max(0, min(self.L - n, self.pre - n // 4))
+        n = max(8, min(L, rank))
+        first = max(0, min(L - n, self.pre - n // 4))
         sub = slice(first, first + n)
-        xs_all = np.empty((len(x_all),n))
-        for start in range(0,len(x_all),256):
-            xs_all[start:start+256] = x_all[start:start+256,sub]
-            yield {"step": "echo-design"}
+        native = dsp_native.module("V34_NATIVE", "v34_echo_scores")
+        xs_all = x_all[:, sub]
+        if native is None:                                           # else only the best delay's rows are needed
+            xs_all = np.ascontiguousarray(xs_all)
+        yield {"step": "echo-design"}
 
         def solve(Xs, r):
             A = Xs.T @ Xs
             return np.linalg.solve(A + RIDGE * np.trace(A) / A.shape[0] * np.eye(A.shape[0]), Xs.T @ r)
 
-        def event_score(d):
-            lo, hi = rows(d, True)
-            if hi - lo < 2 * n:
-                return -99.0
-            Xs, r = design(d, lo, hi, xs_all)
-            e = (r - Xs @ solve(Xs, r)) ** 2
-            if ev is not None:
-                a, b = max(0, ev + d - lo - 2 * P), min(len(r), ev + d - lo + 2 * P)
-                e, r = e[a:b], r[a:b]
-            return 10 * math.log10(max(float(np.mean(r ** 2)), 1e-12) / max(float(np.mean(e)), 1e-12))
+        def event_scores(delays):
+            """How well the best path at each of these delays explains the rows around the event, in dB."""
+            found, places = {d: -99.0 for d in delays}, {}
+            for d in delays:
+                lo, hi = rows(d, True)
+                a, b = 0, hi - lo                                    # the rows that count
+                if ev is not None:
+                    a, b = max(a, ev + d - lo - 2 * P), min(b, ev + d - lo + 2 * P)
+                if hi - lo < 2 * n or b <= a:
+                    continue
+                at = lo - (d - self.pre) - base - first - n + 1      # the oldest sample of the first row
+                places[d] = at, lo - rx_lo, hi - lo, a, b
+            if native is not None:
+                powers = native.v34_echo_scores(notched, rxn, n, RIDGE, list(places.values()))
+            else:
+                powers = []
+                for d, (_, at, count, a, b) in places.items():
+                    Xs, r = design(d, rx_lo + at, rx_lo + at + count)
+                    e = r - Xs @ solve(Xs, r)
+                    powers.append((float(np.mean(r[a:b] ** 2)), float(np.mean(e[a:b] ** 2))))
+            for d, (heard, left) in zip(places, powers):
+                found[d] = 10 * math.log10(max(heard, 1e-12) / max(left, 1e-12))
+            return found
+
+        scored = {}
+
+        def event_score(d, following=()):
+            if d not in scored:                                      # compiled, those that follow cost little more
+                scored.update(event_scores([d] if native is None else [d, *following]))
+            return scored[d]
 
         def has_event(d):
             """Do the rows around the event fit our probe's step at ``d`` better than L2 repeated, without one?"""
             lo, hi = rows(d, True)
             at = ev + d
-            steady = at - self.pre + self.L                          # the first row that holds only L2
+            steady = at - self.pre + L                          # the first row that holds only L2
             if hi - lo < 2 * n or steady + P > hi:
                 return False, None, None
-            X, r = design(d, lo, hi, xs_all)
+            X, r = design(d, lo, hi)
             k = np.arange(lo, hi)
             Y = X[np.where(k < steady, steady + (k - steady) % P, k) - lo]
             near = slice(max(0, at - EVENT_SIDE - lo), at + EVENT_SIDE - lo)
             step, level = (float(np.mean((r - M @ solve(M, r))[near] ** 2)) for M in (X, Y))
             return step < level, step, level
 
-        coarse_scores = []
+        best = None                                                  # (its score, the coarse delay)
         candidates, stopped, coarse_cut = deque(range(d_lo, d_hi + 1, 16)), False, False
         s_lo, s_hi = d_lo, d_lo                                      # searched so far
         while candidates:
-            if coarse_scores and should_stop is not None and should_stop():
+            if best is not None and should_stop is not None and should_stop():
                 stopped = coarse_cut = True
                 break
             candidate = candidates.popleft()
-            score = event_score(candidate)
-            coarse_scores.append((score, candidate))
+            ahead = -16 if candidate < s_lo else 16                  # past an end: those the search would come to next
+            following = list(islice(candidates, 7)) or [
+                d for d in range(candidate + ahead, candidate + 8 * ahead, ahead) if w_lo <= d <= w_hi]
+            score = event_score(candidate, following)
+            if best is None or score > best[0]:                      # the first of those as good
+                best = score, candidate
             s_lo, s_hi = min(s_lo, candidate), max(s_hi, candidate)
             yield {"step": "coarse-delay", "delay": candidate, "score": score}
             if not candidates and ev is not None:
-                best = max(coarse_scores, key=lambda item: item[0])[1]
-                if best - s_lo < EVENT_SIDE and s_lo - 16 >= w_lo:
+                if best[1] - s_lo < EVENT_SIDE and s_lo - 16 >= w_lo:
                     candidates.append(s_lo - 16)
-                elif s_hi - best < EVENT_SIDE and s_hi + 16 <= w_hi:
+                elif s_hi - best[1] < EVENT_SIDE and s_hi + 16 <= w_hi:
                     candidates.append(s_hi + 16)
-        # max(key=...) keeps the first candidate on ties.
-        coarse = max(coarse_scores, key=lambda item: item[0])[1]
+        coarse = best[1]
         # Every placement whose taps cover the whole path explains the event equally well (a plateau as wide as
         # the slack); take the middle of it, so the path sits well inside the taps rather than at an edge.
         fine = []
-        for candidate in range(max(s_lo, coarse - 32), min(s_hi, coarse + 32) + 1, 2):
+        around = range(max(s_lo, coarse - 32), min(s_hi, coarse + 32) + 1, 2)
+        for at, candidate in enumerate(around):
             if should_stop is not None and should_stop():
                 stopped, fine = True, []                             # part of the scan may lack the peak: keep coarse
                 break
-            score = event_score(candidate)
+            score = event_score(candidate, around[at + 1:at + 8])
             fine.append((score, candidate))
             yield {"step": "fine-delay", "delay": candidate, "score": score}
         if not fine:
@@ -364,7 +673,7 @@ class FarEchoCanceller:
         plateau = [x for f, x in fine if f >= top - 0.5]
         d = plateau[len(plateau) // 2]
         lo, hi = rows(d, False)
-        Xs, r = design(d, lo, hi, xs_all)
+        Xs, r = design(d, lo, hi)
         keep = np.ones(len(r), dtype=bool)
         for _ in range(2):
             # whatever the far end starts sending inside the window (a tone's onset, a reversal, a burst) is not
@@ -389,8 +698,7 @@ class FarEchoCanceller:
             keep[:nb * P] = np.repeat(ok, P)
         p_in = float(np.mean(r[keep] ** 2))
         erle = 10 * math.log10(max(p_in, 1e-12) / max(float(np.mean(err[keep])), 1e-12))
-        self.trainings += 1
-        w = np.zeros(self.L)
+        w = np.zeros(L)
         w[sub] = ws
         why, event = None, {}
         if ev is not None:
@@ -411,20 +719,96 @@ class FarEchoCanceller:
             info["stopped"] = "out of time"
         if why is not None:
             info["why"] = why
-        elif erle >= MIN_ERLE_DB:
-            self.w, self.d0, self.enabled, self.erle_db = w, d - self.pre, True, erle
-            self.bypass, self._blocks, self._next_check = False, [], None
-        info["enabled"] = self.enabled
-        return info
+        return dict(fit, info=info, searched=(min(asked[0], s_lo), max(asked[1], s_hi), d), taps=w, first=d - self.pre,
+                    erle_db=erle, worth=why is None and erle >= MIN_ERLE_DB)
 
-    def residual(self, lo: int, hi: int) -> np.ndarray:
-        """Raw receive lo..hi-1 less the modelled echo (no adaptation): what the receiver is left with."""
+    def _search_from(self, lo: int, hi: int, best: int | None = None) -> None:
+        """Let the learner look for paths that begin at the delays ``lo`` to ``hi``, and around ``best`` if that is more
+        than it can take."""
+        self.learner = None
+        if hi > lo:
+            first, last = int(lo) - self.pre, int(hi) + self.L
+            most = PathLearner.MOST
+            if last - first > most:
+                middle = (first + last) // 2 if best is None else int(best)
+                first = min(max(first, middle - most // 2), last - most)
+                last = first + most
+            self.learner = PathLearner(first, last - first)
+
+    def _move(self, shift: int) -> None:
+        self.d0 += int(shift)
+        self.moves += 1
+        if self.learner is not None:                                 # what it looks for has moved as well
+            self.learner.first += int(shift)
+            self.learner.clear()
+
+    def residual(self, lo: int, hi: int, fit: dict | None = None) -> np.ndarray:
+        """Raw receive lo..hi-1 less the modelled echo (no adaptation): what the receiver is left with, or would be with
+        the path of this ``fit``."""
         r = self.rx_segment(lo, hi)
-        if not self.enabled or not len(r):
+        on, first, taps = (self.enabled, self.d0, self.w) if fit is None else (fit.get("worth"), fit.get("first"), fit.get("taps"))
+        if not on or not len(r):
             return r
-        return r - self._regressors(lo, len(r), self.d0) @ self.w
+        sent = self.tx_segment(lo - first - len(taps) + 1, lo - first + len(r))
+        return r - sliding_window_view(sent, len(taps))[:, ::-1] @ taps
 
     # -- following the echo ------------------------------------------------------------------------------------
+    @staticmethod
+    def _lags(y, x):
+        """The correlation of ``x`` with our echo ``y`` at each offset, and that echo's energy."""
+        native = dsp_native.module("V34_NATIVE", "v34_echo_lags")
+        if native is not None:
+            return native.v34_echo_lags(y, np.ascontiguousarray(x))
+        e = np.r_[0., np.cumsum(y*y)]
+        return np.correlate(y, x, 'valid'), e[len(x):] - e[:-len(x)]
+
+    @staticmethod
+    def _place(C, E, left, right):
+        """The offset at which an echo of the known size explains most of what arrived, if that is not the one in use
+        and stands out from the noise."""
+        R = TRACK_RANGE
+        improvement = 2*C - E
+        if not np.isfinite(improvement[left:right]).all():
+            return None
+        m = left + int(np.argmax(improvement[left:right]))
+        if abs(R - m) <= 2 or improvement[m] <= max(0., improvement[R]) or not MATCH[0]*E[m] <= C[m] <= MATCH[1]*E[m]:
+            return None
+        # The noise of a correlation grows with the transmit behind it. Compare the offsets per root energy: when
+        # part of the searched transmit is silent (our own retrain, a turnaround), its offsets have next to no
+        # noise and would pass for the floor of the others (Level 29 2026-12-16: 475 and 288 samples, both false,
+        # at 7 sigma that way and under 3 this way). Offsets with no transmit to speak of say nothing at all.
+        en = E[left:right]
+        heard = en > 1e-3 * float(en.max())
+        if not (heard[m-left] and heard[R-left]):
+            return None
+        there, here = C[m] / np.sqrt(E[m]), C[R] / np.sqrt(E[R])
+        med, sigma = spread(C[left:right][heard] / np.sqrt(en[heard]))
+        return m if sigma > 0 and there-med >= Z_MOVE*sigma and there-here >= Z_GAP*sigma else None
+
+    def _supported(self, end):
+        """The places other than the one in use that the latest 1, 2, 4... packets, up to ``end``, speak for."""
+        R, packets = TRACK_RANGE, list(reversed(self._recent))
+        # Only complete TX windows count. Zero padding beyond the TX
+        # cursor would depress the noise estimate on short RTTs.
+        lefts = [max(0, self._tx.base - start + self.d0 + R + self.L - 1) for start, _, _ in packets]
+        right = min(len(packets[0][1]), self._tx.end - end + self.d0 + R + 1)
+        native = dsp_native.module("V34_NATIVE", "v34_echo_moved")
+        if native is not None:
+            common, energy = [c for _, c, _ in packets], [en for _, _, en in packets]
+            found = 0, None
+            while right > R and (found := native.v34_echo_moved(common, energy, lefts, right, R, MATCH, (Z_MOVE, Z_GAP),
+                                                                found[0])) is not None:
+                yield found[1]
+            return
+        C, E = (np.zeros_like(v) for v in packets[0][1:])
+        for count, ((_, corr, en), left) in enumerate(zip(packets, lefts), 1):
+            C += corr
+            E += en
+            if not count & (count - 1) and left <= R < right:
+                m = self._place(C, E, left, right)
+                if m is not None:
+                    yield m
+
     def _track_data(self, x, n0, engine):
         """Search recent packet suffixes, stopping at the first supported delay.
 
@@ -434,47 +818,13 @@ class FarEchoCanceller:
         """
         end = n0 + len(x)
         R = TRACK_RANGE
-        u = self.tx_segment(n0 - self.d0 - R - self.L + 1, end - self.d0 + R)
-        y = np.convolve(u, self.w, 'valid')
-        c = np.correlate(y, x, 'valid')
-        e = np.r_[0., np.cumsum(y*y)]
-        energy = e[len(x):] - e[:-len(x)]
-        self._recent.append((n0, c, energy))
+        self._recent.append((n0, *self._lags(self._modelled(n0 - self.d0 - R, end - self.d0 + R), x)))
         while self._recent and self._recent[0][0] < end - TRACK_EVERY:
             self._recent.popleft()
-        C, E = np.zeros_like(c), np.zeros_like(c)
-        for count, (start, corr, en) in enumerate(reversed(self._recent), 1):
-            C += corr
-            E += en
-            if count & (count - 1):
-                continue
-            # Only complete TX windows count. Zero padding beyond the TX
-            # cursor would depress the noise estimate on short RTTs.
-            left = max(0, self._tx.base - start + self.d0 + R + self.L - 1)
-            right = min(len(C), self._tx.end - end + self.d0 + R + 1)
-            if not left <= R < right:
-                continue
-            valid = C[left:right]
-            improvement = 2*C - E
-            m = left + int(np.argmax(improvement[left:right]))
+        if not self._recent:
+            return
+        for m in self._supported(end):
             shift = R - m
-            if abs(shift) <= 2 or improvement[m] <= max(0., improvement[R]):
-                continue
-            # The noise of a correlation grows with the transmit behind it. Compare the offsets per root energy: when
-            # part of the searched transmit is silent (our own retrain, a turnaround), its offsets have next to no
-            # noise and would pass for the floor of the others (Level 29 2026-12-16: 475 and 288 samples, both false,
-            # at 7 sigma that way and under 3 this way). Offsets with no transmit to speak of say nothing at all.
-            en = E[left:right]
-            heard = en > 1e-3 * float(en.max())
-            if not (heard[m-left] and heard[R-left]):
-                continue
-            score = valid[heard] / np.sqrt(en[heard])
-            med = np.median(score)
-            sigma = 1.4826 * np.median(abs(score - med))
-            there, here = C[m] / np.sqrt(E[m]), C[R] / np.sqrt(E[R])
-            if (sigma <= 0 or there-med < Z_MOVE*sigma or there-here < Z_GAP*sigma
-                    or not MATCH[0]*E[m] <= C[m] <= MATCH[1]*E[m]):
-                continue
             # Locate the step over all retained contiguous evidence. Only
             # revise pending audio inside the existing data lookahead.
             start = max(self._recent[0][0], self._tx.base + self.d0 + max(shift, 0) + self.L - 1)
@@ -488,8 +838,7 @@ class FarEchoCanceller:
             edge = int(np.argmax(np.cumsum(delta[::-1]))) + 1
             boundary = end - edge
             repaired = self._repair_pending(engine, n0, boundary, raw, old, new, start)
-            self.d0 += shift
-            self.moves += 1
+            self._move(shift)
             self._next_check = end + TRACK_EVERY
             self._blocks.clear()
             self._recent.clear()
@@ -499,7 +848,7 @@ class FarEchoCanceller:
                       f"estimated detection latency {edge} samples, repaired {repaired}")
             return boundary, old[-len(x):]
 
-    def track_known(self, r, n0: int) -> int:
+    def track_known(self, r, n0: int, symbols: int = 0, response=None) -> int:
         """Find a moved echo from the error of symbols the receiver can decide (an 11.6 exchange's, or data).
 
         ``r`` is the receiver's decision error projected back through its equalizer to receive samples n0...: the far
@@ -511,48 +860,117 @@ class FarEchoCanceller:
         longer at the old place, so the correlation there is as negative as it is positive at the new one (at least
         half, for noise; wrong decisions shrink both alike). Shifts within the length of the fitted path are left to
         ``_track``: there the remainder of an imperfect fit looks the same (Diamond Mine 2026-12-15: +24 samples at
-        6.1 sigma, and back). Returns the shift applied, 0 for none."""
+        6.1 sigma, and back). Of a path that is being learned, the part not found yet can look the same at any distance:
+        there the move also has to take error away, which ``_moving_helps`` tells from the ``symbols`` behind ``r`` and
+        what gives the equalizer's power ``response``. Returns the shift applied, 0 for none."""
         if not self.enabled or not len(r):
             return 0
         R, n = TRACK_RANGE, len(r)
-        u = self.tx_segment(n0 - self.d0 - R - self.L + 1, n0 + n - self.d0 + R)
-        if not broadband(u):
+        if not broadband(self.tx_segment(n0 - self.d0 - R - self.L + 1, n0 + n - self.d0 + R)):
             return 0                                    # silence, a tone or S: its correlation cannot be trusted
-        c = np.correlate(np.convolve(u, self.w, "valid"), r, "valid")        # c[m]: offset R - m
+        c = self._lags(self._modelled(n0 - self.d0 - R, n0 + n - self.d0 + R), r)[0]                # c[m]: offset R - m
         left = max(0, self._tx.base - n0 + self.d0 + R + self.L - 1)         # only offsets we have transmit for
         right = min(len(c), self._tx.end - (n0 + n) + self.d0 + R + 1)
         self._known.append((self.d0, c, left, right))
-        path = np.flatnonzero(self.w)
-        span = int(path[-1] - path[0]) + 1 if len(path) else self.L
-        C, left, right = np.zeros_like(c), 0, len(c)
-        for count, (d0, corr, lo, hi) in enumerate(reversed(self._known), 1):
-            if d0 != self.d0:
-                break                                   # measured against an earlier position
-            C += corr
-            left, right = max(left, lo), min(right, hi)
-            if count & (count - 1):
-                continue
-            if not left <= R < right:
-                break
-            valid = C[left:right]
-            med = float(np.median(valid))
-            sigma = 1.4826 * float(np.median(np.abs(valid - med)))
-            m = left + int(np.argmax(valid))
+        for count, m, gain, height in self._missed():
             shift = R - m
-            if (sigma <= 0 or abs(shift) < span or C[m] - med < Z_MOVE * sigma or C[m] - C[R] < Z_GAP * sigma):
+            if self.reach and not self._moving_helps(gain, shift, n0, n, count * symbols, response):
                 continue
-            if C[m] - med > -2 * (C[R] - med):
-                continue
-            self.d0 += shift
-            self.moves += 1
+            self._move(shift)
             self.bypass = False
             self._recent.clear()
             self._known.clear()
             self._blocks = []
             self._say(f"far-echo canceller: echo moved {shift:+d} samples, found in the decision error of a known "
-                      f"signal ({(C[m] - med) / sigma:.1f} sigma over {count} blocks); following")
+                      f"signal ({height:.1f} sigma over {count} blocks); following")
             return shift
         return 0
+
+    def _missed(self):
+        """Where the decision error of the latest 1, 2, 4... batches shows an echo that is not where it is taken out: how
+        many batches, the offset, how much more correlation it has than the one in use, and its height in sigma."""
+        R, span, batches = TRACK_RANGE, self.reach or extent(self.w), []
+        for d0, *batch in reversed(self._known):
+            if d0 != self.d0:
+                break                                   # measured against an earlier position
+            batches.append(batch)
+        native = dsp_native.module("V34_NATIVE", "v34_echo_missed")
+        if native is not None:
+            common, places = [c for c, _, _ in batches], [(left, max(right, 0)) for _, left, right in batches]
+            found = 0,
+            while (found := native.v34_echo_missed(common, places, R, span, (Z_MOVE, Z_GAP), found[0])) is not None:
+                yield found
+            return
+        C = np.zeros_like(batches[0][0])
+        left, right = 0, len(C)
+        for count, (corr, lo, hi) in enumerate(batches, 1):
+            C += corr
+            left, right = max(left, lo), min(right, hi)
+            if count & (count - 1):
+                continue
+            if not left <= R < right:
+                return
+            valid = C[left:right]
+            m = left + int(np.argmax(valid))
+            if abs(R - m) < span:
+                continue
+            med, sigma = spread(valid)
+            if (sigma <= 0 or C[m] - med < Z_MOVE * sigma or C[m] - C[R] < Z_GAP * sigma
+                    or C[m] - med > -2 * (C[R] - med)):
+                continue
+            yield count, m, C[m] - C[R], (C[m] - med) / sigma
+
+    def _moving_helps(self, gain, shift, n0, n, symbols, response) -> bool:
+        """Whether the error loses power when the estimate moves by ``shift``: ``gain`` is what the two places differ in
+        correlation with it."""
+        response = response()
+        size = 2 * (len(response) - 1)
+        sent = np.fft.rfft(self.tx_segment(n0 - self.d0, n0 - self.d0 + n), size)
+        turn = 2 * np.pi * shift / size * np.arange(len(sent))
+        moved = abs(sent * np.fft.rfft(self.w, size)) ** 2 / n * response * (1 - np.cos(turn))
+        return gain > .5 * symbols * float(np.mean(_two_sided(moved)))
+
+    def learn(self, wave, n0: int, power: float, symbols: int, response) -> bool:
+        """Take the projected error of ``track_known`` as evidence of what echo is left; True when that changed the path."""
+        learner = self.learner
+        if learner is None or n0 < self._learned or len(wave) + learner.count > learner.SIZE:
+            return False
+        sent = self.tx_segment(n0 - learner.first - learner.count + 1, n0 - learner.first + len(wave))
+        if not broadband(sent):
+            return False
+        found = learner.add(wave, sent, power, symbols, response)
+        if found is None:
+            return False
+        at, taps = found
+        if self.enabled and not self.bypass:                         # what is left, on top of what is taken out
+            used = np.flatnonzero(self.w)
+            lo, hi = (self.d0 + int(used[0]), self.d0 + int(used[-1]) + 1) if len(used) else (at, at)
+            first, last = min(lo, at), max(hi, at + len(taps))
+            w, more = np.zeros(last - first), np.zeros(last - first)
+            w[lo - first:hi - first] = self.w[lo - self.d0:hi - self.d0]
+            more[at - first:at - first + len(taps)] = taps
+            if float(w @ more) < -.1 * float(w @ w) and not learner.doubted:
+                # It takes back some of what is there. That is what an echo that moved a moment ago leaves (Magnum,
+                # 2026-12-29), and evidence from both sides of the move makes neither path: following it is for the
+                # trackers. What new evidence shows after this is right, whatever its cause.
+                learner.clear(doubted=True)
+                return False
+            w += more
+            self.reach = max(self.reach or extent(self.w), core(w))  # a long weak tail does not hide a move
+        else:
+            first, w = at, taps
+            self.reach = core(w)
+        self.w, self.L, self.d0 = w, len(w), first
+        self.enabled, self.bypass = True, False
+        self.trainings += 1
+        self._learned = self._rx.end
+        learner.clear()
+        self._recent.clear()
+        self._known.clear()
+        self._blocks = []
+        self._say(f"far-echo canceller: echo learned from the decision error, {len(taps)} taps at {at}, "
+                  f"peak {float(np.max(np.abs(taps))):.4f}; path now {len(w)} taps")
+        return True
 
     @staticmethod
     def _repair_pending(engine, n0, boundary, raw, old, new, start):
@@ -572,9 +990,8 @@ class FarEchoCanceller:
         return count
 
     def _track(self, end: int) -> None:
-        n1, R, L = end - TRACK_EVERY, TRACK_RANGE, self.L
-        lo_tx = n1 - self.d0 - R - L + 1
-        u = self.tx_segment(lo_tx, end - self.d0 + R)
+        n1, R = end - TRACK_EVERY, TRACK_RANGE
+        u = self.tx_segment(n1 - self.d0 - R - self.L + 1, end - self.d0 + R)
         if not np.any(u):
             return
         if not broadband(u):
@@ -582,45 +999,52 @@ class FarEchoCanceller:
         x = self.rx_segment(n1, end)
         if not np.any(x):
             return                          # lost audio: no evidence either way
-        y = np.convolve(u, self.w)[L - 1:len(u)]                    # y[k]: estimate with newest tap lo_tx + L - 1 + k
-        c = np.correlate(y, x, mode="valid")                        # c[m]: offset R - m
-        e = np.cumsum(np.concatenate([[0.0], y ** 2]))
-        en = e[len(x):len(x) + len(c)] - e[:len(c)]
+        c, en = self._lags(self._modelled(n1 - self.d0 - R, end - self.d0 + R), x)                  # c[m]: offset R - m
         self._blocks.append((c, en, float(np.dot(x, x))))
         del self._blocks[:-TRACK_BLOCKS]
-        full = None
-        for k in TRACK_SPANS:
-            if len(self._blocks) < k:
-                break
-            C = sum(b[0] for b in self._blocks[-k:])
-            E = sum(b[1] for b in self._blocks[-k:])
-            rho = C / np.maximum(E, 1e-9)
-            med = float(np.median(rho))
-            sig = 1.4826 * float(np.median(np.abs(rho - med))) + 1e-12
+        spans = [k for k in TRACK_SPANS if k <= len(self._blocks)]
+
+        def stands_out(rho, best, here):                            # by how many sigma: above the rest, above the one in use
+            med, sig = spread(rho)
+            sig += 1e-12
+            return (best - med) / sig, (best - here) / sig
+
+        for k, rho in zip(spans, self._shares(spans)):
             m = int(np.argmax(rho))
             shift, best, here = R - m, float(rho[m]), float(rho[R])
-            z, gap = (best - med) / sig, (best - here) / sig
-            full = (best, shift, z, here, gap)
             if abs(shift) <= 2:
-                if self.bypass and z >= Z_MOVE:
+                if self.bypass and (z := stands_out(rho, best, here)[0]) >= Z_MOVE:
                     self.bypass = False
                     self._say(f"far-echo canceller: echo found again in place ({best:.2f}, {z:.0f} sigma); active")
                 continue
-            if z >= Z_MOVE and gap >= Z_GAP and MATCH[0] <= best <= MATCH[1]:
-                self.d0 += shift
-                self.moves += 1
+            if not MATCH[0] <= best <= MATCH[1]:
+                continue
+            z, gap = stands_out(rho, best, here)
+            if z >= Z_MOVE and gap >= Z_GAP:
+                self._move(shift)
                 self.bypass = False
                 self._recent.clear()
                 self._blocks = []                                   # kept correlations are relative to the old d0
                 self._say(f"far-echo canceller: echo moved {shift:+d} samples on our counters "
                           f"(match {here:.2f} -> {best:.2f}, {z:.1f} sigma over {k} blocks); following")
                 return
-        if full is not None and len(self._blocks) >= BYPASS_BLOCKS and not self.bypass:
-            best, _, z, here, gap = full
+        if spans and len(self._blocks) >= BYPASS_BLOCKS and not self.bypass:                # by the longest span
             # nothing like it anywhere; or clearly somewhere else, and not at its strength (the path changed too)
-            if best < 0.25 or (here < 0.25 and z >= Z_MOVE and gap >= Z_GAP and not MATCH[0] <= best <= MATCH[1]):
+            nowhere = best < 0.25
+            if not nowhere and here < 0.25 and not MATCH[0] <= best <= MATCH[1]:
+                z, gap = stands_out(rho, best, here)
+                nowhere = z >= Z_MOVE and gap >= Z_GAP
+            if nowhere:
                 self.bypass = True
                 self._say(f"far-echo canceller: estimate matches nothing here ({here:.2f}, best {best:.2f}); bypassed")
+
+    def _shares(self, spans):
+        """How much of the known echo there is at each offset over the latest ``spans`` blocks, one row for each."""
+        native = dsp_native.module("V34_NATIVE", "v34_echo_shares")
+        latest = self._blocks[::-1]
+        if native is not None and spans:
+            return native.v34_echo_shares([b[0] for b in latest], [b[1] for b in latest], spans)
+        return [sum(b[0] for b in latest[:k]) / np.maximum(sum(b[1] for b in latest[:k]), 1e-9) for k in spans]
 
     def time_to_find(self, seconds: float, nmse: float):
         """Seconds of evidence a search for a moved echo needs, or None when that is not what ails the receiver.
@@ -633,20 +1057,19 @@ class FarEchoCanceller:
         if not self.enabled or self.bypass or k < 2 or len(self._blocks) < k:
             return None
         blocks = self._blocks[-k:]
-        C, E, power = (sum(b[i] for b in blocks) for i in range(3))
+        E, power = (sum(b[i] for b in blocks) for i in (1, 2))
         here = float(E[TRACK_RANGE])
         if here <= 0 or 2 * here < 0.5 * nmse * power:
             return None
-        rho = C / np.maximum(E, 1e-9)
-        scatter = 1.4826 * float(np.median(np.abs(rho - np.median(rho))))
+        rho = self._shares([k])[0]
+        scatter = spread(rho)[1]
         if rho[TRACK_RANGE] > 0.5:
             return None                                             # still where it was
         return (Z_MOVE * scatter) ** 2 * k * TRACK_EVERY / FS
 
     def follow(self, shift: int, why: str) -> None:
         """Move the estimate by ``shift`` samples on evidence found elsewhere (the receiver's own, see pcm_slip)."""
-        self.d0 += int(shift)
-        self.moves += 1
+        self._move(shift)
         self.bypass = False
         self._recent.clear()
         self._known.clear()
@@ -672,7 +1095,8 @@ class FarEchoCanceller:
             return x
         end = n0 + len(x)
         change = None
-        if data is not None and not self.bypass and np.any(x):
+        heard = bool(x.any())
+        if data is not None and not self.bypass and heard:
             change = self._track_data(x, n0, data)
         else:
             self._recent.clear()
@@ -681,12 +1105,11 @@ class FarEchoCanceller:
         elif end >= self._next_check:
             self._next_check = end + TRACK_EVERY
             self._track(end)
-        if self.bypass or not np.any(x):
+        if self.bypass or not heard:
             return x                        # an all-zero block is lost audio: leave it for the freeze guard
-        X = self._regressors(n0, len(x), self.d0)
-        est = X @ self.w
-        pe, px = float(np.dot(est, est)), float(np.dot(x, x))
-        if pe > 0.25 * px and float(np.dot(x, est)) < 0.5 * pe:
+        est = self._modelled(n0 - self.d0, end - self.d0)
+        pe, px = float(est.dot(est)), float(x.dot(x))
+        if pe > 0.25 * px and float(x.dot(est)) < 0.5 * pe:
             # An estimate this large that is not in what arrived is not our echo: an estimate that big and right
             # would leave little else in the block, so it would correlate (x.est ~ est.est). Subtracting it would
             # bury the far end (live: our INFO1c modelled on top of the answerer's S); leave the block alone. Small
@@ -697,9 +1120,11 @@ class FarEchoCanceller:
         if change is not None:
             boundary, old = change
             cut = max(0, boundary - n0)
-            est[:cut] = old[:cut]
+            est = np.concatenate([old[:cut], est[cut:]])
         e = x - est
-        nrm = float(np.mean(np.einsum("ij,ij->i", X, X))) if self.mu else 0.0
-        if nrm > 1e-3 * self.L:
-            self.w += (self.mu / nrm) * (X.T @ e)
+        if self.mu:
+            X = self._regressors(n0, len(x), self.d0)
+            nrm = float(np.mean(np.einsum("ij,ij->i", X, X)))
+            if nrm > 1e-3 * self.L:
+                self.w += (self.mu / nrm) * (X.T @ e)
         return e

@@ -66,11 +66,17 @@ class AdaptiveRtpHold:
     def note(self, arrival: float, timestamp: int, ssrc: int) -> int:
         """Record one received packet; returns the current hold in samples."""
         arrival = float(arrival)
+        if ssrc == self._ssrc and not (self.hold or self._needs):           # in order, and never was anything else
+            step = (int(timestamp) - self._newest) & 0xFFFFFFFF
+            if 0 < step < 0x80000000:
+                self._newest += step
+                self._recent.append((self._newest, arrival))
+                return 0
         if ssrc != self._ssrc:
             self._ssrc, self._newest = ssrc, None
             self._recent.clear()
         ts = self._unwrap(timestamp)
-        if any(t == ts for t, _ in self._recent):
+        if self._newest is not None and ts <= self._newest and any(t == ts for t, _ in self._recent):
             self.duplicates += 1                           # a copy of a packet already here: no new evidence
             return self.hold
         if self._newest is not None and ts < self._newest:

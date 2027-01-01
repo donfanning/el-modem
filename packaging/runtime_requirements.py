@@ -13,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 
+ELF_MACHINE = {'linux-x86_64': 62, 'linux-arm64': 183}
 TARGET_CPU = {'macos-x86_64': 0x1000007, 'macos-arm64': 0x100000C}
 
 
@@ -115,7 +116,7 @@ def needed_versions(text):
 def floor(records, target):
     candidates = []
     for row in records:
-        if target == 'linux-x86_64':
+        if target in ELF_MACHINE:
             candidates.extend((tuple(map(int, name[6:].split('.'))), row['name'])
                               for name in row.get('version_requirements', [])
                               if re.fullmatch(r'GLIBC_\d+(?:\.\d+)+', name))
@@ -171,7 +172,7 @@ def inspect(executable, target):
                 raise ValueError('unknown bootloader format')
             records.append(row)
     first = records[0]
-    correct = (first['format'] == 'ELF' and first.get('machine') == 62 if target == 'linux-x86_64'
+    correct = (first['format'] == 'ELF' and first.get('machine') == ELF_MACHINE[target] if target in ELF_MACHINE
                else first['format'] == 'PE' and first.get('machine') == 0x8664 if target == 'windows-x86_64'
                else first['format'] == 'Mach-O' and
                     any(section['cpu'] == TARGET_CPU[target] for section in first.get('macho', [])))
@@ -181,7 +182,7 @@ def inspect(executable, target):
     architecture_mismatches = []
     for row in records:
         matches = (row['format'] == expected_format and
-                   (row.get('machine') == 62 if target.startswith('linux') else
+                   (row.get('machine') == ELF_MACHINE[target] if target in ELF_MACHINE else
                     row.get('machine') == 0x8664 if target.startswith('windows') else
                     any(section['cpu'] == TARGET_CPU[target] for section in row.get('macho', []))))
         if not matches:
@@ -200,7 +201,7 @@ def inspect(executable, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
-    parser.add_argument('--target', required=True, choices=('linux-x86_64', 'windows-x86_64', *TARGET_CPU))
+    parser.add_argument('--target', required=True, choices=(*ELF_MACHINE, 'windows-x86_64', *TARGET_CPU))
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     result = inspect(args.executable, args.target)

@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 
 import v34_tx
+from v34_negotiation import rates_at
 
 NOMINAL = (2400, 2743, 2800, 3000, 3200, 3429)
 # Gap between the probe SNR and what V.34 (16-state trellis) actually carries. Calibrated on a live call: a
@@ -28,25 +29,36 @@ def _bits(snr_db: float, gap: float = GAP_DB) -> float:
     return math.log2(1 + 10 ** ((snr_db - gap) / 10))
 
 
-def project(probe: dict | None, allowed=None) -> list[dict]:
+def project(probe: dict | None, allowed=None, equalizer: bool = True) -> list[dict]:
+    """What the line carries at each symbol rate (_measured), as INFO1c says it: 0, unusable, where that is less than the
+    slowest rate there is (4800 bit/s at all but 2400 baud)."""
+    return [dict(b, max_rate=b["max_rate"] if b["max_rate"] >= rates_at(s)[0] else 0)
+            for b, s in zip(_measured(probe, allowed, equalizer), (v34_tx.SYMBOL_RATES[i] for i in range(len(NOMINAL))))]
+
+
+def _measured(probe: dict | None, allowed=None, equalizer: bool = True) -> list[dict]:
     """INFO1c-style blocks for the six symbol rates: {"hi_carrier", "preemph", "max_rate"} (max_rate in units of
     2400 bit/s, 0 = unusable). ``allowed``: nominal symbol rates this modem may use (None = all).
 
     The tone figure SNR_LE assumes an ideal (infinitely long) linear equalizer. Where the probe also carries the
     line's complex response, each candidate is further capped by what our own phase-3 trainer reaches on that line
     (equalized_cap): on a dispersive line (V.56bis 7a/8a: AD-9 + EDD-3) the band edges 3429 baud needs leave a
-    finite equalizer at mse 0.05-0.06 while 2800 baud reads 0.013, which the tone figure ranks about equal."""
+    finite equalizer at mse 0.05-0.06 while 2800 baud reads 0.013, which the tone figure ranks about equal.
+    ``equalizer`` False leaves that out: the tones alone, at once. "ready" caps where the prediction is there already
+    and starts none."""
     tones = (probe or {}).get("tone_snr_db")
-    eq_cap = equalized_cap(probe)
+    eq_cap = (ready_cap(probe) if equalizer == "ready" else equalized_cap(probe) if equalizer
+              else lambda baud, fc: (0, 0.0))
     blocks = []
     for i, nom in enumerate(NOMINAL):
         s = v34_tx.SYMBOL_RATES[i]
+        most = rates_at(s)[-1]                  # Table 8: 33600 exists at 3429 baud only, 21600 is the most at 2400
         if allowed is not None and nom not in allowed:
             blocks.append({"hi_carrier": 1 if nom == 3429 else 0, "preemph": 0, "max_rate": 0})
             continue
         if not tones:                     # no per-tone analysis: the broadband SNR for every band, as before
             snr = (probe or {}).get("snr_db", 30.0)
-            rate = max(0, min(14, int(math.floor(_bits(snr, LEGACY_GAP_DB)) * nom / 2400)))
+            rate = max(0, min(most, int(math.floor(_bits(snr, LEGACY_GAP_DB)) * nom / 2400)))
             blocks.append({"hi_carrier": 1 if nom == 3429 else 0, "preemph": 0, "max_rate": rate})
             continue
         best = None
@@ -58,7 +70,7 @@ def project(probe: dict | None, allowed=None) -> list[dict]:
             lin = [10 ** (v / 10) for v in inside]
             snr_le = 1.0 / (sum(1.0 / (1.0 + x) for x in lin) / len(lin)) - 1.0
             bits = _bits(10 * math.log10(max(snr_le, 1e-6)))
-            rate = max(0, min(14, int(bits * s / 2400)))
+            rate = max(0, min(most, int(bits * s / 2400)))
             cap, mse = eq_cap(s, fc)
             if cap:
                 rate = min(rate, cap)
@@ -111,6 +123,20 @@ def equalized_cap(probe: dict | None):
     return cap
 
 
+def ready_cap(probe: dict | None):
+    """``equalized_cap`` from the predictions made so far, without making one: no cap where there is none yet, and
+    none at all while the widest band's is missing or says the line is not dispersive."""
+    cache = _EQ_CAP_CACHE.get((id((probe or {}).get("tone_response")), id((probe or {}).get("tone_snr_db"))), {})
+    widest = cache.get((round(v34_tx.SYMBOL_RATES[len(NOMINAL) - 1], 3), round(v34_tx.CARRIERS[NOMINAL[-1]][1], 3)))
+    if widest is None or widest <= TRN_FLOOR_NMSE:
+        return lambda baud, fc: (0, 0.0)
+
+    def cap(baud, fc):
+        mse = cache.get((round(baud, 3), round(fc, 3)))
+        return (0, 0.0) if mse is None else (rate_from_trn(mse, baud), mse)
+    return cap
+
+
 def choose(caller_blocks: list[dict], own_blocks: list[dict], allowed=None) -> int | None:
     """Answerer's choice of one symbol rate for both directions: the highest rate both directions can carry
     (caller_blocks from INFO1c: what the caller can receive; own_blocks: what we can receive), ties to the
@@ -132,7 +158,7 @@ def receive_cap(probe: dict | None, symbol_rate_index: int, allowed=None) -> int
     """What this modem can receive at the chosen symbol rate, in units of 2400 bit/s (0 = no estimate)."""
     if not (probe or {}).get("tone_snr_db"):
         return 0
-    return project(probe, allowed)[symbol_rate_index]["max_rate"]
+    return _measured(probe, allowed)[symbol_rate_index]["max_rate"]
 
 
 def cap_mp(local_mp: dict, role: str, units: int) -> dict:
@@ -316,6 +342,12 @@ def project_steps(probe: dict | None, allowed=None):
 
     A checkpoint's blocks advertise only symbol rates whose carrier predictions
     have completed. Missing slots are zero, not guessed from a policy default.
+    Before the first symbol rate of the plan is complete, for a computer too slow
+    for that, they have what the probe's tones say of every rate, capped where a
+    prediction is ready: more than nothing, which ends the call. The widest
+    band's prediction, the first one, completes 3429 baud, but that rate does
+    not go out alone: not every modem has it, and 2400 baud, which every modem
+    has, is the plan's first.
     The synchronous project() remains unchanged for existing callers.
     """
     if not (probe or {}).get('tone_response') or not (probe or {}).get('tone_snr_db'):
@@ -344,9 +376,12 @@ def project_steps(probe: dict | None, allowed=None):
             for fc in v34_tx.CARRIERS[nominal]:
                 if sum(fc-baud/2 <= float(f) <= fc+baud/2 for f in tones) >= MIN_TONES:
                     pairs.add((round(baud,3),round(fc,3)))
-    yield dict(step='projection-plan',prediction_count=sum(pair not in cache for pair in pairs))
+    yield dict(step='projection-plan',prediction_count=sum(pair not in cache for pair in pairs),
+               blocks=project(probe,allowed,equalizer=False))
 
-    def prediction(baud, fc):
+    def prediction(baud, fc, known=None):
+        """``known``: what a new prediction's last step says besides, worked out with the result in the cache. A
+        checkpoint that is a step of its own comes a packet later on a slow computer, or after the deadline."""
         pair = (round(baud, 3), round(fc, 3))
         if pair not in cache:
             yield dict(step='prediction-start',prediction_started=True)
@@ -354,24 +389,36 @@ def project_steps(probe: dict | None, allowed=None):
                 probe, baud, fc, 'call', span=v34_rx.phase4_equalizer_span(),
                 reference_cache=reference_cache)
             cache[pair] = None if got is None else got[0]
-            yield dict(step='prediction-finished',prediction_finished=True)
+            event = dict(step='prediction-finished',prediction_finished=True)
+            event.update(known() if known else {})
+            yield event
         return cache[pair]
 
-    floor = yield from prediction(widest, v34_tx.CARRIERS[NOMINAL[-1]][1])
+    def carriers(i):
+        baud = v34_tx.SYMBOL_RATES[i]
+        return [fc for fc in v34_tx.CARRIERS[NOMINAL[i]] if sum(fc-baud/2 <= float(f) <= fc+baud/2 for f in tones) >= MIN_TONES]
+
+    def tried():
+        """The allowed symbol rates all of whose carriers have been predicted."""
+        return [nominal for i, nominal in enumerate(NOMINAL) if (allowed is None or nominal in allowed) and all(
+            (round(v34_tx.SYMBOL_RATES[i], 3), round(fc, 3)) in cache for fc in carriers(i))]
+
+    def widest_known():
+        # A dispersive line: the tones promise more than our equalizer reaches, and of that the widest band is known.
+        mse = cache[(round(widest, 3), round(v34_tx.CARRIERS[NOMINAL[-1]][1], 3))]
+        return {} if mse is None or mse <= TRN_FLOOR_NMSE else dict(
+            step='projection-widest', blocks=project(probe, allowed, equalizer='ready'))
+
+    floor = yield from prediction(widest, v34_tx.CARRIERS[NOMINAL[-1]][1], widest_known)
     if floor is None or floor <= TRN_FLOOR_NMSE:
         return project(probe, allowed)
-    completed = []
     for i, nominal in enumerate(NOMINAL):
         if allowed is not None and nominal not in allowed:
             continue
-        baud = v34_tx.SYMBOL_RATES[i]
-        for hi in (0, 1):
-            fc = v34_tx.CARRIERS[nominal][hi]
-            if sum(fc-baud/2 <= float(f) <= fc+baud/2 for f in tones) >= MIN_TONES:
-                yield from prediction(baud, fc)
-        completed.append(nominal)
-        # Widest and every enabled slot in completed are cached: project
-        # cannot start an unfinished prediction while making this checkpoint.
-        blocks = project(probe, completed)
-        yield dict(step='projection-complete-rate', nominal=nominal, blocks=blocks)
+        for fc in carriers(i):
+            # Widest and every slot of a tried rate are cached: project
+            # cannot start an unfinished prediction while making a checkpoint.
+            yield from prediction(v34_tx.SYMBOL_RATES[i], fc,
+                                  lambda: dict(blocks=project(probe, tried())) if nominal in tried() else {})
+        yield dict(step='projection-complete-rate', nominal=nominal, blocks=project(probe, tried()))
     return project(probe, allowed)

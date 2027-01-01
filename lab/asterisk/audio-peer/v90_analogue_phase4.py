@@ -65,6 +65,8 @@ def qam_symbols(decisions: Iterable[tuple[int, int]],
 
 
 
+SCR_BEFORE_CP = 0.4      # seconds of SCR we send after R-bar-i while there is no MP (at most 4 s, 9.4.2.2)
+
 # Rd / R-bar-d frame counts (8.6.4, 9.6): frames of R that arm detection, and R-bar-d's length (24T).
 RD_ARM_FRAMES = 8
 RBAR_FRAMES = 4
@@ -154,7 +156,8 @@ class V90AnaloguePhase4Controller:
     def __init__(self, *, cpt_fields: dict, cp_fields: dict, law: str,
                  constellation: int, baud: float, carrier: float,
                  capture_data_bits: bool = False, lapm_detect: bool = True,
-                 data_fault_hold_frames: int = 0):
+                 data_fault_hold_frames: int = 0,
+                 renegotiation_constellation: int | None = None):
         self.law = str(law).lower()
         self.lapm_detect = bool(lapm_detect)
         if (isinstance(data_fault_hold_frames, bool)
@@ -221,6 +224,7 @@ class V90AnaloguePhase4Controller:
             raise ValueError("caller CP frames must use the negotiated G.711 law")
 
         self.constellation = int(constellation)
+        self.renegotiation_constellation = int(renegotiation_constellation or constellation)   # Jd, bit 48
         self.baud = float(baud)
         self.carrier = float(carrier)
         self.capture_data_bits = bool(capture_data_bits)
@@ -238,7 +242,9 @@ class V90AnaloguePhase4Controller:
         # descrambler and the sign memory refill, and B1d frames an erasure
         # in Ed may have hidden (so B1d can end early, on its content).
         self._b1d_resync_frames = 0
-        self._b1d_slack_frames = 0
+        self._b1d_slack_frames = 0              # how many frames sooner than we count B1d may end
+        self._maybe_b1d_frames = 0              # frames in WAIT_ED since the last one known not to be B1d
+        self._ed_run_lost = 0                   # erased frames counted into the zero run
         self._ed_probe = None
         self._ed_probe_bits = 0
         self._ed_probe_ones = 0
@@ -253,6 +259,9 @@ class V90AnaloguePhase4Controller:
         self._ri_alignment_phase: int | None = None
         self._trn2d_start: bytes | None = None
         self._awaiting_trn2d = True
+        self._scr_symbols = 0                   # SCR sent between CPt and CP
+        self._mp_phase: int | None = None       # frames since the accepted MP-prime began, to tell where Ed can be
+        self._mp_period = 1
         # Ed is recognized as a consecutive zero-frame run under CPt. After
         # the run, keep one CP-decoded boundary frame as receiver history:
         # the GPC descrambler is self-synchronizing, so a boundary frame that
@@ -356,6 +365,7 @@ class V90AnaloguePhase4Controller:
         self._mp = None
         self._ed_zero_run = self._ed_wait_frames = 0
         self._b1d_frames_seen = self._b1d_slack_frames = self._b1d_resync_frames = 0
+        self._maybe_b1d_frames = self._ed_run_lost = 0
         self._data_fault_run = 0
         self._fault_window.clear()
         self._fault_window_sum = 0
@@ -363,6 +373,7 @@ class V90AnaloguePhase4Controller:
         if not initiated:
             # Responding (9.6.2.2): S and S-bar, then CP from a fresh encoder. When we initiated (9.6.2.1) those are
             # already on the line and CP simply continues.
+            self.constellation = self.renegotiation_constellation
             self._encoder = V90AnaloguePhase4Encoder(self.constellation)
             self.reneg_tx_symbols = list(v34_tx.s_signal(128)) + list(v34_tx.s_signal(16, bar=True))
         self._upstream_b1_started = False
@@ -404,6 +415,7 @@ class V90AnaloguePhase4Controller:
         self.local_upstream_cap = cap if self.local_upstream_cap is None else min(cap, self.local_upstream_cap)
         self._initiating = True
         self._initiate_frames = 0
+        self.constellation = self.renegotiation_constellation
         self._encoder = V90AnaloguePhase4Encoder(self.constellation)
         self.reneg_tx_symbols = list(v34_tx.s_signal(128)) + list(v34_tx.s_signal(16, bar=True))
         self.events.append(("v90-rate-renegotiation-initiated", {
@@ -418,9 +430,15 @@ class V90AnaloguePhase4Controller:
         return self._encoder.encode_bits(self.cp_bits)
 
     def repeat_cpt(self) -> list[tuple[int, int]]:
-        """Continue CPt while waiting for the answerer's MP response."""
-        if self.renegotiating and self._started and self.state == self.WAIT_MP:
-            return self._encoder.encode_bits(self.cp_bits)       # 9.6.2.1.3: CP, not CPt, in a renegotiation
+        """What goes out while we wait for the answerer's MP: CPt up to R-bar-i, then SCR and CP."""
+        if self._started and self.state == self.WAIT_MP and (self.renegotiating or not self._awaiting_trn2d):
+            # 9.4.2.2, 9.4.2.3: R-bar-i means that CPt has arrived. CP doesn't wait for MP: a Cisco MICA asks for a
+            # retrain when none has come 1.2 s into TRN2d. But our own answerers up to 1.2.0 give up on a CP that
+            # comes before their first MP, 0.26 s into it, so SCR goes first. A renegotiation (9.6.2.1.3) has CP only.
+            if not self.renegotiating and self._scr_symbols < SCR_BEFORE_CP * self.baud:
+                self._scr_symbols += 32
+                return self._encoder.encode_bits([1] * (32 * (4 if self.constellation == 16 else 2)))
+            return self._encoder.encode_bits(self.cp_bits)
         if not self._started or self.state != self.WAIT_MP:
             raise RuntimeError("caller CPt can repeat only while waiting for MP")
         return self._encoder.encode_bits(self.cpt_bits)
@@ -508,12 +526,19 @@ class V90AnaloguePhase4Controller:
             new_codewords = b""
         self._downstream_pending.extend(new_codewords)
         output: list[tuple[int, int]] = []
+        if self.state == self.DATA:
+            try:
+                self._frames_of_data()
+            except (ValueError, RuntimeError, BufferError) as exc:
+                return self._fail(f"{type(exc).__name__}: {exc}", output)
         while len(self._downstream_pending) >= 6:
             frame = bytes(self._downstream_pending[:6])
             del self._downstream_pending[:6]
             if self.state in (self.DATA, self.WAIT_MP, self.WAIT_MP_PRIME) and self._follow_frame_slip(frame):
                 continue
             try:
+                if self.state == self.WAIT_ED and self._mp_phase is not None:
+                    self._mp_phase += 1                         # the frames since MP-prime began, with this one
                 if self.state == self.WAIT_ED and self._ed_probe is not None:
                     if self._probe_b1d_after_erasure(frame, output):
                         continue
@@ -525,7 +550,8 @@ class V90AnaloguePhase4Controller:
                             output)
                     candidate = None
                     candidate_bits: list[int] = []
-                    if self._ed_zero_run >= 2:
+                    ed = self._ed_in_run(None if self._mp_phase is None else self._mp_phase - 1)
+                    if ed:
                         # CPt can also map the first B1d frame to all zeroes.
                         # Probe with a fresh CP decoder before asking CPt to
                         # decode a possible B1d frame using the wrong mapper.
@@ -553,7 +579,7 @@ class V90AnaloguePhase4Controller:
                     try:
                         bits = self._receiver.decode_codewords(frame)
                     except ValueError as exc:
-                        if self._ed_zero_run >= 2:
+                        if ed:
                             if candidate is None:
                                 candidate = V90DigitalPhase4Receiver(
                                     self.cp_profile, self.law)
@@ -576,14 +602,16 @@ class V90AnaloguePhase4Controller:
                                     "reason": "CPt rejected boundary frame",
                                 }))
                             continue
+                        if self._zeros_were_not_ed(frame, output):
+                            continue
                         raise
                     if not any(bits):
                         self._ed_zero_run += 1
                         continue
-                    if self._ed_zero_run < 2:
+                    if not ed:
                         # Nonzero mapper frames can occur while MP′/CP′ is
                         # still in flight. Ed must be a consecutive run.
-                        self._ed_zero_run = 0
+                        self._zeros_were_not_ed(frame, output)
                         continue
                     if candidate is None:
                         # This frame was valid under CPt but not CP. It marks
@@ -710,6 +738,7 @@ class V90AnaloguePhase4Controller:
                             self.events.append(("b1d-qualified", {
                                 "frames": self._b1d_frames_seen, "frame_bits": len(bits),
                                 "ended_on_content": True}))
+                            self._data_frames += 1
                             if self.capture_data_bits:
                                 self._data_bits.extend(bits)
                             if self.lapm is not None:
@@ -746,6 +775,65 @@ class V90AnaloguePhase4Controller:
                 return self._fail(f"{type(exc).__name__}: {exc}", output)
         return output
 
+    def _frames_of_data(self) -> None:
+        """The whole frames that wait, in one step, where there is nothing in them but data: nearly every packet of a
+        call. It does what the loop in ``feed_downstream`` does one by one, and leaves to that a packet in which there
+        may be a signal, a fault or a moved boundary."""
+        pending, slip, receiver, lapm = self._downstream_pending, self._frame_slip, self._receiver, self.lapm
+        whole, window = bytes(pending[:len(pending) // 6 * 6]), SUSTAINED_FAULT_WINDOWS * self.data_fault_hold_frames
+        if (not whole or self.renegotiating or self._initiating or self._rd_armed or self._r_pattern is not None
+                or self._data_fault_run or not window or self._fault_window_sum > SUSTAINED_FAULT_FRACTION * window
+                or self.capture_data_bits or slip is None or self._frame_slip_for is not True
+                or slip.waiting is not None or lapm is None or lapm.v42_mode != "lapm"
+                or type(receiver) is not V90DigitalPhase4Receiver or any(peak in whole for peak in receiver.peaks())):
+            return
+        decoded = receiver.look_ahead(whole)
+        if decoded is None or not slip.clean(decoded[0]):
+            return
+        del pending[:len(whole)]
+        bits = receiver.take(decoded)
+        slip.feed(whole)
+        count, faults = len(whole) // 6, self._fault_window
+        self._data_frames += count
+        if self._fault_window_sum:
+            for _ in range(count):
+                self._note_data_frame_fault(0)
+        elif len(faults) < window:                          # a full one holds nothing but these
+            faults.extend([0] * min(window - len(faults), count))
+        size = len(bits) // count
+        lapm.feed_line_groups(bits, range(size, len(bits) + 1, size))
+        if self._peer_not_hearing_us():
+            self._lapm_expiries_at_step = self.lapm._v42.stats.get("t401_expiries", 0)
+            self.initiate_renegotiation("the peer idles in V.42 flags but has answered none of our frames")
+
+    def _ed_in_run(self, end: int | None) -> bool:
+        """True if the zero frames just read hold Ed. ``end``: whole frames since MP-prime began, or None if unknown.
+
+        Ed is two frames of zeros where the next MP-prime would begin. MP type 1 with no precoding holds 97 zero
+        bits, which are several zero frames of its own (a Cisco MICA's), so a run counts only with both frames there.
+        """
+        if self._ed_zero_run < 2 or end is None:
+            return self._ed_zero_run >= 2
+        return self._after_ed(end) <= end
+
+    def _after_ed(self, end: int) -> int:
+        """Where B1d begins, if Ed is the first one that fits into the zero run up to ``end``."""
+        return -(-(end - self._ed_zero_run) // self._mp_period) * self._mp_period + 2
+
+    def _zeros_were_not_ed(self, frame: bytes, output) -> bool:
+        """The zero run ended within an MP-prime, by our count. Should that count ever be wrong, B1d itself still
+        tells us: look for it from here on. False if there was no such run."""
+        run, self._ed_zero_run = self._ed_zero_run, 0
+        if run >= 2 and self._ed_probe is None:
+            self._start_ed_probe()
+            self._maybe_b1d_frames = 0
+            self._feed_ed_probe(frame, output)
+        return run >= 2
+
+    def _start_ed_probe(self) -> None:
+        self._ed_probe = V90DigitalPhase4Receiver(self.cp_profile, self.law)
+        self._ed_probe_bits = self._ed_probe_ones = 0
+
     def _probe_b1d_after_erasure(self, frame: bytes, output) -> bool:
         """After an erasure in Ed: latch Ed late if this frame completes two B1d frames.
 
@@ -753,11 +841,25 @@ class V90AnaloguePhase4Controller:
         CPt while the probe runs, which would otherwise end the call); False to
         let the ordinary CPt Ed logic see it.
         """
+        if self._feed_ed_probe(frame, output):
+            return True
+        try:
+            copy.deepcopy(self._receiver).decode_codewords(frame)
+        except ValueError:
+            self._ed_wait_frames += 1
+            if self._ed_wait_frames > self._ed_wait_limit_frames:
+                self._fail("timed out waiting for V.90 ED after MP-prime", output)
+            return True                                 # the CPt mapper can't read B1d: the probe decides
+        return False
+
+    def _feed_ed_probe(self, frame: bytes, output) -> bool:
+        """Read one frame as B1d; True if it is the second in a row, which latches Ed late."""
+        self._maybe_b1d_frames += 1
         try:
             bits = self._ed_probe.decode_codewords(frame)
         except ValueError:
-            self._ed_probe = V90DigitalPhase4Receiver(self.cp_profile, self.law)
-            self._ed_probe_bits = self._ed_probe_ones = 0
+            self._start_ed_probe()
+            self._maybe_b1d_frames = 0
             bits = None
         if bits is not None:
             settled = bits[max(0, 24 - self._ed_probe_bits):]
@@ -766,20 +868,17 @@ class V90AnaloguePhase4Controller:
                 self._ed_probe_ones += 1
             else:
                 self._ed_probe_ones = 0
+                if settled:
+                    # Not B1d, unless it is where B1d begins: the descrambler still holds what came before.
+                    self._maybe_b1d_frames = -(-23 // len(bits))
             if self._ed_probe_ones >= 2:
                 receiver, self._ed_probe = self._ed_probe, None
                 self._latch_ed(receiver, output)
+                self._b1d_slack_frames = self._maybe_b1d_frames - 2
                 self._b1d_frames_seen = 2
                 self._b1d_resync_frames = 0
                 self.events.append(("ed-latched-after-erasure", {"slack_frames": self._b1d_slack_frames}))
                 return True
-        try:
-            copy.deepcopy(self._receiver).decode_codewords(frame)
-        except ValueError:
-            self._ed_wait_frames += 1
-            if self._ed_wait_frames > self._ed_wait_limit_frames:
-                self._fail("timed out waiting for V.90 ED after MP-prime", output)
-            return True                                 # the CPt mapper can't read B1d: the probe decides
         return False
 
     def _decode_b1d_frame(self, frame: bytes) -> list[int]:
@@ -856,6 +955,7 @@ class V90AnaloguePhase4Controller:
         del self._downstream_pending[:here]
         self._erasure_discard = move - here
         self._receiver.discard_frame()
+        self._mp_phase = None
         if not data:
             self._scanner = V90MpScanner()
         self._mp_fault_run = self._data_fault_run = 0
@@ -916,6 +1016,8 @@ class V90AnaloguePhase4Controller:
         offset = (len(self._downstream_pending) - self._erasure_discard) % 6
         touched = offset + count
         frames = -(-touched // 6)
+        # The frame an earlier erasure ended in was counted then.
+        lost = touched_frames = frames - (1 if self._erasure_discard else 0)
         self._downstream_pending.clear()
         self._erasure_discard = frames * 6 - touched
         self._scanner = V90MpScanner()
@@ -924,23 +1026,31 @@ class V90AnaloguePhase4Controller:
         frame_bits = max(1, round(float(self.cp_profile["rate"]) * 6 / 8000))
         resync = -(-24 // frame_bits) + 1           # GPC span + the frame's sign memory
         if self.state == self.WAIT_ED:
-            # Ed is a run of zero frames. Count erased frames into a run that
-            # has begun, and allow B1d to end early by that many frames.
+            # Once both frames of Ed are in, the erased ones belong to B1d. A
+            # shorter run, or zeros within an MP-prime, ends here: its next
+            # frames may be anything. B1d may end early by the erased frames.
             # Ed is only two frames, so a 20 ms gap usually hides all of it. Run
             # a fresh CP decoder beside CPt; two consecutive all-ones frames past
             # its descrambler span are B1d (see _probe_b1d_after_erasure).
-            if self._ed_zero_run >= 1:
-                self._ed_zero_run += frames
-            self._ed_wait_frames += frames
-            self._b1d_slack_frames += frames
+            in_ed = self._mp_phase is not None and self._ed_in_run(self._mp_phase)
+            # Only an Ed that was read tells where B1d began, give or take a frame. Anywhere else the leeway stays the
+            # larger one: too much lets a damaged frame of B1d pass for data, too little ends a good call.
+            b1d = self._after_ed(self._mp_phase) - 1 if in_ed else 0
+            self._ed_zero_run = self._ed_zero_run + lost if in_ed else 0
+            self._ed_run_lost = self._ed_run_lost + lost if in_ed else 0
+            self._ed_wait_frames += lost
+            if self._mp_phase is not None:
+                self._mp_phase += lost
+            self._maybe_b1d_frames = self._mp_phase - b1d if in_ed else self._maybe_b1d_frames + lost
             self._b1d_resync_frames = max(self._b1d_resync_frames, resync)
-            self._ed_probe = V90DigitalPhase4Receiver(self.cp_profile, self.law)
-            self._ed_probe_bits = self._ed_probe_ones = 0
+            self._start_ed_probe()
         elif self.state == self.WAIT_B1D:
             # B1d's 48 frames are counted, so the erased ones still count; a gap
             # past its end leaves the next frame as data, with the descrambler
             # refilling (LAPM's FCS rejects those few bits).
-            self._b1d_frames_seen += frames
+            in_b1d = min(lost, 48 - self._b1d_frames_seen)
+            self._b1d_frames_seen += in_b1d
+            lost -= in_b1d                                      # the rest is data
             self._b1d_resync_frames = max(self._b1d_resync_frames, resync)
             if self._b1d_frames_seen >= 48:
                 self._b1d_frames_seen = 48
@@ -950,10 +1060,10 @@ class V90AnaloguePhase4Controller:
             # Data: the frames are simply lost. The GPC descrambler refills within 23 bits and
             # LAPM rejects and retransmits what the gap touched (2026-11-22: four short gaps
             # ended a clean 56k LAPM link to a Patton 3120 after 36 s).
-            self._data_frames += frames
-            self.data_erased_frames = getattr(self, "data_erased_frames", 0) + frames
+            self._data_frames += lost
+            self.data_erased_frames = getattr(self, "data_erased_frames", 0) + lost
         self.concealed_codewords += count
-        self.events.append(("downstream-erasure", {"codewords": count, "frames": frames,
+        self.events.append(("downstream-erasure", {"codewords": count, "frames": touched_frames,
                                                    "state": self.state}))
         return True
 
@@ -962,6 +1072,10 @@ class V90AnaloguePhase4Controller:
         return qam_symbols(self.feed_downstream(codewords), self.constellation)
 
     def _accept_mp(self, message: dict) -> list[tuple[int, int]]:
+        if self.state == self.WAIT_MP and message.get("ack") == 1 and not self._awaiting_trn2d:
+            # Our CP was there before we had read an MP, so this is the first we get, already acknowledged.
+            first = self._accept_mp({**message, "ack": 0})
+            return first if self.state == self.FAILED else first + self._accept_mp(message)
         if self.state == self.WAIT_MP:
             if message.get("ack") != 0:
                 raise ValueError("expected unacknowledged V.90 MP")
@@ -985,12 +1099,12 @@ class V90AnaloguePhase4Controller:
                 self.upstream_profile)
             if self.renegotiating and self.lapm is not None:
                 # V.42 outlives a rate renegotiation: keep the link, retime it for the new upstream rate.
-                self.lapm.set_v42_rate(int(self.upstream_profile.rate))
+                self.lapm.resume(int(self.upstream_profile.rate))
                 self.upstream_transmitter = None
             elif self.carried_lapm is not None:
                 # A retrain from data: V.42 survives it (9.5); retime the link for the new upstream rate.
                 self.lapm, self.carried_lapm = self.carried_lapm, None
-                self.lapm.set_v42_rate(int(self.upstream_profile.rate))
+                self.lapm.resume(int(self.upstream_profile.rate))
                 self.events.append(("lapm-carried-across-retrain", {"rate": int(self.upstream_profile.rate)}))
             else:
                 self.lapm = V90LapmLink(
@@ -1024,6 +1138,13 @@ class V90AnaloguePhase4Controller:
         self.state = self.WAIT_ED
         self._ed_zero_run = 0
         self._ed_wait_frames = 0
+        # Where the next MP-prime would begin, for _ed_in_run.
+        frame_bits = round(float(self.cpt_profile["rate"]) * 6 / 8000)
+        start = message.get("start_bit")
+        self._mp_phase = None
+        if isinstance(start, int) and start % frame_bits == 0 and message.get("frame_bits"):
+            self._mp_phase = (self._scanner.bits_seen - start) // frame_bits
+            self._mp_period = -(-int(message["frame_bits"]) // frame_bits)
         self.events.append(("mp-prime-accepted", dict(message)))
         self.events.append(("cp-prime-sent", self.cp_profile))
         return symbols
@@ -1032,6 +1153,8 @@ class V90AnaloguePhase4Controller:
         """Latch Ed and send E at the detected CPt-to-CP boundary."""
         self._receiver = receiver
         self.state = self.WAIT_B1D
+        self._b1d_slack_frames = self._ed_run_lost
+        self._ed_probe = None
         self.events.append(("ed-accepted", None))
         # Acknowledge Ed before the caller's upstream B1 starts.
         output.extend(self._encoder.encode_bits([1] * 20))
@@ -1202,13 +1325,15 @@ class V90AnaloguePhase4MediaTx:
 
     def __init__(self, controller: V90AnaloguePhase4Controller, *,
                  baud: float, carrier: float, rms: float,
-                 preemphasis=None, span: int = 8):
+                 preemphasis=None, span: int = 8, qam: v34_tx.StreamQam | None = None):
         if not isinstance(controller, V90AnaloguePhase4Controller):
             raise TypeError("Phase 4 media transmitter requires its caller controller")
         self.controller = controller
-        self.qam = v34_tx.StreamQam(baud, carrier, rms, span=span)
+        # ``qam`` is the one that still has phase 3's last S and S-bar to send: CPt then follows them directly.
+        self.qam = qam or v34_tx.StreamQam(baud, carrier, rms, span=span)
         self.qam.set_constellation(controller.constellation)
-        self.qam.preemphasis = preemphasis
+        if qam is None:
+            self.qam.preemphasis = preemphasis
         self._started = False
         self.upstream_b1_symbols: list[complex] | None = None
         self._e_events_used = 0          # "e-sent" events already answered with upstream B1 (one per renegotiation)
@@ -1255,7 +1380,7 @@ class V90AnaloguePhase4MediaTx:
     def read_pcm(self, sample_count: int):
         if not self._started:
             raise RuntimeError("caller Phase 4 media transmitter has not started")
-        # CPt repeats until MP; CP repeats until MP′; CP′ repeats until Ed.
+        # CPt repeats until R-bar-i; SCR and CP until MP′; CP′ repeats until Ed.
         # Keep the pulse shaper fed
         # far enough ahead for this read, including its lookahead span, while
         # preserving one continuous QAM timeline.

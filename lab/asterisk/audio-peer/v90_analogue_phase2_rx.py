@@ -394,8 +394,8 @@ class V90AnaloguePhase2Adapter:
         if rx_at < 0 or tx_now < 0:
             raise ValueError("sample positions must be nonnegative")
         x = np.asarray(samples, dtype=float).reshape(-1)
-        if not len(x):
-            return []
+        if not len(x) or self.controller.done and not self._pending_early_tones:
+            return []                                       # Phase 2 is over, and another begins with a new adapter
         state = self.controller.state
         if state in (self.controller.WAIT_INFO0D,
                      self.controller.WAIT_TONE_B,

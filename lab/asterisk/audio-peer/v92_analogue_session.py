@@ -101,6 +101,12 @@ class DownstreamMarkFill:
         out: list[int] = []
         removed = exact = candidates = 0
         limit = fb + self.SLACK
+        if type(bits) is bytes and not self._passing and self._ones < fb:
+            line = b"\1" * self._ones + bits
+            if b"\1" * fb not in line:                      # no run is long enough to be one
+                sent = line.rstrip(b"\1")
+                self._ones = len(line) - len(sent)
+                return sent, 0, 0, 0
         for bit in bits:
             if bit:
                 if self._passing:
@@ -134,7 +140,8 @@ class DownstreamMarkFill:
             del self.epochs[:-16]                                     # bounded
         self._fb = fb
         epoch = self.epochs[-1]
-        bits = list(bits)
+        if type(bits) is not bytes:
+            bits = list(bits)
         epoch["bits"] += len(bits)
         filtered, removed, exact, candidates = self._filter(bits, fb)
         epoch["exact_runs"] += exact
@@ -142,7 +149,7 @@ class DownstreamMarkFill:
         if self._armed and not self._deciding:
             self.removed += removed
             epoch["removed"] += removed
-            return out + filtered
+            return out + list(filtered) if out else filtered
         # Deciding (holding) or watching (passing raw): accumulate the arming evidence over a window.
         self._win_bits += len(bits)
         self._win_exact += exact
@@ -328,9 +335,9 @@ class V92AnalogueSession:
         codes = (v34_g711.encode(np.rint(x).astype(np.int32), self.law).astype(np.uint8) & 0xFF).tolist()
         # What arrives is the digital modem's codewords already decoded by the caller of ``feed``; re-encoding the
         # decoded value returns the same codeword.
-        self._down.extend(codes)
         self._rx_samples += len(codes)
         if not self._p4_rx_attached:
+            self._down.extend(codes)
             self._p3.feed(x)
             p3 = self._p3
             if (self.stage == "phase3" and p3._ri_seen and not p3._rbar_seen and not p3._nonzero_dil
@@ -395,9 +402,9 @@ class V92AnalogueSession:
         while len(self._tone_b_pending) >= block:
             seg = self._tone_b_pending[:block]
             self._tone_b_pending = self._tone_b_pending[block:]
-            power = float(np.mean(seg ** 2))
-            tone = 2.0 * abs(np.dot(seg, self._tone_b_ref)) ** 2 / block ** 2
-            if power >= self.TONE_B_MIN_RMS ** 2 and tone >= self.TONE_B_SHARE * power:
+            power = float(seg.dot(seg)) / block
+            if (power >= self.TONE_B_MIN_RMS ** 2
+                    and 2.0 * abs(self._tone_b_ref.dot(seg)) ** 2 / block ** 2 >= self.TONE_B_SHARE * power):
                 self._tone_b_run += 1
                 if self._tone_b_run >= self.TONE_B_BLOCKS:
                     return True
@@ -433,6 +440,7 @@ class V92AnalogueSession:
             return
         start = self._ri_flip + 24                    # TRN2d begins after R-bar-i
         self._p4.receive(bytes(self._down[start:]))
+        self._down.clear()
         self._p4_rx_attached = True
         self.stage = "phase4"
         self.events.append(("phase4-start", start))
@@ -986,7 +994,7 @@ class V92AnalogueSession:
                 # A physical retrain keeps the V.42 link (V.42 continues across it): resume the same LAPM state at the
                 # new rate instead of negotiating a fresh link mid-call.
                 self.lapm, self.inherited_lapm = inherited, None
-                self.lapm.set_v42_rate(rate)
+                self.lapm.resume(rate)
                 self.events.append(("v92-lapm-resumed-after-retrain", {"rate": rate}))
             else:
                 self.lapm = V90LapmLink(

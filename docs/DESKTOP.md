@@ -8,8 +8,8 @@ el-modem --modems 4
 el-modem --headless --modems 4
 ```
 
-Linux full serial support needs the [serial driver prerequisite](../packaging/serial/README.md). A new
-modem uses that driver if it is installed, and TCP if it is not; `el-modem setup` changes it later.
+For a real serial port with all signals on Linux, install the [Linux serial driver](../packaging/serial/README.md)
+(the package `el-modem-serial-dkms`, as `.deb` or `.rpm`). A new modem uses that driver if it is installed, and TCP if it is not; `el-modem setup` changes it later.
 On Windows TCP is the default. For a real COM port per modem, install the El-Modem Virtual COM
 Driver, `el-modem-driver-<version>-windows-x86_64-setup.exe`, from the same release; see
 [Windows driver](WINDOWS_DRIVER.md). With the driver installed, `el-modem setup` gives each modem a
@@ -20,6 +20,7 @@ an installed virtual COM pair and needs an explicit `--serial-device`; see the
 [com0com prerequisite](../packaging/com0com/README.md).
 For explicit alternatives, use `--serial-backend pty` or `--serial-backend tcp`
 when creating instances. These do not provide full hardware modem signals.
+`--serial-backend rfc2217` is a TCP port that does: [SERIAL.md](SERIAL.md).
 A saved modem keeps its interface: if the driver fails, that is reported rather than another one used silently.
 
 Configuration defaults to `$XDG_CONFIG_HOME/el-modem/config.json` (or
@@ -72,6 +73,12 @@ AT+CFG="sip.server","pbx.example"
 AT+CFG="dsp.eq_span","24"
 AT&W
 ```
+
+`dsp.compiled` (1) uses the compiled signal processing. A V.34 call then takes
+about a ninth of the processor time, calling with V.90 or V.92 about a third,
+answering V.92 about a fifth and answering V.90 about a seventh. Set it to 0 to
+compare a call with the Python path. It applies after a restart. The single-DCE CLI reads
+`EL_MODEM_COMPILED` from the environment instead.
 
 The first query lists supported names; the second reports values/application
 rules. `ATZ` reloads the saved profile and `AT&F` restores the factory profile.

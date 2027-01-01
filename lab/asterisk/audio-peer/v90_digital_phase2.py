@@ -164,7 +164,7 @@ def constrain_info1d_to_info0a(info1d_fields: dict,
         # A block without max_rate sets no local cap: offer the V.34 ceiling for its symbol rate. Sending 0 tells the
         # analogue modem no rate works there (SmartLink, 2026-11-18: "max V34 baud rate index = 0", then an invalid
         # baud rate 0 upstream).
-        block.setdefault("max_rate", V34_MAX_RATE_CODES[index])
+        block["max_rate"] = _existing_rate(int(block.get("max_rate", 14)), index)
         carrier = int(block.get("hi_carrier", 0))
         if index in (3, 4) and not supports(index, carrier):
             alternate = 1 - carrier
@@ -185,6 +185,15 @@ def constrain_info1d_to_info0a(info1d_fields: dict,
 V34_MAX_RATE_CODES = (9, 11, 11, 12, 13, 14)
 
 
+def _existing_rate(code: int, index: int) -> int:
+    """An INFO1 rate code as a rate of its symbol rate: at most the top one, and 0, "cannot be used", below the slowest
+    (4800 bit/s at all but 2400 baud)."""
+    from v34_negotiation import rates_at
+    from v34_tx import SYMBOL_RATES
+
+    return min(code, V34_MAX_RATE_CODES[index]) if code >= rates_at(SYMBOL_RATES[index])[0] else 0
+
+
 def project_info1d_rates_from_probe(info1d_fields: dict,
                                     probe_quality: dict | None) -> dict:
     """Limit configured INFO1d rate caps using measured L2 probe quality.
@@ -201,6 +210,8 @@ def project_info1d_rates_from_probe(info1d_fields: dict,
     """
     from copy import deepcopy
 
+    from v34_tx import CARRIERS, SYMBOL_RATES
+
     result = deepcopy(info1d_fields)
     if not probe_quality or "snr_db" not in probe_quality:
         return result
@@ -214,8 +225,6 @@ def project_info1d_rates_from_probe(info1d_fields: dict,
         raise ValueError("INFO1d requires six rate blocks")
     tone_snr = probe_quality.get("tone_snr_db_by_hz")
     if isinstance(tone_snr, dict) and tone_snr:
-        from v34_tx import CARRIERS, SYMBOL_RATES
-
         def rate_snr(baud: float, block: dict) -> float:
             carrier_index = int(block.get("hi_carrier", 0))
             carrier_set = CARRIERS.get(round(baud))
@@ -246,7 +255,8 @@ def project_info1d_rates_from_probe(info1d_fields: dict,
             math.log2(1.0 + 10.0 ** ((effective_snr - 7.8) / 10.0)))
         measured_limit = max(0, min(14, math.floor(
             bits_per_symbol * baud_rates[index] / 2400)))
-        block["max_rate"] = min(configured_cap, measured_limit)
+        projected = min(configured_cap, measured_limit)
+        block["max_rate"] = projected if _existing_rate(projected, index) else 0
         blocks[index] = block
     result["blocks"] = blocks
     return result

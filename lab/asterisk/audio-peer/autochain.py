@@ -12,7 +12,8 @@ from clocks counted since the call began:
 * Plain ANS (no AM): a legacy answerer, no V.8. With V.32 allowed, send AA at once (V.32 5.4.1: after at least 1 s
   of answer tone), which lets an automode answerer pick V.32 straight away; if it sends USB1 instead, it has chosen
   V.22bis and so do we. V8CHAIN_PLAIN_ANS_AA=0 restores waiting for AC.
-* AC (V.32) or USB1 (V.22bis) heard before any of that: that modulation.
+* AC (V.32) heard before any of that: V.32. USB1: an automode answerer may still prefer V.32, so AA first and V.22bis
+  if USB1 outlasts it (V.32 bis A.2.1.2).
 * Nothing at all: `patience` seconds from the far end's first sound, then the legacy fallback.
 
 Legacy answerers probe V.32 AC for two seconds after V.8 times out, then fall back to V.22 when it is allowed. While
@@ -89,6 +90,8 @@ class _LegacyUSB1:
     def __init__(self):
         self.pending = []
         self.votes = 0
+        self._first = 0                 # power of the run's first block, which USB1 need not fill
+        self._late = 0                  # samples of that block before USB1 began
 
     def feed(self, samples):
         self.pending.extend(samples)
@@ -102,6 +105,10 @@ class _LegacyUSB1:
             # offsets without admitting the distinct 2225 Hz signal.
             fraction = float(spectrum[449:452].sum()) / (800 * power + 1e-30)
             self.votes = self.votes + 1 if power / 1600 > 40 ** 2 and fraction > .8 else 0
+            if self.votes == 1:
+                self._first, self._late = power, 0
+            elif self.votes == 2:
+                self._late = int(1600 * max(0.0, 1 - self._first / power))
             if self.votes >= 2:
                 return True
         return False
@@ -112,8 +119,36 @@ class _LegacyUSB1:
         return self.votes >= 2
 
     def run_samples(self) -> int:
-        """Samples since the first block of the current USB1 run began (its onset is at least this far back)."""
-        return self.votes * 1600 + len(self.pending)
+        """Samples since the current USB1 run began."""
+        return self.votes * 1600 - self._late + len(self.pending)
+
+
+class _V22Scrambled:
+    """Two independent 200 ms blocks of an answerer's scrambled V.22 signal: 600 baud on 2400 Hz, no line in it.
+
+    An answerer goes from USB1 to this once it believes it heard a V.22 caller, and it does not go back to V.32 from
+    there. Our own AA (1800 Hz) may return as echo and is left out.
+    """
+    def __init__(self):
+        self.pending = []
+        self.votes = 0
+
+    def feed(self, samples) -> bool:
+        self.pending.extend(samples)
+        while len(self.pending) >= 1600:
+            x = np.asarray(self.pending[:1600], dtype=float)
+            del self.pending[:1600]
+            x -= x.mean()
+            spectrum = np.abs(np.fft.rfft(x * np.hanning(1600))) ** 2          # 5 Hz bins
+            spectrum[356:365] = 0
+            power = float(spectrum.sum())
+            band = spectrum[370:591]                                          # 1850-2950 Hz: 75 % roll-off
+            line = float(np.convolve(band, np.ones(5), "same").max())
+            loud = power * 2 / (1600 * 600) > 40 ** 2                         # Parseval, with the window's mean square
+            self.votes = self.votes + 1 if loud and band.sum() > .9 * power and line < .5 * power else 0
+            if self.votes >= 2:
+                return True
+        return False
 
 
 class _BellMark:
@@ -254,6 +289,8 @@ class V8Chain:
         from call_measurements import CallMeasurements  # noqa: PLC0415
         self.measurements = measurements if measurements is not None else CallMeasurements()
         self._engine_events_seen = 0
+        self._v8_done = None                            # the finished negotiation, until its CJ is known to have arrived
+        self._v8_done_bytes = bytearray()               # what the DTE gave the engine chosen by it
         self.kind = "v8"
         self._lock = threading.RLock()
         self._rx_lock = threading.RLock()
@@ -318,7 +355,10 @@ class V8Chain:
         self._aa_probe_t = 0            # received samples since the AA probe started
         self._usb1_onset = None         # _aa_probe_t when USB1 was first detected in the probe
         self._usb1_onset_detector = None
+        self._v22_settled = None          # the answerer's scrambled V.22, looked for once USB1 was heard in the probe
         self._usb1_immediate_s1 = False   # the AA probe answers USB1 after a CM: S1 at once when Tc passes (A.2.1.2)
+
+    _no_round_trip = None
 
     # -- helpers ---------------------------------------------------------------------------------------------------
     def _log(self, text: str) -> None:
@@ -337,13 +377,16 @@ class V8Chain:
         while self._engine_events_seen < len(ev):
             self.events.append(ev[self._engine_events_seen])
             self._engine_events_seen += 1
-        self._note_engine_round_trip(eng)
+        if eng is not self._no_round_trip:
+            self._note_engine_round_trip(eng)
 
     def _note_engine_round_trip(self, eng) -> None:
         """Record the engine's round-trip measurement in the call's state as soon as it has one (step 2). The
         uncertainty is the method's resolution with the path's measured jitter: a reading taken through a jittery
         path is worth less, and the cross-check in CallMeasurements weighs it that way."""
         hook = getattr(eng, "measured_round_trip", None)
+        if hook is None:
+            self._no_round_trip = eng                         # FSK and V.22: asked once, not at every packet
         reading = hook() if callable(hook) else None
         if reading and reading != getattr(self, "_last_engine_round_trip", None):
             self._last_engine_round_trip = reading
@@ -642,10 +685,12 @@ class V8Chain:
                 self._aa_probe_wait = self._usb1_aa_window
                 self._aa_probe_t, self._usb1_onset = 0, None
                 self._usb1_onset_detector = _LegacyUSB1()
+                self._v22_settled = _V22Scrambled()
                 self._usb1_immediate_s1 = False
             return
         if st == 2:
-            self._note_v8_response()
+            if not self._v8.cj_repeats:                 # with a second CJ it is the same JM, measured already
+                self._note_v8_response()
             self.negotiated_protocols = int(self._v8.result.get("protocols", V8_PROTOCOL_NONE))
             result = self._v8.result
             self.v8_result = dict(result)
@@ -670,7 +715,12 @@ class V8Chain:
                 self._choose("v90", v90_role=role, v8_result=result)
                 return
             if kind is not None:
+                done, queued = self._v8, bytes(self._queued)
                 self._choose(kind)
+                times = done.stage_times
+                if self.calling and "cm" in times:
+                    done.listen_for_jm(times["cj_pending"] - times["cm"])
+                    self._v8_done, self._v8_done_bytes = done, bytearray(queued)
             elif self.allow & V8_MOD_V22:
                 # No common modulation: fall back to V.22/V.22bis as before, rather than leaving the line silent.
                 self._log("V.8 completed without an allowed common modulation: falling back to V.22/V.22bis")
@@ -837,6 +887,20 @@ class V8Chain:
             self._finish_quick_connect()
             return b""
 
+    def tx_coded(self, count: int, alaw: bool) -> bytes | None:
+        """``tx_samples`` as G.711 codewords, from an engine that can (V.22, V.34). None, and nothing done: ask tx_samples."""
+        with self._lock:
+            eng = self.engine
+            make = getattr(eng, "tx_coded", None)
+            if make is not None and self.kind == 'v34' and self._tx_media_deadline is not None:
+                eng.set_tx_media_deadline(self._tx_media_deadline + (self._t - self._tx_media_sample) / 8000)
+            out = None if make is None or self._failed or self._trace_tx else make(count, alaw)
+            if out is not None:
+                self._t += count
+                if len(eng.events) != self._engine_events_seen:           # its round trip is the receiver's to ask for
+                    self._sync_engine_events()
+            return out
+
     def tx_samples(self, count: int) -> list[int]:
         started = time.monotonic() if self._trace_tx else None
         cpu_started = time.thread_time() if self._trace_tx else None
@@ -855,8 +919,10 @@ class V8Chain:
                     setter = getattr(self.engine, 'set_tx_media_deadline', None)
                     if setter is not None:
                         setter(self._tx_media_deadline + (self._t-count-self._tx_media_sample)/8000)
-                out = self.engine.tx_samples(count)
-                self._sync_engine_events()
+                engine = self.engine
+                out = engine.tx_samples(count)
+                if len(engine.events) != self._engine_events_seen:        # its round trip is the receiver's to ask for
+                    self._sync_engine_events()
                 return out
             finally:
                 if self._trace_tx:
@@ -901,7 +967,17 @@ class V8Chain:
             with self._lock:
                 if self._failed:
                     return b""
+                if self._v8_done is not None and self._repeat_cj(pcm):
+                    return b""
                 engine = self.engine if self.kind == 'v34' else None
+                if engine is None and self._only_the_engine():
+                    if self.kind != 'v32':                  # V.32 has a lock of its own, see _feed_pcm_negotiating
+                        engine = self.engine
+                        out = engine.feed_pcm(pcm)
+                        if engine is not self._no_round_trip or len(engine.events) != self._engine_events_seen:
+                            self._sync_engine_events()
+                        return out
+                    engine = self.engine
             if engine is not None:
                 setter = getattr(engine, 'set_rx_media_deadline', None)
                 if deadline is not None and setter is not None:
@@ -911,6 +987,33 @@ class V8Chain:
                     self._sync_engine_events()
                 return out
             return self._feed_pcm_negotiating(pcm)
+
+    def _only_the_engine(self) -> bool:
+        """The engine is connected and what it hears decides nothing here any more."""
+        return (self.engine is not None and self._legacy_probe_at is None and self._caller_marks is None
+                and not (self._aa_probe or self._fsk_answer_pending) and self._tone_gate is None and self.engine.connected)
+
+    def _repeat_cj(self, pcm: bytes) -> bool:
+        """An answerer that did not get our CJ goes on with JM, and we waited 45 s for its V.34 (Neo-Vintage,
+        2026-12-27). Go back into V.8 for another CJ, as often as a whole JM shows that the last one was lost: S7 ends
+        a call that gets no carrier. True: this audio is dealt with."""
+        import struct  # noqa: PLC0415
+
+        v8 = self._v8_done
+        still = v8.jm_goes_on(struct.unpack(f"<{len(pcm) // 2}h", pcm))
+        if still is None:
+            return False
+        held, self._v8_done, self._v8_done_bytes = self._v8_done_bytes, None, bytearray()
+        if not still or getattr(self.engine, "connected", False):
+            return False
+        self._log("the answerer still sends JM: our CJ was lost, sending CM and CJ again")
+        self._sync_engine_events()
+        if hasattr(self.engine, "close"):
+            self.engine.close()
+        v8.repeat_cj()
+        self.engine, self.kind, self._v8 = None, "v8", v8
+        self._queued[:0] = held                         # the next engine sends it
+        return True
 
     def _feed_pcm_negotiating(self, pcm: bytes) -> bytes:
         import struct  # noqa: PLC0415
@@ -988,13 +1091,15 @@ class V8Chain:
                 usb1_open = (self._v8.status == 0 or self._automode_listen or
                              (self._v8.status == 1 and getattr(self._v8, "_stage", None) == "cm"))
                 if self._usb1 is not None and usb1_open and self._usb1.feed(samples):
-                    if (self._v8.status in (1, 4) and self.calling and self._usb1_aa
-                            and self.allow & V8_MOD_V32):
-                        self._log("legacy V.22 USB1 after our CM drew no JM: offering V.32 AA first "
+                    if self.calling and self._usb1_aa and self.allow & V8_MOD_V32:
+                        # Also with no CM sent and no plain ANS decided on: Stellar Darkness (12-26) ends its answer
+                        # tone after 2.0 s and states 14400, and was taken for a V.22bis modem at its USB1.
+                        after = "after our CM drew no JM" if self._v8.status in (1, 4) else "without V.8"
+                        self._log(f"legacy V.22 USB1 {after}: offering V.32 AA first "
                                   f"(V.22bis if USB1 outlasts {self._usb1_aa_window / 8000:.1f} s)")
                         self._choose("v32")
                         self.engine.state, self.engine._tone_n = "aa", 0
-                        # Tc is counted from USB1's onset, which the detector's two qualifying blocks put at least
+                        # Tc is counted from USB1's onset, which the detector's two qualifying blocks put
                         # run_samples() before now. V.32 bis A.2.1.2 starts the timer on detection; counting from the
                         # onset is an interoperability choice: the 0.4 s of qualification came on top of Tc, and
                         # Heights BBS (12-19) dropped its USB1 after 4.1 s, just as the late window closed.
@@ -1004,7 +1109,8 @@ class V8Chain:
                         self._aa_probe_wait = max(0, self._usb1_aa_window - run)
                         self._aa_probe_t, self._usb1_onset = 0, -run
                         self._usb1_onset_detector = None
-                        self._usb1_immediate_s1 = True        # short ANS or V.8: A.2.1.2, not A.2.1.3
+                        self._v22_settled = _V22Scrambled()
+                        self._usb1_immediate_s1 = True        # short ANS, V.8 or no tone: A.2.1.2, not A.2.1.3
                         return b""
                     if self._v8.status in (1, 4):
                         self._log("legacy V.22 USB1 detected after our CM drew no JM: the answerer chose V.22bis")
@@ -1032,7 +1138,8 @@ class V8Chain:
                     return b""
                 self._step_v8()
                 return b""
-            if self.kind == "v34":
+            # Only while V.32 is a probe does what it hears decide anything here.
+            if self.kind == "v34" or self.kind == "v32" and self._legacy_probe_at is None:
                 selected_engine = self.engine
             else:
                 selected_engine = None
@@ -1055,12 +1162,22 @@ class V8Chain:
                     # USB1 is tracked continuously, so once Tc has passed "USB1 is again detected" (A.2.1.2) is its
                     # presence in the latest blocks, not a fresh 0.4 s qualification started after the window.
                     self._usb1.feed(block)
+                    if self._usb1_onset is not None and self._v22_settled.feed(block):
+                        # USB1 ended, but not in AC: it took our AA for a V.22 caller (TuxedoCat, 2026-12-30, 2.3 s
+                        # into USB1) and will send this until it gives up.
+                        self._aa_probe = False
+                        self._log("scrambled V.22 after USB1 instead of AC: the answerer is in V.22")
+                        self._choose("v22")
+                        self.engine.begin_after_automode_usb1()
+                        return b""
                     if self._aa_probe_wait > 0:
                         self._aa_probe_wait -= len(block)    # AA still on its way: USB1 here is the old offer
                     elif self._usb1.present:
                         onset = (self._usb1_onset if self._usb1_onset is not None
                                  else self._aa_probe_t - self._usb1.run_samples())
-                        if self._aa_probe_t - onset >= self._usb1_aa_window:
+                        # "Again detected" is a block that ends after Tc. Any earlier one may be the USB1 of an answerer
+                        # that did not hear our AA and has just gone over to AC (Ta = 3000 +- 50 ms).
+                        if self._aa_probe_t - len(self._usb1.pending) - onset >= self._usb1_aa_window:
                             self._aa_probe = False
                             self._log("legacy V.22 USB1 detected after our AA: the answerer chose V.22bis")
                             self._choose("v22")
@@ -1108,7 +1225,8 @@ class V8Chain:
                 return out
             # A TX-side fallback can select V.34 while the detector scans
             # outside the lock. Keep that race on V.34's normal unlocked
-            # receive path too.
+            # receive path too. V.32 has its own lock and lets the sender in while it learns a training
+            # (V32Modem._sender_first); under ours the sender would wait for all of it.
         out = selected_engine.feed_pcm(pcm)
         with self._lock:
             self._sync_engine_events()
@@ -1127,8 +1245,19 @@ class V8Chain:
                 return
             if self.engine is None or self._legacy_probe_at is not None or self._provisional_answer():
                 self._queued += data
-            else:
-                self.engine.feed_bytes(data)
+                return
+            if self._v8_done is not None:
+                self._v8_done_bytes += data
+            engine = self.engine
+            if self.kind != "v32":
+                engine.feed_bytes(data)
+                return
+        engine.feed_bytes(data)                         # may wait for V.32's receiver; our sender must not wait with it
+
+    @property
+    def connected(self) -> bool:
+        engine = self.engine
+        return False if engine is None else engine.connected
 
     def __getattr__(self, name: str):
         eng = self.__dict__.get("engine")

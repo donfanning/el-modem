@@ -20,7 +20,7 @@ from collections import deque
 
 import numpy as np
 
-from g711 import alaw_to_linear, linear_to_alaw, linear_to_ulaw, ulaw_to_linear
+from g711 import LAWS, alaw_to_linear, linear_to_alaw, linear_to_ulaw, ulaw_to_linear
 from v8 import V8_PCM_DIGITAL, V8_PROTOCOL_LAPM_V42
 from v90_digital_phase2 import (
     V90DigitalPhase2Signals,
@@ -401,10 +401,14 @@ class V90DigitalAnswererPhase2Engine:
         self._phase2_pcm_history_samples = 0
 
     def _upstream_unreadable(self) -> bool:
-        """True when the analogue modem's data has been undecodable for a round trip and no delay step explains it.
+        """True when the analogue modem's data has been undecodable for a round trip and no delay step explains it, or
+        its first block, B1, did not decode: what follows then is never read.
         Nothing the peer sends can repair that, and it cannot tell: its own receive direction may be perfect."""
         if self._retrain is not None or self.retrain_count >= self._max_retrains:
             return False
+        data = getattr(self._phase3, "upstream_data", None)
+        if data is not None and data.state == data.FAILED:
+            return True
         seconds = getattr(getattr(self._phase3, "upstream", None), "unreadable_seconds", 0.0)
         measured = self.measured_round_trip()
         return seconds > 0 and measured is not None and seconds > measured[0]
@@ -628,9 +632,15 @@ class V90DigitalAnswererPhase2Engine:
             # Keep the V.42 link across the physical retrain (V.42 continues over it); the next Phase 3 resumes it.
             # Restarting LAPM detection here left the link in "detect" while the analogue caller resumed its link,
             # and the DCE dropped the call as lost (2026-11-21 pair, digital-initiated retrain in data).
-            link = getattr(self._phase3, "lapm", None)
+            # A second retrain before the link was resumed finds it still waiting in the session.
+            link = getattr(self._phase3, "lapm", None) or getattr(self._phase3, "inherited_lapm", None)
             if link is not None and getattr(link, "v42_mode", None) == "lapm":
                 self._retained_lapm = link
+            waiting = getattr(self._phase3, "_queued_dte", None)
+            if waiting:
+                # Typed before the session had its link: the next session or the V.34 fallback sends it.
+                self._queued_dte[:0] = waiting
+                waiting.clear()
             self._retired_phase3.append(self._phase3)
             self._phase3 = None
         listener_preamble = (preamble is not None
@@ -859,6 +869,11 @@ class V90DigitalAnswererPhase2Engine:
         return -90.0
 
     @property
+    def failed_reason(self) -> str | None:
+        """Why the V.34 this call fell back to has given up, as the analogue caller's: the DCE hangs up at once."""
+        return getattr(self._v34_fallback_engine, "failed_reason", None) or None
+
+    @property
     def phase2_state(self) -> str:
         return self._phase2.state
 
@@ -985,7 +1000,7 @@ class V90DigitalAnswererPhase2Engine:
             else:
                 samples = np.asarray(fallback.tx_samples(count), dtype=float)
                 clipped = np.clip(np.rint(samples), -32768, 32767).astype(np.int32)
-                output = bytes(self._encoder(int(sample)) for sample in clipped)
+                output = LAWS[self.law].encode(clipped.tolist())
             self._tx_media += count
             return True, output
         finally:
@@ -1008,7 +1023,7 @@ class V90DigitalAnswererPhase2Engine:
             samples = np.asarray(
                 self._v34_fallback_engine.tx_samples(count), dtype=float)
             clipped = np.clip(np.rint(samples), -32768, 32767).astype(np.int32)
-            return bytes(self._encoder(int(sample)) for sample in clipped)
+            return LAWS[self.law].encode(clipped.tolist())
         if (self._retrain_on_failure and self._retrain is None and self._phase3 is not None
                 and self.retrain_count < self._max_retrains
                 and (self._retrain_wanted or self._data_link_failed())):
@@ -1032,7 +1047,7 @@ class V90DigitalAnswererPhase2Engine:
             else:
                 pcm = self._retrain.render(count)
                 clipped = np.clip(np.rint(pcm), -32768, 32767).astype(np.int32)
-                return bytes(self._encoder(int(sample)) for sample in clipped)
+                return LAWS[self.law].encode(clipped.tolist())
         self._advance_phase2_timer()
         if self._phase3 is not None and self._phase3.transmit_ready:
             if (self._test_v92_renegotiate_after_ms is not None
@@ -1080,10 +1095,10 @@ class V90DigitalAnswererPhase2Engine:
             return payload
         pcm = self._renderer.render(count)
         clipped = np.clip(np.rint(pcm), -32768, 32767).astype(np.int32)
-        return bytes(self._encoder(int(sample)) for sample in clipped)
+        return LAWS[self.law].encode(clipped.tolist())
 
     def tx_samples(self, count: int) -> list[int]:
-        return [self._decoder(value) for value in self.tx_g711(count, self.law)]
+        return LAWS[self.law].decode(self.tx_g711(count, self.law))
 
     def feed_g711(self, payload: bytes, codec: str, context: dict) -> bytes:
         if codec != self.law:
@@ -1098,8 +1113,7 @@ class V90DigitalAnswererPhase2Engine:
                 return b""
             try:
                 self._clock.observe(self._rx_at, context)
-                samples = np.fromiter((self._decoder(sample) for sample in data),
-                                      dtype=float, count=len(data))
+                samples = LAWS[self.law].levels(data)
                 if (self._v34_fallback_engine is not None
                         and self._retrain is None and self._phase2.done):
                     feed_g711 = getattr(self._v34_fallback_engine, "feed_g711", None)
@@ -1144,11 +1158,12 @@ class V90DigitalAnswererPhase2Engine:
                         return b""
                     self._phase3.feed_pcm(samples, sample_at=self._rx_at)
                     self._rx_at += len(data)
+                    # Taken before a retrain drops the session: LAPM has acknowledged these bytes.
+                    take = getattr(self._phase3, "read_received_data", None)
+                    received = take() if callable(take) else b""
                     if self._upstream_unreadable():
                         self.request_retrain("the upstream can no longer be decoded")
-                        return b""
-                    take = getattr(self._phase3, "read_received_data", None)
-                    return take() if callable(take) else b""
+                    return received
                 self._remember_phase2_pcm(samples)
                 now = max(self._clock.tx_now(), self._renderer.cursor)
                 actions = self._adapter.feed(samples, rx_at=self._rx_at, tx_now=now)
@@ -1339,7 +1354,13 @@ class V90DigitalAnswererPhase2Engine:
         if any(key not in info1a for key in
                ("sym_call", "sym_ans", "max_rate", "hi_carrier")):
             raise ValueError("V.34 fallback handoff lacks decoded INFO1a fields")
-        rate = max(2400, int(info1a["max_rate"]) * 2400)
+        import v34_negotiation
+        import v34_tx
+        # The projected rate is the far end's reading of the line; the slowest rate of the symbol rate it chose is
+        # always open (4800 bit/s at all but 2400 baud).
+        exist = [n for index in (info1a["sym_call"], info1a["sym_ans"]) if index in v34_tx.SYMBOL_RATES
+                 for n in v34_negotiation.rates_at(v34_tx.SYMBOL_RATES[index])[:1]]
+        rate = max([min(int(info1a["max_rate"]), v34_negotiation.peer_top(self._phase2.info0a))] + (exist or [1])) * 2400
         fallback = self._v34_fallback_engine
         if fallback is not None:
             raise RuntimeError("V.90-to-V.34 fallback restart is outside this profile")
@@ -1351,7 +1372,7 @@ class V90DigitalAnswererPhase2Engine:
                             with_v8=False)
         mark_profile("construct_v34_modem", started)
         started = begin_profile()
-        fallback.begin_v90_v34_fallback(info1a)
+        fallback.begin_v90_v34_fallback(info1a, self._phase2.info0a)
         mark_profile("begin_v34_fallback", started)
         self._v34_fallback_engine = fallback
         started = begin_profile()
@@ -1633,7 +1654,7 @@ class V90DigitalAnswererPhase2Engine:
         if len(pcm) % 2:
             raise ValueError("linear PCM input must contain complete 16-bit samples")
         samples = np.frombuffer(pcm, dtype="<i2")
-        payload = bytes(self._encoder(int(sample)) for sample in samples)
+        payload = LAWS[self.law].encode(samples.tolist())
         deadline = self._clock.origin + self._rx_at / FS
         return self.feed_g711(payload, self.law, {
             "packet_playout_deadline_monotonic": deadline,
@@ -1679,7 +1700,9 @@ class V90DigitalAnswererPhase2Engine:
             if self._v34_fallback_engine is not None:
                 self._v34_fallback_engine.feed_bytes(payload)
                 return
-            if len(self._queued_dte) + len(payload) > self._queue_limit:
+            # Both queues: a retrain joins them, and the next session takes no more than this at once.
+            waiting = len(self._queued_dte) + len(getattr(self._phase3, "_queued_dte", ()))
+            if waiting + len(payload) > self._queue_limit:
                 raise OverflowError("DTE data queued before V.90 Phase 4 exceeds 64 KiB")
             if (self._phase3 is not None and self._phase3_enable_lapm):
                 self._phase3.feed_bytes(payload)

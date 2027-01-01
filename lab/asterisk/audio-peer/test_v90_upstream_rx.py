@@ -59,6 +59,8 @@ class V90UpstreamPhase3ReceiverTests(unittest.TestCase):
         receiver.eq = DecisionEq(v34_rx._C16_PTS_TUPLE)
         receiver._data_decider = None
         receiver._symbol_callback = None
+        receiver._run_callback = None
+        receiver._data_symbols = 0
         receiver.role = "call"
         receiver.scrambler = v34_tx.Scrambler("call")
         receiver.indices = []

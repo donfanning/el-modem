@@ -105,10 +105,11 @@ class V90DigitalAnswererPhase3Session:
         self.phase4: V90DigitalAnswererPhase4Session | None = None
         self.upstream_data: V90UpstreamDataReceiver | None = None
         self._upstream_data_tracking = False
-        self._upstream_data_bits: deque[int] = deque()
+        self._upstream_data_bits: deque[int] = deque(maxlen=1 << 20)     # without LAPM; the oldest go if nobody reads
         self.enable_lapm = bool(enable_lapm)
         self.lapm_detect = bool(lapm_detect)
         self.lapm = None
+        self.inherited_lapm = None  # the V.42 link kept over a retrain, until the new data clock is known
         self._queued_dte = bytearray()
         self._received_dte = bytearray()
         self._phase4_profile_cursor = 0
@@ -537,7 +538,28 @@ class V90DigitalAnswererPhase3Session:
                           dtype=np.complex128) / self.upstream_data._gain
         self.upstream_data._gain = 1 + 0j
         self.upstream.begin_data_tracking(receiver)
+        if not self._capture_symbol_trace and not getattr(self, "_stage_timing_enabled", False):
+            self.upstream.set_run_callback(self._process_data_run)
         self._upstream_data_tracking = True
+
+    def _process_data_run(self, first: int, outputs) -> None:
+        """``_process_phase4_observation`` for consecutive symbols of data mode."""
+        phase4, scanner = self.phase4, self.phase4_receiver
+        rotations = (np.rint(.5 - np.angle(outputs) / (np.pi / 2)).astype(int) % 4).tolist()    # from point 0, at 45 degrees
+        if not (self._phase4_cpt_acquired and self._phase4_e_seen
+                and phase4.state == phase4.transmitter.DATA_READY):
+            for symbol, (output, rotation) in enumerate(zip(outputs, rotations), first):
+                self._process_phase4_observation((symbol, output, (rotation, 0), None))
+            return
+        # Phase 4 is over, and it refuses every CPt and CP from then on (``_apply_phase4_profile``): one found here could
+        # only be noted as rejected.
+        scanner.skip(rotations)
+        bits, ends = self.upstream_data.feed_run(first, outputs)
+        if self.lapm is not None and ends:
+            self.lapm.feed_line_groups(bits, ends)
+            self._received_dte.extend(self.lapm.take_received())
+        else:
+            self._upstream_data_bits.extend(bits)
 
     def _acquire_phase4_cpt(self, decision: tuple[int, int],
                             power: float | None,
@@ -961,15 +983,21 @@ class V90DigitalAnswererPhase3Session:
                     # analogue upstream has its separately negotiated rate
                     # above; V42Layer's bit timer advances on local TX bits.
                     stage_started = time.thread_time_ns() if timed else 0
-                    from v90_lapm import V90LapmLink
-                    self.lapm = V90LapmLink(
-                        rate=int(round(float(profile["rate"]))),
-                        calling_party=False, detect=self.lapm_detect)
+                    rate = int(round(float(profile["rate"])))
+                    kept, self.inherited_lapm = self.lapm or self.inherited_lapm, None
+                    if kept is not None:
+                        # V.42 continues across a retrain or a rate change, as the caller's does; only the rate is new.
+                        self.lapm = kept
+                        self.lapm.resume(rate)
+                        self.events.append(("lapm-resumed", {"downstream_rate": rate}))
+                    else:
+                        from v90_lapm import V90LapmLink
+                        self.lapm = V90LapmLink(rate=rate, calling_party=False, detect=self.lapm_detect)
                     if self._queued_dte:
                         self.lapm.feed_bytes(bytes(self._queued_dte))
                         self._queued_dte.clear()
                     self.events.append(("lapm-started", {
-                        "downstream_rate": int(round(float(profile["rate"]))),
+                        "downstream_rate": rate,
                         "upstream_rate": selected_upstream_rate,
                     }))
                     if timed:

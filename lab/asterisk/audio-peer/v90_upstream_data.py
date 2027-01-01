@@ -8,6 +8,9 @@ does not emit payload until production V.34 B1 qualification succeeds.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
+
+import dsp_native
 import numpy as np
 import v34_datarx
 import v34_receive
@@ -51,7 +54,8 @@ def warmup_v90_receiver_power() -> tuple[tuple[int, int], ...]:
                 if _trellis_geometry is not None:
                     _trellis_geometry(mapping["L"])
                 if (_native_trellis_layouts is not None
-                        and os.environ.get("V34_NATIVE_TRELLIS") == "1"):
+                        and os.environ.get("V34_NATIVE_TRELLIS") == "1"
+                        and dsp_native.without_numba("V34_NATIVE", "V34Points") is None):       # which has its own tables
                     _native_trellis_layouts(mapping["L"])
                 warmed.append((baud, rate))
     return tuple(warmed)
@@ -148,6 +152,44 @@ class V90UpstreamDataReceiver:
             return []
         self.receiver.vit.feed(self._data_symbols[0], self._data_symbols[1])
         self._data_symbols.clear()
+        return self._decided()
+
+    def feed_run(self, first: int, observed) -> tuple[bytes | list[int], list[int]]:
+        """``feed_symbol`` for these data symbols, the first of them number ``first``: the bits, and where those of each
+        call that gave any end."""
+        if self.state != self.DATA or first != self.next_symbol or not np.isfinite(observed).all():
+            bits, ends = [], []
+            for index, value in enumerate(observed, first):
+                got = self.feed_symbol(index, value)
+                if got:
+                    bits += got
+                    ends.append(len(bits))
+            return bits, ends
+        self.next_symbol += len(observed)
+        if self._gain != 1:
+            observed = [value / self._gain for value in observed]
+        symbols = self._data_symbols + list(observed)
+        whole = len(symbols) & ~1
+        self._data_symbols = symbols[whole:]
+        self.receiver.vit.feed_symbols(symbols[:whole])
+        return self._decided_frames()
+
+    def _decided_frames(self):
+        """``_decided``, many frames at a time where the compiled decoder takes them."""
+        vit = self.receiver.vit
+        frames = (len(self._mapper_points) + 2 * len(vit.decided)) // 8
+        if frames and None not in self._trellis_states and None not in vit.decided_states:
+            state = {'pend': self._mapper_points, 'pend_states': self._trellis_states, 'hist': self._descrambler_history}
+            got = v34_datarx.take_frames(SimpleNamespace(_rx_bit_capture_off=True), state, vit, self.receiver.drx,
+                                         self.remote_role, frames)
+            if got is not None:
+                self._mapper_points, self._trellis_states, self._descrambler_history = [], [], state['hist']
+                self._decided()                          # what is left is less than a frame: only sorted in
+                return got
+        ends: list[int] = []
+        return self._decided(ends), ends
+
+    def _decided(self, ends: list[int] | None = None) -> list[int]:
         while self.receiver.vit.decided:
             pair = self.receiver.vit.decided.pop(0)
             self._mapper_points.extend(pair)
@@ -163,6 +205,8 @@ class V90UpstreamDataReceiver:
             output.extend(v34_datarx.descramble_stream(
                 scrambled, self._descrambler_history, self.remote_role))
             self._descrambler_history = (self._descrambler_history + scrambled)[-23:]
+            if ends is not None:
+                ends.append(len(output))
         return output
 
     def _fail(self, reason: str) -> list[int]:

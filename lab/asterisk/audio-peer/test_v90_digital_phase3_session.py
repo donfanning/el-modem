@@ -2,7 +2,7 @@
 
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -254,6 +254,7 @@ class V90DigitalAnswererPhase3SessionTests(unittest.TestCase):
     def test_data_tracking_absorbs_b1_gain_without_refined_taps(self):
         session = object.__new__(V90DigitalAnswererPhase3Session)
         session._upstream_data_tracking = False
+        session._capture_symbol_trace = True
         gain = 0.052 - 0.00005j
         original = np.asarray([1 + 2j, -3 + 4j], dtype=np.complex128)
         eq = SimpleNamespace(h=original.copy())
@@ -1145,6 +1146,33 @@ class V90DigitalAnswererPhase3SessionTests(unittest.TestCase):
         self.assertEqual(session.analog_upstream_rate, 33600)
         self.assertEqual(session.lapm._v42_hold, b"queued before CP")
         self.assertIn("lapm-started", [name for name, _ in session.events])
+
+    def test_the_v42_link_kept_over_a_retrain_goes_on_at_the_new_rate(self):
+        session = V90DigitalAnswererPhase3Session(
+            baud=control.BAUD, carrier=control.CARRIER, law="pcmu",
+            uinfo=67, rate_mask=0xFFFF, enable_lapm=True)
+        link = session.inherited_lapm = Mock()
+        session.feed_bytes(b"typed during the retrain")
+        phase4 = V90DigitalAnswererPhase4Session(
+            uinfo=67, law="pcmu", constellation=4,
+            mp=session.phase4_mp_profile)
+        phase4.start()
+        session.phase4 = phase4
+        cpt = parse_cp(_frame(
+            kind="cpt", drn=7, selectors=(0, 1, 2, 0, 1, 2),
+            tx_masks=(tuple(range(128)),) * 3, law=0, ack=0,
+            spectral_sign_bits=0))
+        cp = parse_cp(_frame(
+            kind="cp", drn=7, selectors=(0, 1, 2, 0, 1, 2),
+            tx_masks=(tuple(range(128)),) * 3, law=0, ack=0,
+            spectral_sign_bits=0))
+        self.assertTrue(phase4.receive_profile(cpt))
+        phase4.read_g711(50000)  # Finish TRN2d and transmit MP before CP.
+        self.assertTrue(session.receive_phase4_profile(cp))
+        self.assertIs(session.lapm, link)
+        self.assertIsNone(session.inherited_lapm)
+        link.resume.assert_called_once_with(int(cp["rate"]))
+        link.feed_bytes.assert_called_once_with(b"typed during the retrain")
 
     def test_repeated_cp_does_not_rebuild_upstream_receiver(self):
         session = V90DigitalAnswererPhase3Session(

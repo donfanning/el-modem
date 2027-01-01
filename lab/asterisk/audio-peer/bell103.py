@@ -1,9 +1,12 @@
 """Minimal Bell 103 asynchronous FSK endpoints for the modem lab."""
 
+import itertools
 import math
 import struct
 import threading
 from collections import deque
+
+import dsp_native
 
 SAMPLE_RATE = 8000
 BAUD = 300
@@ -193,6 +196,25 @@ class Bell103StreamTransmitter:
         with self._call_sequence_lock:
             self._call_sequence_silence = False
 
+    def _send(self, native, count: int, alaw: bool | None):
+        queue, more = self._bit_queue, int(count / self._samples_per_bit) + 2
+        out, (self.phase, self._guard_phase), self._current_bit, self._samples_into_bit, taken = native.fsk_send(
+            count, (self.mark_hz, self.space_hz, self.guard_hz), (self.amplitude, self.guard_amp),
+            (self.phase, self._guard_phase), self._current_bit, self._samples_into_bit, self._samples_per_bit,
+            list(itertools.islice(queue, more)) if queue else [], alaw)
+        for _ in range(taken):
+            queue.popleft()
+        return out
+
+    def tx_coded(self, count: int, alaw: bool) -> bytes | None:
+        """``samples`` as G.711 codewords, made in one step. None, and nothing done, where that cannot be."""
+        native = dsp_native.module("FSK_NATIVE", "fsk_send")
+        with self._call_sequence_lock:
+            if (native is None or self._call_sequence_silence or self._call_sequence_pattern is not None
+                    or self._prologue_index < len(self._prologue)):
+                return None
+            return self._send(native, count, alaw)
+
     def samples(self, count: int) -> list[int]:
         with self._call_sequence_lock:
             if self._call_sequence_silence:
@@ -210,6 +232,9 @@ class Bell103StreamTransmitter:
                     output.append(pattern[self._call_sequence_index])
                     self._call_sequence_index = (self._call_sequence_index + 1) % len(pattern)
                 return output
+            native = dsp_native.module("FSK_NATIVE", "fsk_send")
+            if native is not None:
+                return output + self._send(native, remaining, None)
             for _ in range(remaining):
                 frequency = self.mark_hz if self._current_bit else self.space_hz
                 value = self.amplitude * math.sin(self.phase)
@@ -279,14 +304,29 @@ class Bell103Receiver:
             for frequency in (self.mark_hz, self.space_hz)
         }
 
-    def _classify(self) -> bool | None:
-        window = tuple(self._samples)
+    LEAST_ENERGY = 1_000_000
+
+    def _tones(self, samples) -> bytes:
+        """_classify for each of these samples that fills the window (1 mark, 0 space, 2 neither); compiled where
+        FSK_NATIVE is 1."""
+        heard = [*self._samples, *samples]
+        if len(self._samples) == self.window:
+            del heard[0]
+        self._samples.extend(samples)
+        native = dsp_native.module("FSK_NATIVE", "fsk_tones")
+        if native is not None:
+            tables = [wave[f] for f in (self.mark_hz, self.space_hz) for wave in (self._cos, self._sin)]
+            return native.fsk_tones(heard, tables, self.LEAST_ENERGY)
+        return bytes(2 if tone is None else tone for tone in
+                     (self._classify(heard[i:i + self.window]) for i in range(len(heard) - self.window + 1)))
+
+    def _classify(self, window) -> bool | None:
         energies: list[float] = []
         for frequency in (self.mark_hz, self.space_hz):
             real = sum(sample * c for sample, c in zip(window, self._cos[frequency]))
             imag = sum(sample * s for sample, s in zip(window, self._sin[frequency]))
             energies.append(real * real + imag * imag)
-        if sum(energies) < 1_000_000:
+        if sum(energies) < self.LEAST_ENERGY:
             return None
         return energies[0] >= energies[1]
 
@@ -453,18 +493,29 @@ class Bell103Receiver:
             ]
         return bytes(decoded)
 
+    def _next_target(self) -> float:
+        """The first sample at which a pending frame wants to know the tone."""
+        radius = 1 if self._track_clock else 0
+        return min((c["targets"][c["next"]] - radius for c in self._candidates if c["next"] < 10), default=math.inf)
+
     def feed_pcm(self, pcm: bytes) -> bytes:
         if len(pcm) % 2:
             raise ValueError("PCM must contain whole 16-bit samples")
         decoded = bytearray()
-        for (sample,) in struct.iter_unpack("<h", pcm):
-            self._sample_index += 1
-            self._samples.append(sample)
-            if len(self._samples) != self.window:
-                continue
-
-            center = self._sample_index - self.window // 2
-            tone = self._classify()
+        samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+        self._sample_index += len(samples)
+        tones = self._tones(samples)
+        target = self._next_target()
+        first, at, count = self._sample_index - self.window // 2 - len(tones) + 1, -1, len(tones)
+        while (at := at + 1) < count:
+            tone = (False, True, None)[tones[at]]
+            if tone is self._last_tone:                     # nothing to do until it changes or a bit is to be read
+                same = count - at - len(tones[at:].lstrip(tones[at:at + 1]))
+                at += min(same, max(0, target - first - at)) if target < math.inf else same
+                if at >= count:
+                    break
+                tone = (False, True, None)[tones[at]]
+            center = first + at
             decoded.extend(self._advance_candidates(center, tone))
             if tone is None:
                 # Silence breaks tone continuity: retime from here so a later
@@ -476,6 +527,7 @@ class Bell103Receiver:
                 if tone != self._last_tone:
                     self._last_tone = tone
                     self._tone_start_index = center
+                target = self._next_target()
                 continue
             if (
                 self._last_tone is True
@@ -488,4 +540,5 @@ class Bell103Receiver:
             if tone != self._last_tone:
                 self._last_tone = tone
                 self._tone_start_index = center
+            target = self._next_target()
         return bytes(decoded)

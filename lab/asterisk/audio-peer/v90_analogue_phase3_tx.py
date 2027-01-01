@@ -95,6 +95,9 @@ class V90AnaloguePhase3Transmitter:
             raise ValueError("sample count must be a nonnegative integer")
         output = np.zeros(sample_count, dtype=float)
         stop = self.cursor + sample_count
+        if self._ja_stopped and not self._segments:            # all of it has been sent
+            self.cursor = stop
+            return output
         active_start = max(self.cursor, self.qam_start)
         if active_start < stop and not self._ja_stopped:
             offset = active_start - self.cursor
@@ -159,6 +162,13 @@ class V90AnaloguePhase3Transmitter:
                 "completed": False,
             })
         self._segments.sort(key=lambda item: item["start"])
+
+    def last_segment(self) -> tuple[v34_tx.StreamQam, int] | None:
+        """The transmitter of the last scheduled S/S-bar and the sample where it ends, while it is still to be sent:
+        whatever follows S-bar without a break goes onto the same one."""
+        if not self._segments or self.cursor is None or self._segments[-1]["start"] < self.cursor:
+            return None
+        return self._segments[-1]["qam"], self._segments[-1]["end"]
 
     def drain_completed_actions(self) -> list[dict]:
         completed = list(self._completed_actions)

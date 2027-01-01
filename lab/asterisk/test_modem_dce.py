@@ -812,6 +812,15 @@ class V34RtpMediaClockBridgeTests(unittest.TestCase):
         self.assertFalse(session._dsp_capture_pending)
         self.assertEqual(session._dsp_capture_attach_state['target'], 'v90')
 
+    def test_dsp_capture_follows_the_v34_engine_after_a_lost_cj(self):
+        first, second = types.SimpleNamespace(caller=object()), types.SimpleNamespace(caller=object())
+        session = OnlineAudioSession.__new__(OnlineAudioSession)
+        session._v22 = types.SimpleNamespace(kind='v34', engine=second)
+        session._dsp_capture = types.SimpleNamespace(engine=first)
+        session._dsp_capture_pending = False
+        self.assertIs(session._attach_dsp_capture_if_ready(), session._dsp_capture)
+        self.assertIs(session._dsp_capture.engine, second)
+
     def test_dsp_capture_stays_pending_until_v90_fallback_exists(self):
         selected = types.SimpleNamespace(_v34_fallback_engine=None)
         session = OnlineAudioSession.__new__(OnlineAudioSession)
@@ -1436,7 +1445,8 @@ class DtrLapmReleaseIntegrationTests(unittest.TestCase):
 
 class IfcDceIntegrationTests(unittest.TestCase):
     def paused_terminal(self, gave_up=False, xon=True, full=None, typed=b"", port=None, breaks=(), can_break=True,
-                        counts=(), sends=b"", backlog=0):
+                        counts=(), sends=b"", backlog=0, behind=b"", second=(),
+                        last=b"", released=False, typed_at=.1):
         """A terminal that sends XOFF after CONNECT, then 381 octets for it, through run_pty.
 
         ``gave_up``: the modulation gives up right after them (Codex on ae0b89ba), its carrier time is 1 s, and the
@@ -1444,13 +1454,16 @@ class IfcDceIntegrationTests(unittest.TestCase):
         queue has room for only that many octets until then, and ``typed`` comes from it 0.1 s after;
         from then on it takes ``port`` octets at a time. ``breaks``: V.42 BREAKs that come with the data; ``can_break``:
         the terminal's line can carry them, and ``counts`` is what it first says of its queue. ``sends``: comes from
-        the terminal at CONNECT, and leaves ``backlog`` bits that the line never carries. Otherwise V.42 times out once they are delivered."""
+        the terminal at CONNECT, and leaves ``backlog`` bits that the line never carries. ``behind``: data that comes
+        after the BREAK, and ``second`` BREAKs after that; ``last``: data that comes
+        when the terminal has refused its BREAK (``can_break``: "refuses"). ``released``: LAPM is released right after
+        ``behind``. ``typed_at``: when ``typed`` comes. Otherwise V.42 times out once they are delivered."""
         from v42_layer import V42Layer
 
         payload = bytes(range(1, 128)) * 3
         shared = {"busy": [], "payload_seen": False, "payload_before_xon": False,
                   "hangup": False, "server": None, "recovery_started": False, "gave_up": None, "ended": None, "refused": 0,
-                  "breaks": [], "acknowledged": 0}
+                  "breaks": [], "acknowledged": 0, "breaks_late": 3}
 
         class RecoveryEngine(V42Layer):
             def __init__(self):
@@ -1522,7 +1535,7 @@ class IfcDceIntegrationTests(unittest.TestCase):
                         raise KeyboardInterrupt
                     return b"", False
                 if shared["hangup"] and (full is None or self.xon_sent and not self.queued
-                                         and self.received.count(b"OK\r\n") == typed.count(b"\r") + 1 + (sends == b"+++")
+                                         and self.received.count(b"OK\r\n") == typed.replace(b"ATO\r", b"").count(b"\r") + 1 + (sends == b"+++")
                                          and b"NO CARRIER\r\n" in self.received):
                     raise KeyboardInterrupt
                 due = (xon and shared["gave_up"] is not None and time.monotonic() > shared["gave_up"] + 0.3 if gave_up
@@ -1596,7 +1609,8 @@ class IfcDceIntegrationTests(unittest.TestCase):
 
             @property
             def link_lost(self):
-                return self.carrier_lost or shared["gave_up"] is not None
+                return self.carrier_lost or shared["gave_up"] is not None and (
+                    second or released or not behind) and not (last and shared.get("refused_break"))
 
             @property
             def carrier_lost(self):
@@ -1642,18 +1656,30 @@ class IfcDceIntegrationTests(unittest.TestCase):
                 if gave_up:
                     shared["gave_up"] = time.monotonic()
                     if typed:
-                        threading.Timer(0.1, serial.dte.sendall, args=(typed,)).start()
+                        threading.Timer(typed_at, serial.dte.sendall, args=(typed,)).start()
                 return payload
 
             def drain_rtp_deadline(self, now):
-                return b""
+                nonlocal behind, last
+                if last and shared.get("refused_break"):
+                    data, last = last, b""
+                    return data
+                ready = shared["acknowledged"] if second or released else shared.get("indicated")
+                if released and not behind:
+                    shared["released"] = True
+                data, behind = (behind, b"") if ready else (b"", behind)
+                return data
 
             def set_dte_receive_busy(self, busy):
                 shared["busy"].append(bool(busy))
 
             def read_v42_break_events(self):
+                nonlocal second
                 if not self.sent or shared.get("indicated"):
-                    return []
+                    if behind or not self.sent:
+                        return []
+                    events, second = [dict(event) for event in second], ()
+                    return events
                 shared["indicated"] = True
                 return [dict(event) for event in breaks]
 
@@ -1677,9 +1703,18 @@ class IfcDceIntegrationTests(unittest.TestCase):
 
         serial = FakeSerial()
         counts = list(counts)
-        serial.output_pending = lambda: counts.pop(0) if counts else len(serial.queued)
+
+        def output_pending():
+            if can_break == "refuses" and serial.xon_sent and shared["breaks_late"]:
+                shared["breaks_late"] -= 1                      # its line is free from the second look of a pass on
+                return 1
+            return counts.pop(0) if counts else len(serial.queued)
+        serial.output_pending = output_pending
         if can_break:
             def send_break(duration_ms):
+                if can_break == "refuses":
+                    shared["refused_break"] = True
+                    return False
                 shared["breaks"].append((time.monotonic(), duration_ms / 1000, bytes(serial.received)))
                 return True
             serial.send_break = send_break
@@ -1689,10 +1724,13 @@ class IfcDceIntegrationTests(unittest.TestCase):
             shared["server"] = server
             return server
 
+        blocks = modem_dce_module.v42_release_blocks_dte_data
         with tempfile.TemporaryDirectory(prefix="modem-ifc-") as directory:
             profile = str(Path(directory) / "profiles.json")
             try:
                 with mock.patch("modem_dce.SipIncomingCallServer", side_effect=make_server), \
+                        mock.patch("modem_dce.v42_release_blocks_dte_data",
+                                   lambda session: shared.get("released") or blocks(session)), \
                         mock.patch("modem_dce.OnlineAudioSession", FakeOnlineSession):
                     run_pty(None, sip_host="127.0.0.1", media_host="127.0.0.1", media_port=0,
                             line_mode="bell103", negotiate=False, serial_backend=serial,
@@ -1759,6 +1797,56 @@ class IfcDceIntegrationTests(unittest.TestCase):
         serial, shared, payload = self.paused_terminal(gave_up=True, full=381, breaks=breaks, can_break=False)
         self.assertEqual(serial.received.count(payload), 1)
         self.assertLess(shared["ended"] - shared["gave_up"], 0.2)
+
+    def test_what_came_behind_a_break_waits_for_it(self) -> None:
+        """Codex on 1db1ff8d: while the terminal still takes what came before the BREAK. Not for a BREAK it cannot get."""
+        breaks = [{"type": "break_indication", "length_ms": 60, "destructive": False, "expedited": False}]
+        for can_break in (True, False):
+            with self.subTest(can_break=can_break):
+                serial, shared, payload = self.paused_terminal(gave_up=True, full=600, breaks=breaks, behind=b"<behind>",
+                                                               can_break=can_break)
+                self.assertEqual(serial.received.count(payload + b"<behind>"), 1)
+                self.assertLess(serial.received.index(b"<behind>"), serial.received.index(b"NO CARRIER"))
+                self.assertEqual([got.endswith(payload) for _, _, got in shared["breaks"]], [True] * can_break)
+
+    def test_what_came_between_two_breaks_stays_there(self) -> None:
+        """Codex on 4019e6e2: the second comes while the terminal still has the first."""
+        first, second = ({"type": "break_indication", "length_ms": ms, "destructive": False, "expedited": False}
+                         for ms in (200, 60))
+        serial, shared, payload = self.paused_terminal(gave_up=True, full=600, breaks=[first], behind=b"<between>",
+                                                       second=[second])
+        self.assertEqual(shared["acknowledged"], 2)
+        (at, _, before), (later, _, between) = shared["breaks"]
+        self.assertGreaterEqual(later, at + .2)
+        self.assertTrue(before.endswith(payload))
+        self.assertTrue(between.endswith(payload + b"<between>"), between[-20:])
+
+    def test_a_refused_break_changes_no_order(self) -> None:
+        """Codex on 560c1161: what it had held up came out after what came next."""
+        breaks = [{"type": "break_indication", "length_ms": 60, "destructive": False, "expedited": False}]
+        serial, shared, payload = self.paused_terminal(gave_up=True, full=600, breaks=breaks, can_break="refuses",
+                                                       behind=b"<behind>", last=b"<last>")
+        self.assertEqual(serial.received.count(payload + b"<behind><last>"), 1, bytes(serial.received[-60:]))
+
+    def test_what_waits_for_the_end_of_a_break_outlives_the_link(self) -> None:
+        """Codex on 76b43509: it was accepted before the far end released LAPM."""
+        breaks = [{"type": "break_indication", "length_ms": 200, "destructive": False, "expedited": False}]
+        serial, shared, payload = self.paused_terminal(gave_up=True, full=600, breaks=breaks, behind=b"<behind>", released=True)
+        self.assertTrue(shared.get("released"))
+        self.assertEqual(serial.received.count(payload + b"<behind>"), 1, bytes(serial.received[-60:]))
+
+    def test_a_break_waits_for_what_command_mode_holds(self) -> None:
+        """Codex on 76b43509: the terminal reads what came between the two with ATO."""
+        first, second = ({"type": "break_indication", "length_ms": ms, "destructive": False, "expedited": False}
+                         for ms in (200, 60))
+        serial, shared, payload = self.paused_terminal(
+            gave_up=True, full=65536, sends=b"+++", typed=b"ATO\r", typed_at=.8, breaks=[first], behind=b"<between>",
+            second=[second])
+        self.assertEqual(shared["acknowledged"], 2)
+        before = [got for _, _, got in shared["breaks"]]
+        self.assertNotIn(b"<between>", before[0])
+        self.assertIn(b"OK", before[1])                         # command mode
+        self.assertIn(b"<between>", before[1])
 
     def test_a_goodbye_does_not_swallow_the_answer_to_an_escape(self) -> None:
         serial, shared, payload = self.paused_terminal(gave_up=True, full=65536, sends=b"+++")
@@ -2475,6 +2563,83 @@ class AtDceTests(unittest.TestCase):
         self.assertEqual(seen, ["T5551212"])
         self.assertTrue(dce.online)
 
+    def connected(self, hangup=lambda: None) -> AtDce:
+        dce = AtDce(dial=lambda number: None, hangup=hangup)
+        dce.feed(b"ATE0\r")
+        dce.feed(b"ATD555\r")
+        dce.notify_call_progress("CONNECT")
+        dce.take_notifications()
+        return dce
+
+    def test_ath_is_answered_once_when_the_far_end_hangs_up_too(self) -> None:
+        """OK is the answer to ATH; the far end's hang-up while V.42's release goes on is no second one."""
+        dce = self.connected()                                  # its hang-up comes after our ATH
+        self.assertEqual(dce.feed(b"ATH\r"), b"\r\nOK\r\n")
+        dce.notify_call_progress("NO CARRIER")
+        self.assertEqual(dce.take_notifications(), b"")
+        self.assertFalse(dce.online)
+
+        dce = self.connected()                                  # ... or just before it, not yet shown
+        dce.notify_call_progress("NO CARRIER")
+        dce.notify_incoming_ring()
+        self.assertEqual(dce.feed(b"ATH\r"), b"\r\nOK\r\n")
+        self.assertEqual(dce.take_notifications(), b"\r\nRING\r\n")
+
+        dce = self.connected(hangup=lambda: dce.notify_call_progress("NO CARRIER"))    # ... or while we hang up
+        self.assertEqual(dce.feed(b"ATH\r"), b"\r\nOK\r\n")
+        self.assertEqual(dce.take_notifications(), b"")
+
+    def test_ath_while_dialling_is_answered_once(self) -> None:
+        dce = AtDce(dial=lambda number: None, hangup=lambda: None)
+        dce.feed(b"ATE0\r")
+        dce.feed(b"ATD555\r")
+        self.assertEqual(dce.feed(b"ATH\r"), b"\r\nOK\r\n")
+        dce.notify_call_progress("BUSY")
+        self.assertEqual(dce.take_notifications(), b"")
+
+    def test_the_next_call_reports_its_end_again(self) -> None:
+        for begin in (lambda d: d.feed(b"ATD555\r"), lambda d: d.begin_incoming_call(),
+                      lambda d: (d.notify_incoming_ring(), d.take_notifications())):
+            dce = self.connected()
+            dce.feed(b"ATH\r")
+            begin(dce)
+            dce.notify_call_progress("NO CARRIER")
+            self.assertEqual(dce.take_notifications(), b"\r\nNO CARRIER\r\n")
+
+    def test_ath_without_a_call_hides_nothing(self) -> None:
+        dce = AtDce(dial=lambda number: None, hangup=lambda: None)
+        dce.feed(b"ATE0\r")
+        self.assertEqual(dce.feed(b"ATH\r"), b"\r\nOK\r\n")
+        dce.notify_call_progress("NO CARRIER")
+        self.assertEqual(dce.take_notifications(), b"\r\nNO CARRIER\r\n")
+
+    def test_a_second_call_that_rings_during_ath_still_reports_its_end(self) -> None:
+        dce = self.connected()
+        dce.notify_incoming_ring()
+        dce.take_notifications()
+        self.assertEqual(dce.feed(b"ATH\r"), b"\r\nOK\r\n")
+        dce.notify_call_progress("NO CARRIER")                  # its caller gives up before the next ring
+        self.assertEqual(dce.take_notifications(), b"\r\nNO CARRIER\r\n")
+
+    def test_ath_while_answering_is_answered_once(self) -> None:
+        dce = AtDce(hangup=lambda: None)
+        dce.attach_call_control(lambda: None, lambda: None)
+        dce.feed(b"ATE0\r")
+        dce.notify_incoming_ring()
+        dce.take_notifications()
+        dce.feed(b"ATA\r")
+        self.assertEqual(dce.feed(b"ATH\r"), b"\r\nOK\r\n")
+        dce.notify_call_progress("NO CARRIER")
+        self.assertEqual(dce.take_notifications(), b"")
+
+    def test_the_dashboards_hang_up_tells_the_terminal_once(self) -> None:
+        dce = self.connected()
+        dce.hang_up_for_terminal()
+        self.assertEqual(dce.take_notifications(), b"\r\nNO CARRIER\r\n")
+        dce.notify_call_progress("NO CARRIER")                  # the far end's, during the release
+        self.assertEqual(dce.take_notifications(), b"")
+        self.assertFalse(dce.online)
+
     def test_caret_modifier_requests_calling_tone_once_and_is_not_dialled(self) -> None:
         # Commercial `^`: V.25 calling tone for this dial attempt only. The
         # trunk must never see it, redial must not repeat it.
@@ -2557,7 +2722,7 @@ class AtDceTests(unittest.TestCase):
 
     def test_clip_setting_reports_first_ring_and_honors_restricted_identity(self) -> None:
         dce = AtDce()
-        self.assertIn(b"+GCAP: +MS +FCLASS +CLIP", dce.feed(b"AT+GCAP\r"))
+        self.assertIn(b"+GCAP: +MS +CLIP\r", dce.feed(b"AT+GCAP\r"))        # no +FCLASS: we have no fax
         self.assertIn(b"+CLIP: (0,1)", dce.feed(b"AT+CLIP=?\r"))
         self.assertTrue(dce.feed(b"AT+CLIP=1\r").endswith(b"OK\r\n"))
         self.assertIn(b"+CLIP: 1", dce.feed(b"AT+CLIP?\r"))
@@ -3074,11 +3239,11 @@ class AtiScreenTests(unittest.TestCase):
 
     def test_identification_screens(self) -> None:
         dce = AtDce()
-        self.assertEqual(self.ati(dce, 0), "ATI0\r\r\n0110\r\n\r\nOK\r\n")        # code, blank line, OK like a Courier
+        self.assertEqual(self.ati(dce, 0), "ATI0\r\r\n0120\r\n\r\nOK\r\n")        # code, blank line, OK like a Courier
         self.assertRegex(self.ati(dce, 1), r"\r\n[0-9A-F]{4}\r\n\r\nOK\r\n$")
         self.assertIn("\r\nOK\r\nOK\r\n", self.ati(dce, 2))                    # self-test OK, then the command's own OK
         out = self.ati(dce, 3)
-        for text in ("El-Modem Software Modem", "Build date:", "Revision: 1.1.0", "https://github.com/donfanning/el-modem"):
+        for text in ("El-Modem Software Modem", "Build date:", "Revision: 1.2.0", "https://github.com/donfanning/el-modem"):
             self.assertIn(text, out)
         for n in (7, 8, 9, 10, 11, 12, 15, 16, 17):
             self.assertTrue(self.ati(dce, n).endswith("OK\r\n"), n)
@@ -3148,6 +3313,19 @@ class AtiScreenTests(unittest.TestCase):
         again.load_profiles(path)
         self.assertEqual(again.stored_numbers, {2: "5559876"})
 
+    def test_extended_commands_share_a_line(self) -> None:
+        """V.250 5.4.1: ";" ends an extended command, and more may follow it, extended or basic."""
+        dce = AtDce()
+        self.assertTrue(dce.feed(b"AT+IFC=0,0;+CLIP=1;S7=61\r").endswith(b"OK\r\n"))
+        self.assertEqual((dce.ifc, dce.clip_enabled, dce.registers[7]), ((0, 0), True, 61))
+        self.assertTrue(dce.feed(b"ATE0+MS=V34;+CLIP=0;\r").endswith(b"OK\r\n"))
+        self.assertEqual((dce.ms["mod"], dce.clip_enabled), ("V34", False))
+        both = dce.feed(b"AT+IFC?;+CLIP?\r")
+        self.assertIn(b"+IFC: 0,0", both)
+        self.assertIn(b"+CLIP: 0", both)
+        for bad in (b"AT+IFC=0,0+CLIP=1\r", b"AT+CLIP=1;+NOSUCH\r"):
+            self.assertTrue(dce.feed(bad).endswith(b"ERROR\r\n"))
+
     def test_link_diagnostics_and_support_reports(self) -> None:
         dce = AtDce()
         self.assertIn("No call yet", self.ati(dce, 6))
@@ -3187,6 +3365,12 @@ class AtiScreenTests(unittest.TestCase):
         self.assertIn("RX COMPRESSION: 2.00:1", section2)
         self.assertIn("TRELLIS ERRORS: N/A   RX TIMING SLIPS: 7", section2)
         self.assertIn("NOT IMPLEMENTED", self.ati(dce, 17))
+        now = self.ati(dce, 6)                                                  # this call, not the busy one before it
+        self.assertRegex(now, r"Chars sent\s+120\s+Chars received\s+340")
+        self.assertRegex(now, r"Blocks resent\s+5")
+        self.assertRegex(now, r"Duration\s+00:0\d")
+        self.assertIn("Call in progress", now)
+        self.assertNotIn("Disconnect Reason", now)
         dce.notify_call_progress("NO CARRIER")
         dce.take_notifications()
         done = self.ati(dce, 6)
@@ -5901,7 +6085,7 @@ class OnlineAudioSessionTests(unittest.TestCase):
 
             decoder = answer._v22._v42._dec
             decoder.compressed = True
-            invalid = decoder.d.c1.to_bytes(2, "little")
+            invalid = decoder.c1.to_bytes(2, "little")
             tx = originate._v22._v42
             tx._queue_i(invalid)
             tx._send_i(*tx._unacked[-1])
@@ -5995,7 +6179,7 @@ class OnlineAudioSessionTests(unittest.TestCase):
             answer_old_link = answer._v22._v42
             decoder = answer._v22._v42._dec
             decoder.compressed = True
-            invalid = decoder.d.c1.to_bytes(2, "little")
+            invalid = decoder.c1.to_bytes(2, "little")
             tx = originate._v22._v42
             tx._queue_i(invalid)
             tx._send_i(*tx._unacked[-1])
@@ -6182,7 +6366,7 @@ class OnlineAudioSessionTests(unittest.TestCase):
                             and state["dut_session"]._v22.v42_compression):
                         decoder = state["dut_session"]._v22._v42._dec
                         decoder.compressed = True
-                        invalid = decoder.d.c1.to_bytes(2, "little")
+                        invalid = decoder.c1.to_bytes(2, "little")
                         tx = peer._v22._v42
                         tx._queue_i(invalid)
                         tx._send_i(*tx._unacked[-1])
@@ -6964,6 +7148,13 @@ class ConnectMessageTests(unittest.TestCase):
         dce = self._dce(suffix="/SW-LOOP", speed=1200)
         self.assertEqual(dce.connect_result_text(), "CONNECT 1200/SW-LOOP", "a non-USR link keeps its own suffix")
 
+    def test_the_settings_page_shows_whether_speed_changes_are_on(self):
+        # Released programs started with them off, and no page said so (B20).
+        dce = AtDce()
+        for value in b"210":
+            dce.feed(b"AT%%E%c\r" % value)
+            self.assertIn(b"%%E%c " % value, dce.feed(b"AT&V\r"))
+
     def test_usr_arq_setting_is_saved_and_shown(self) -> None:
         dce = AtDce()
         dce.feed(b"AT&A1&W\r")
@@ -6992,7 +7183,9 @@ class RawByDefaultTests(unittest.TestCase):
         self.assertEqual(default_error_control_for("auto", True), 0)
 
     def test_atz_returns_to_the_line_mode_default(self) -> None:
-        dce = AtDce()
+        with mock.patch.dict(os.environ):                   # el_modem.py sets it for the whole process
+            os.environ.pop("EL_MODEM_FACTORY_NATIVE", None)
+            dce = AtDce()
         self.assertEqual(dce.error_control, 1)  # standalone default unchanged
         dce.default_error_control = dce.error_control = 0
         dce.feed(b"AT\\N1\r")
@@ -7441,6 +7634,61 @@ class V22bisRateChangeRtpTests(unittest.TestCase):
             a.stop()
             o_sock.close()
             a_sock.close()
+
+
+class TypedAheadTests(unittest.TestCase):
+    def looks_at_the_port(self, in_line):
+        """What the port was asked while three command lines, read at once, ran one after the other."""
+        seen = []
+
+        class LinesAtOnce:
+            supports_modem_control = True
+            signals_in_line = in_line
+            name = "lines-at-once"
+
+            def __init__(self):
+                self.modem, self.dte = socket.socketpair()
+                self.output = bytearray()
+                self.dte.sendall(b"ATE0V1\rAT\rAT\r")
+
+            def fds(self):
+                return [self.modem.fileno()]
+
+            def write_fds(self):
+                return []
+
+            def signals(self):
+                return {"RTS": True}
+
+            def write(self, data):
+                self.output.extend(data)
+
+            def service(self, readable, writable=()):
+                answered = self.output.count(b"OK")
+                if answered == 3:
+                    raise KeyboardInterrupt
+                if self.modem.fileno() not in readable:
+                    if answered:
+                        seen.append(answered)
+                        self.dte.sendall(b"AT\r")                # what comes meanwhile must wait
+                    return b"", False
+                assert not answered, "read while command lines still waited"
+                return self.modem.recv(4096), False
+
+            def close(self):
+                self.modem.close()
+                self.dte.close()
+
+        serial = LinesAtOnce()
+        run_pty(None, serial_backend=serial)
+        self.assertEqual(serial.output.count(b"OK"), 3)
+        return seen
+
+    def test_the_lines_of_a_port_are_watched_while_typed_ahead_commands_run(self) -> None:
+        self.assertEqual(self.looks_at_the_port(in_line=False), [1, 2])
+
+    def test_signals_that_come_in_line_wait_their_turn(self) -> None:
+        self.assertEqual(self.looks_at_the_port(in_line=True), [])
 
 
 class LocalDigitalLoopBackpressureTests(unittest.TestCase):
@@ -9134,6 +9382,19 @@ class GapConcealmentTests(unittest.TestCase):
         session._receive_pcm = lambda pcm: chunks.append(pcm) or b""
         return session, chunks
 
+    def test_a_call_starts_with_the_host_clock_whatever_the_last_one_learned(self):
+        import modem_dce
+        modem_dce.media_time.CLOCK._set_ratio(1.03)
+        self.addCleanup(modem_dce.media_time.CLOCK.new_call)
+        self._session()
+        self.assertEqual(modem_dce.media_time.CLOCK.ratio, 1.0)
+
+    def test_a_short_packet_is_no_lost_audio(self):
+        session, _ = self._session()
+        for seq, ts, n in ((1, 0, 160), (2, 160, 80), (3, 240, 160), (4, 400, 160), (5, 720, 160)):
+            session.handle_rtp_packet(self._packet(seq, ts, [500] * n), received_at=10.0 + ts / 8000)
+        self.assertEqual(session.call_measurements.lost_samples, 160)
+
     def test_rtp_capture_records_the_exact_receive_datagram_at_decode(self):
         session, _ = self._session()
         capture = mock.Mock()
@@ -9605,7 +9866,7 @@ class RtpJitterByLineModeTests(unittest.TestCase):
 class PreConnectLapmDataTests(unittest.TestCase):
     """LAPM payload decoded while CONNECT is held reaches the DTE right after CONNECT (live circuit 2026-12-02)."""
 
-    def run_call(self, v42_mode):
+    def run_call(self, v42_mode, drain=1):
         shared = {"out": bytearray(), "deadline": time.monotonic() + 5.0, "drains": 0}
 
         class FakeSerial:
@@ -9691,8 +9952,8 @@ class PreConnectLapmDataTests(unittest.TestCase):
 
             def drain_rtp_deadline(self, now):
                 shared["drains"] += 1
-                # the far end's banner, decoded on the pass before CONNECT is released
-                return b"login: " if shared["drains"] == 1 else b""
+                # the far end's banner, decoded on the pass before CONNECT is released (or on that pass: drain 2)
+                return b"login: " if shared["drains"] == drain else b""
 
             def set_dte_receive_busy(self, busy):
                 pass
@@ -9731,6 +9992,12 @@ class PreConnectLapmDataTests(unittest.TestCase):
         self.assertIn(b"login: ", out)
         self.assertLess(out.index(b"CONNECT"), out.index(b"login: "))
 
+    def test_the_prompt_that_ended_the_wait_for_v42_follows_the_connect_result(self):
+        # It is decoded in the same pass that finds the far end without V.42, which is the pass of the CONNECT.
+        out = self.run_call("failed", drain=2)
+        self.assertLess(out.index(b"CONNECT"), out.index(b"login: "))
+        self.assertNotIn(b"login: ", self.run_call("failed", drain=1))      # before that it can be noise
+
     def test_raw_bytes_before_connect_are_still_discarded(self):
         out = self.run_call("off")
         self.assertIn(b"CONNECT", out)
@@ -9752,6 +10019,34 @@ class CallEndMetricsTests(unittest.TestCase):
         self.assertEqual(session.call_end["reason"], "training-failed")
         self.assertEqual(session.call_end["cause"], "x")
         modem_dce._note_call_end(None, "ignored")                          # no session: no-op
+
+    def test_a_goodbye_during_the_start_up_is_the_far_ends(self):
+        from types import SimpleNamespace
+        for kind, theirs in (("startup-cleardown", True), ("training-failed", False), (None, False)):
+            with self.subTest(kind):
+                s, v34 = OnlineAudioSession.__new__(OnlineAudioSession), SimpleNamespace(failure_kind=kind)
+                v90 = SimpleNamespace(_v34_fallback_engine=v34)
+                for s._v22 in (SimpleNamespace(engine=v34), v34, v90, SimpleNamespace(engine=v90)):
+                    self.assertEqual(s.peer_ended_start_up(), theirs)
+        for s._v22 in (SimpleNamespace(engine=None), SimpleNamespace(_v34_fallback_engine=None)):
+            self.assertFalse(s.peer_ended_start_up())
+        s._v22 = None
+        self.assertFalse(s.peer_ended_start_up())
+
+    def test_a_failed_v34_ends_a_v90_call_at_once_on_either_side(self):
+        from types import SimpleNamespace
+        from v90_analogue_caller_engine import V90AnalogueCallerPhase2Engine
+        from v90_digital_phase2_engine import V90DigitalAnswererPhase2Engine
+        for side in (V90AnalogueCallerPhase2Engine, V90DigitalAnswererPhase2Engine):
+            for why in ("far end ended the call", ""):
+                with self.subTest(side.__name__, why=why):
+                    s, v90 = OnlineAudioSession.__new__(OnlineAudioSession), side.__new__(side)
+                    v90._failed = False
+                    v90._v34_fallback_engine = SimpleNamespace(failed_reason=why)
+                    for s._v22 in (v90, SimpleNamespace(engine=v90, kind="v90", failed_reason=v90.failed_reason)):
+                        self.assertEqual(s._engine_failed(), bool(why))
+            v90._v34_fallback_engine = None
+            self.assertIsNone(v90.failed_reason)
 
     def test_failure_cause_names_the_connect_timeout(self):
         from types import SimpleNamespace

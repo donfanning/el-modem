@@ -12,9 +12,11 @@ import os
 import time
 from collections import deque
 from functools import lru_cache
+from itertools import chain
 
 import numpy as np
 
+import dsp_native
 import v34_data as vd
 import v34_rx
 
@@ -226,6 +228,15 @@ class DataRx:
                 raise ValueError('four 16-state survivor states required')
         high = bool(self.swp[self.frame_pos % self.P])
         self.frame_pos += 1
+        native = vd.native_frames(self)
+        if native is not None and len(symbols) == 8:
+            got = native.receive(symbols, high, (self.z, self.conv.d, self.m4, self.x_hist), self.h, 2.0 ** self.w,
+                                 self.inv_offset, trellis_states)
+            if got is not None:                               # None: not every symbol is a point, look for the nearest
+                bits, (self.z, delays, self.m4, self.x_hist), broken = got
+                self.conv.d = list(delays)
+                self.errors += broken
+                return list(bits), 0.0
         q = self.q
         groups, rings, worst = [], [], 0.0
         for j in range(4):
@@ -290,6 +301,9 @@ class DataRx:
 def descramble_stream(bits: list[int], hist: list[int], role: str = "answer") -> list[int]:
     """Self-synchronizing descrambler; ``hist`` carries the previous received (scrambled) bits."""
     tap = 5 if role == "answer" else 18
+    native = dsp_native.module("V34_NATIVE", "v34_descramble")
+    if native is not None and len(hist) <= 23:
+        return list(native.v34_descramble(dsp_native.as_bits(bits), dsp_native.as_bits(hist), tap))
     allb = hist + bits
     n0 = len(hist)
     out = []
@@ -298,3 +312,68 @@ def descramble_stream(bits: list[int], hist: list[int], role: str = "answer") ->
         b = allb[i - 23] if i >= 23 else 0
         out.append(allb[i] ^ a ^ b)
     return out
+
+
+_DECODE_FRAME = DataRx.decode_frame                       # a diagnostic may replace it, and then wants every frame
+
+
+def take_frames(core, st, vit, drx, role: str, most: int):
+    """The mapping frames ``vit`` has decided, up to ``most``, decoded and descrambled in one go: their bits, and where
+    those of each frame end. None where they have to go one by one: compiled code is off, somebody looks at every frame, there is not one
+    whole frame, or a point is none of the constellation."""
+    if (DATA_STATE_TRACE_ENABLED or vit.emit_metrics or 'pend_metrics' in st
+            or type(drx) is not DataRx or DataRx.decode_frame is not _DECODE_FRAME
+            or not getattr(core, '_rx_bit_capture_off', False)):
+        return None
+    pending, decided = st['pend'], vit.decided
+    frames = min((len(pending) + 2 * len(decided)) // 8, most)
+    if frames < 1 or len(st['hist']) > 23:
+        return None
+    native = vd.native_frames(drx)
+    if native is None:
+        return None
+    pairs = 4 * frames - len(pending) // 2                # of ``decided``: before them come those still pending
+    states = None
+    if vit.emit_states:
+        states = st.get('pend_states', []) + vit.decided_states[:pairs]
+        if len(states) != 4 * frames:
+            return None
+    elif 'pend_states' in st:
+        return None
+    points = [*pending, *chain.from_iterable(decided[:pairs])]
+    at, period = drx.frame_pos % drx.P, drx.P
+    high = drx.swp[at:at + frames]
+    if len(high) < frames or at + frames > period:
+        high = [drx.swp[(at + i) % period] for i in range(frames)]
+    got = native.receive_many(points, high,
+                              (drx.z, drx.conv.d, drx.m4, drx.x_hist), drx.h, 2.0 ** drx.w, drx.inv_offset, states,
+                              bytes(st['hist']), 5 if role == 'answer' else 18)
+    if got is None:
+        return None
+    raw, last, (drx.z, delays, drx.m4, drx.x_hist), broken = got
+    drx.conv.d = list(delays)
+    drx.frame_pos += frames
+    drx.errors += broken
+    st['pend'], st['hist'] = [], list(last)
+    st.pop('pend_states', None)
+    del decided[:pairs]
+    if vit.emit_states:
+        del vit.decided_states[:pairs]
+    ends, end = [], 0
+    for whole in high:
+        end += drx.b if whole else drx.b - 1
+        ends.append(end)
+    return raw, ends
+
+
+def deliver(core, st, raw, ends) -> None:
+    """Hand on the bits of some mapping frames: the taker sees them frame by frame, unless it can tell that that makes no
+    difference (``_frames_sink``, which belongs to one ``bit_sink``)."""
+    whole = getattr(core, '_frames_sink', None)
+    if core.bit_sink is None:
+        st["bits"] += raw
+    elif whole is not None and whole[0] is core.bit_sink:
+        whole[1](raw, ends)
+    else:
+        for start, end in zip([0, *ends], ends):
+            core.bit_sink(list(raw[start:end]))

@@ -14,7 +14,7 @@ def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def assemble(executable,root,reports,notices,output,target,version,revision):
     if output.exists():raise ValueError('fresh archive path required')
     if not re.fullmatch(r'[A-Za-z0-9.-]+',version) or not re.fullmatch(r'[0-9a-f]{40}',revision):raise ValueError('explicit safe version and source revision required')
-    actual={'Linux':'linux','Windows':'windows','Darwin':'macos'}[platform.system()]+'-'+('x86_64' if platform.machine().lower() in ('amd64','x86_64') else platform.machine().lower())
+    actual={'Linux':'linux','Windows':'windows','Darwin':'macos'}[platform.system()]+'-'+{'amd64':'x86_64','aarch64':'arm64'}.get(platform.machine().lower(),platform.machine().lower())
     if target!=actual:raise ValueError('archive target differs from actual native builder '+actual)
     fingerprint=digest(executable)
     for filename in ('reference.json','native.json'):
@@ -33,7 +33,7 @@ def assemble(executable,root,reports,notices,output,target,version,revision):
         if path.is_symlink() or not path.is_file():raise ValueError('regular explicit package file required: '+str(path))
         files[name]=path.read_bytes()
     add('el-modem.exe' if actual.startswith('windows') else 'el-modem',executable)
-    for name in ('LICENSE','NOTICE','CREDITS.md','docs/AT_COMMANDS.md','docs/DESKTOP.md','docs/SERIAL.md','packaging/serial/README.md','packaging/serial/build-driver.sh','packaging/serial/serialsim-flow.patch','packaging/serial/COPYING','packaging/com0com/README.md'):add(name,root/name)
+    for name in ('LICENSE','NOTICE','CREDITS.md','docs/AT_COMMANDS.md','docs/DESKTOP.md','docs/SERIAL.md','packaging/serial/README.md','packaging/serial/build-driver.sh','packaging/serial/fetch-source.sh','packaging/serial/serialsim-flow.patch','packaging/serial/serialsim-close.patch','packaging/serial/serialsim-order.patch','packaging/serial/deb/udev.rules','packaging/serial/COPYING','packaging/com0com/README.md'):add(name,root/name)
     # The private tree keeps the reviewed template under packaging/public/;
     # the curated public export materializes it at docs/REDISTRIBUTION.md.
     redistribution = root/'docs/REDISTRIBUTION.md'
@@ -52,8 +52,8 @@ def assemble(executable,root,reports,notices,output,target,version,revision):
         'Source provenance and redistribution limits remain documented in\n'
         'docs/REDISTRIBUTION.md; no stable or commercial clearance is implied.\n'
         'Run el-modem (el-modem.exe on Windows) in a terminal for the dashboard.\n'
-        'On Linux a new modem uses the separately installed serialsim driver\n'
-        'if it is there, otherwise TCP (or --serial-backend pty). macOS\n'
+        'On Linux a new modem uses the separately installed serial driver\n'
+        '(el-modem-serial-dkms) if it is there, otherwise TCP (or --serial-backend pty). macOS\n'
         'defaults to PTY; Windows defaults to TCP. For real COM ports on\n'
         'Windows, install the separate El-Modem Virtual COM Driver\n'
         '(el-modem-driver-VERSION-windows-x86_64-setup.exe from the same\n'
@@ -74,7 +74,7 @@ def assemble(executable,root,reports,notices,output,target,version,revision):
     with zipfile.ZipFile(output,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
         for name,data in sorted(files.items()):
             entry=zipfile.ZipInfo(base+'/'+name,date_time=(1980,1,1,0,0,0));entry.create_system=3
-            entry.external_attr=((0o100755 if name in ('el-modem','el-modem.exe','packaging/serial/build-driver.sh') else 0o100644)<<16)
+            entry.external_attr=((0o100755 if name in ('el-modem','el-modem.exe','packaging/serial/build-driver.sh','packaging/serial/fetch-source.sh') else 0o100644)<<16)
             entry.compress_type=zipfile.ZIP_DEFLATED;archive.writestr(entry,data)
     with zipfile.ZipFile(output) as archive:
         for name,record in review['files'].items():

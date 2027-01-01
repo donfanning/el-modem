@@ -38,8 +38,7 @@ class MediaTime:
     MIN_CHANGE = 50e-6       # smaller corrections are left alone (jitter in the estimate)
 
     def __init__(self, raw=None):
-        # time.monotonic is looked up on every call, not captured here, so a test that patches it is honoured
-        self._raw = raw if raw is not None else (lambda: time.monotonic())
+        self._own = raw                      # None: time.monotonic, looked up on every call, so a patched one is honoured
         self._lock = threading.Lock()
         t = self._raw()
         self._anchor = (t, t, 1.0)           # (host time, media time, ratio): one tuple, so readers see one set
@@ -48,8 +47,12 @@ class MediaTime:
         self._reset_stream(None)
 
     # -- time -------------------------------------------------------------------------------------------------
+    def _raw(self) -> float:
+        return time.monotonic() if self._own is None else self._own()
+
     def now(self) -> float:
-        return self.to_media(self._raw())
+        a_raw, a_media, ratio = self._anchor
+        return a_media + ((time.monotonic() if self._own is None else self._own()) - a_raw) * ratio
 
     @property
     def ratio(self) -> float:
@@ -67,6 +70,14 @@ class MediaTime:
         t = self._raw()
         self._anchor = (t, self.to_media(t), ratio)
         self.updates += 1
+
+    def new_call(self) -> None:
+        """Nothing learned in one call is used in the next: what looks like the host's clock may have been that far end's."""
+        with self._lock:
+            self._reset_stream(None)
+            self.estimate = None
+            if self.ratio != 1.0:
+                self._set_ratio(1.0)
 
     # -- learning -----------------------------------------------------------------------------------------------
     def _reset_stream(self, ssrc) -> None:
@@ -104,7 +115,8 @@ class MediaTime:
                     self._update()
                 self._block_index, self._block_min = index, offset
             else:
-                self._block_min = min(self._block_min, offset)
+                if offset < self._block_min:
+                    self._block_min = offset
 
     @staticmethod
     def _level_runs(blocks):

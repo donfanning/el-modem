@@ -80,6 +80,17 @@ class V90DigitalPhase2Tests(unittest.TestCase):
         self.assertEqual([b["max_rate"] for b in capped["blocks"]], [8] * 6)
         self.assertEqual(configured["blocks"][0]["max_rate"], 14)
 
+    def test_info1d_names_only_rates_that_exist_at_their_symbol_rate(self):
+        info0a = {"rate2743": 1, "rate2800": 1, "rate3429": 1, "allow3429": 1, "lo3000": 1, "lo3200": 1, "pts1664": 1}
+        got = constrain_info1d_to_info0a({"blocks": [{"max_rate": 14}] * 6}, info0a)
+        self.assertEqual([b["max_rate"] for b in got["blocks"]], [9, 11, 11, 12, 13, 14])
+        configured = constrain_info1d_to_info0a({"blocks": [{"max_rate": 1}] * 6}, info0a)      # with no probe to go by
+        self.assertEqual([b["max_rate"] for b in configured["blocks"]], [1, 0, 0, 0, 0, 0])
+        poor = {"snr_db": 9.0}                                # 1 bit per symbol: less than the 4800 bit/s they start at
+        self.assertEqual([b["max_rate"] for b in project_info1d_rates_from_probe(got, poor)["blocks"]], [1, 0, 0, 0, 0, 0])
+        poor["tone_snr_db_by_hz"] = {f: 9.0 for f in range(150, 3751, 150)}
+        self.assertEqual([b["max_rate"] for b in project_info1d_rates_from_probe(got, poor)["blocks"]], [1, 0, 0, 0, 0, 0])
+
     def test_tilted_noisy_l2_lowers_rate_projections(self):
         fs = 8000
         n = fs // 2

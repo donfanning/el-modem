@@ -35,9 +35,12 @@ def is_native(name,data):
     return data[:4].startswith(NATIVE_MAGIC)
 
 
+PROJECT_EXTENSIONS = ('el-modem-iax', 'el-modem-dsp')      # our own compiled modules (native/iax, native/equalizer)
+
+
 def project_license_notice(name, license_expression, project_root):
     """Locate the repository license for the packaged project-owned extension."""
-    if name.lower() == 'el-modem-iax' and license_expression == 'AGPL-3.0-or-later':
+    if name.lower() in PROJECT_EXTENSIONS and license_expression == 'AGPL-3.0-or-later':
         path = project_root / 'LICENSE'
         if path.is_file():
             return path
@@ -112,7 +115,7 @@ def inventory(executable,output,lineage=None):
     for root in sorted(roots):
         names=packages.get(root,[])
         selected.update(names)
-        if not names and root not in sys.stdlib_module_names and root not in ('sitecustomize','_sysconfigdata__linux_x86_64-linux-gnu','_sysconfigdata__x86_64-linux-gnu','_aix_support','_bootsubprocess','_osx_support','_sysconfigdata__darwin_darwin'):
+        if not names and root not in sys.stdlib_module_names and root not in ('sitecustomize','_sysconfigdata__linux_x86_64-linux-gnu','_sysconfigdata__linux_aarch64-linux-gnu','_sysconfigdata__x86_64-linux-gnu','_aix_support','_bootsubprocess','_osx_support','_sysconfigdata__darwin_darwin'):
             unattributed.append(root)
     distributions=list(metadata.distributions())
     for dist in distributions:
@@ -153,7 +156,7 @@ def inventory(executable,output,lineage=None):
             project_license = project_license_notice(
                 name, dist.metadata.get('License-Expression'), Path(__file__).resolve().parents[1])
             if project_license is not None:
-                relative = Path('el-modem-iax') / 'AGPL-3.0.txt'
+                relative = Path(name.lower()) / 'AGPL-3.0.txt'
                 notice(project_license, name, relative)
                 paths.append(str(Path('licenses') / relative))
         records.append(dict(name=name,version=dist.version,license_expression=dist.metadata.get('License-Expression'),declared_license=dist.metadata.get('License'),notices=paths))

@@ -4,30 +4,47 @@ Measure delay against consecutive known TRN blocks before decision-directed
 tracking. Delay is in T/2 samples, so clock fraction = -delay slope / 2.
 No channel parameters, payload bytes or decoder errors enter this estimator.
 """
+from functools import lru_cache
+
 import numpy as np
 from v32_rx import expected_trn
 
 
-def training_delay(engine, done, reference):
-    count, half = 512, 8
-    start = done-count
-    first = 2*(engine._s0+start)+engine._ph-engine.ubase
-    base = first+2*np.arange(count)
-    shifts = np.arange(-4.,4.0001,.0625)
+COUNT, HALF, REACH = 512, 8, 4          # symbols in a block, half an interpolator, T/2 samples searched to either side
+
+
+@lru_cache(maxsize=1)
+def _delays():
+    """The delays tried, and for each what the interpolator there takes of the samples from REACH + HALF - 1 before the
+    symbol to REACH + HALF after it."""
+    shifts = np.arange(-REACH,REACH+.0001,.0625)
     integer = np.floor(shifts).astype(int)
-    taps = np.arange(-half+1,half+1)
-    indices = base[None,:,None]+integer[:,None,None]+taps[None,None,:]
-    if indices.min() < 0 or indices.max() >= len(engine.u):
-        return None
-    distance = taps[None,:]-(shifts-integer)[:,None]
-    weights = np.sinc(distance)*(.5+.5*np.cos(np.pi*distance/half))
+    distance = np.arange(-HALF+1,HALF+1)-(shifts-integer)[:,None]
+    weights = np.sinc(distance)*(.5+.5*np.cos(np.pi*distance/HALF))
     weights /= weights.sum(axis=1)[:,None]
-    samples = np.einsum('gnt,gt->gn',np.asarray(engine.u)[indices],weights)
+    placed = np.zeros((len(shifts),2*(REACH+HALF)))
+    np.put_along_axis(placed,(integer+REACH)[:,None]+np.arange(2*HALF),weights,axis=1)
+    return shifts, placed
+
+
+def training_delay(engine, done, reference):
+    count = COUNT
+    start = done-count
+    first = 2*(engine._s0+start)+engine._ph-engine.ubase-(REACH+HALF-1)
+    span = 2*(count-1)+2*(REACH+HALF)
+    if first < 0 or first+span > len(engine.u):
+        return None
+    shifts, weights = _delays()
+    # Every delay weighs the same few samples around each symbol: their products with the symbols and with each other
+    # are summed once for all delays.
+    around = np.lib.stride_tricks.sliding_window_view(
+        np.asarray(engine.u[first:first+span],dtype=complex),weights.shape[1])[::2].copy()
     desired = reference[start:done]
-    denominator = np.sum(np.abs(samples)**2,axis=1)*np.vdot(desired,desired).real
+    together = (around.conj().T@around).real
+    denominator = np.sum(weights@together*weights,axis=1)*np.vdot(desired,desired).real
     if not np.all(np.isfinite(denominator)) or np.any(denominator <= 0):
         return None
-    correlations = np.abs(samples@desired.conj())**2/denominator
+    correlations = np.abs(weights@(desired.conj()@around))**2/denominator
     best = int(np.argmax(correlations))
     if best in (0,len(shifts)-1):
         return None

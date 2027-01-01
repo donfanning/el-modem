@@ -160,6 +160,23 @@ def validate_callback_serialization(records):
     return conflict or dict(valid=True, complete=True, callbacks=count)
 
 
+_PLAIN = frozenset((int, float, complex, str, bool, bytes, type(None)))
+
+
+def _copied(value):
+    """``copy.deepcopy`` for the numbers, texts, lists and dicts records are made of, at a tenth of its time."""
+    kind = type(value)
+    if kind in _PLAIN:
+        return value
+    if kind is dict:
+        return {key if type(key) in _PLAIN else _copied(key): item if type(item) in _PLAIN else _copied(item) for key, item in value.items()}
+    if kind is list:
+        return [item if type(item) in _PLAIN else _copied(item) for item in value]
+    if kind is tuple:
+        return tuple([_copied(item) for item in value])
+    return copy.deepcopy(value)
+
+
 def emit(core, event, direction="local", **details):
     sink = getattr(core, "_v34_event_sink", None)
     if sink is None:
@@ -173,7 +190,7 @@ def emit(core, event, direction="local", **details):
                   rx_media_anchor=getattr(core, "_rx_media_anchor", None),
                   tx_media_anchor=getattr(core, "_tx_media_anchor", None))
     try:
-        sink(copy.deepcopy(record))
+        sink(_copied(record))
     except Exception:
         core._v34_event_errors = getattr(core, "_v34_event_errors", 0) + 1
 

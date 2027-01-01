@@ -89,7 +89,8 @@ by Texas Instruments as
 Thanks to the contributors and maintainers of:
 
 - **CPython/Python Software Foundation** and **NumPy** for the numerical runtime.
-- **Numba, llvmlite and LLVM** for compiled trellis acceleration.
+- **Numba, llvmlite and LLVM** for compiled trellis acceleration: in the downloads through 1.1.0,
+  and since then the second implementation our own compiled code is tested against.
 - **Textual and Rich** for the terminal dashboard and dialogs.
 - **PyInstaller**, **Debian** and **GCC** for packaging and runtime builds.
 - **Corey Minyard and [serialsim](https://github.com/cminyard/serialsim)**,
@@ -142,6 +143,5 @@ Corrections and additional attributable contributions are welcome.
 
 Reference submodules, lab peers, provider configurations and all call and audio
 recordings are excluded from this export. The demonstration clips in docs/demo
-are screen recordings of the El-Modem dashboard, published by name, and the mock advertisements in docs/ads are fictional creative
-work, not product specifications. The community license is AGPL-3.0-or-later;
+are screen recordings of the El-Modem dashboard, published by name. The community license is AGPL-3.0-or-later;
 the project owner completed its provenance review on 2026-12-15. See NOTICE and docs/REDISTRIBUTION.md.

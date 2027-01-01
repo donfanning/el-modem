@@ -122,6 +122,8 @@ class OnlineControl:
 
     def activate(self):
         """Receive/control owner: enable passive V32 preamble tracking after LAPM."""
+        if not self.allow_v32_rate or not getattr(self.engine(), 'is_v32', False):
+            return
         with self.lock:
             eng = self.engine()
             if (self.allow_v32_rate and getattr(eng, 'is_v32', False)
